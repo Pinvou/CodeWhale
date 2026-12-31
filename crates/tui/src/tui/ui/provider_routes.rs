@@ -459,6 +459,7 @@ pub(crate) fn rollback_provider_after_auth_failure(
         previous_model_ids_passthrough,
         previous_route_limits,
         previous_route_base_url,
+        previous_route_protocol,
         previous_context_window_source,
         previous_context_window_override,
         previous_config,
@@ -489,6 +490,7 @@ pub(crate) fn rollback_provider_after_auth_failure(
     app.active_context_window_override = previous_context_window_override;
     app.active_route_limits = previous_route_limits;
     app.active_route_base_url = previous_route_base_url;
+    app.active_route_protocol = previous_route_protocol;
     app.active_context_window_source = previous_context_window_source;
     app.update_model_compaction_budget();
     app.clear_model_scoped_telemetry();
@@ -619,6 +621,7 @@ pub(crate) async fn switch_provider(
         previous_model_ids_passthrough,
         previous_route_limits: app.active_route_limits,
         previous_route_base_url: app.active_route_base_url.clone(),
+        previous_route_protocol: app.active_route_protocol,
         previous_context_window_source: app.active_context_window_source,
         previous_context_window_override: app.active_context_window_override,
         previous_config: previous_config.clone(),
@@ -717,7 +720,12 @@ pub(crate) async fn switch_provider(
     app.set_model_selection(new_model.clone());
     app.apply_provider_switch_reasoning_effort(target, &new_base_url, model_override.as_deref());
     app.set_active_context_window_override(config.context_window_for_provider_config(target));
-    app.set_active_route_resolution(new_base_url.clone(), route_limits, context_window_source);
+    app.set_active_route_resolution(
+        new_base_url.clone(),
+        Some(validated_route.candidate.protocol()),
+        route_limits,
+        context_window_source,
+    );
     if model_override.is_some() {
         app.provider_models
             .insert(target_identity.clone(), new_model.clone());

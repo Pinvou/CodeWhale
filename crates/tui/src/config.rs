@@ -43,11 +43,6 @@ pub use models::*;
 #[cfg(test)]
 pub(crate) use codewhale_config::API_KEYRING_SENTINEL;
 pub(crate) use codewhale_config::{ConfigApiKeyValueKind, classify_config_api_key_value};
-// The per-config `wire` dialect parse is owned by the config crate next to the
-// `ProviderConfigToml::wire` field it reads; local copies would let an alias
-// added there silently miss the ambient wire/capability readers.
-use codewhale_config::provider::{wire_dialect_prefers_anthropic, wire_dialect_prefers_responses};
-
 pub const DEFAULT_ZAI_PROVIDER_MAX_CONCURRENCY: usize = 3;
 pub const MAX_PROVIDER_REQUEST_CONCURRENCY: usize = 64;
 
@@ -665,6 +660,32 @@ pub enum RequestPayloadMode {
     AnthropicMessages,
 }
 
+fn anthropic_messages_capability(
+    provider: ApiProvider,
+    resolved_model: &str,
+    request_payload_mode: RequestPayloadMode,
+) -> ProviderCapability {
+    ProviderCapability {
+        provider,
+        resolved_model: resolved_model.to_string(),
+        // 200K is the conservative Anthropic floor; 4.6+ models resolve
+        // their 1M windows from models.rs rows (#3014).
+        context_window: crate::models::context_window_for_model(resolved_model).unwrap_or(200_000),
+        // 64K is the documented Anthropic Messages floor. For a model the
+        // catalogue describes this carries its documented ceiling; for an
+        // unknown one it is an *assumed* floor, and
+        // `route_budget::output_ceiling_source` labels it unverified so no
+        // receipt renders it as "documented" (#5440).
+        max_output: Some(
+            crate::models::max_output_tokens_for_model(resolved_model).unwrap_or(64_000),
+        ),
+        thinking_supported: crate::models::model_supports_reasoning(resolved_model),
+        cache_telemetry_supported: matches!(provider, ApiProvider::Anthropic),
+        request_payload_mode,
+        alias_deprecation: None,
+    }
+}
+
 /// Resolve the provider capability for a given [`ApiProvider`] and resolved
 /// model string.
 ///
@@ -676,73 +697,99 @@ pub fn provider_capability(provider: ApiProvider, resolved_model: &str) -> Provi
 }
 
 /// Wire-aware variant of [`provider_capability`] that respects
-/// `wire = "responses" | "anthropic" | "chat"` for `Custom` providers.
+/// `wire = "responses" | "anthropic" | "chat"` for providers that honor it:
+/// `Custom` (three-way switch) and the Fixed dual-wire families (Anthropic
+/// only, from the shared config mapping).
 ///
-/// Built-ins keep their fixed policy; `Custom` defaults to `Chat` when `wire`
-/// is absent so existing configs stay compatible. Mirrors
+/// Other built-ins keep their fixed policy; `Custom` defaults to `Chat` when
+/// `wire` is absent so existing configs stay compatible. Mirrors
 /// `crates/tui/src/client.rs::provider_wire_format_for_config` and the
-/// `Custom` comment in `crates/config/src/provider.rs`.
+/// shared mapping in `crates/config/src/provider.rs`.
 #[must_use]
 pub fn provider_capability_with_wire(
     provider: ApiProvider,
     resolved_model: &str,
     wire: Option<&str>,
 ) -> ProviderCapability {
-    // Custom wire overrides must be checked before the generic fallback so
-    // `[providers.<name>] wire = "responses"` / `"anthropic"` is honored.
-    if provider == ApiProvider::Custom {
-        if wire_dialect_prefers_anthropic(wire) {
-            return ProviderCapability {
+    // Wire overrides must be checked before the generic fallback so the
+    // compatibility report matches the payload the client will actually
+    // speak. The shared mapping owns the kind list and accepted dialect.
+    if let Some(kind) = provider.kind()
+        && let Some(override_wire) = codewhale_config::provider::provider_wire_override_for(
+            kind,
+            kind.provider().provider_config_key(),
+            wire,
+        )
+    {
+        // Fixed dual-wire families on the Messages wire are the vendor's
+        // Anthropic-compatible endpoint: use the same conservative Anthropic
+        // floors as the legacy `*Anthropic` identities instead of the Custom
+        // fallback (which would clamp uncatalogued models to 8,192 output
+        // tokens via `route_budget::output_ceiling_source`).
+        if override_wire == codewhale_config::provider::WireFormat::AnthropicMessages
+            && codewhale_config::provider::is_fixed_dual_wire_family(kind)
+        {
+            return anthropic_messages_capability(
                 provider,
-                resolved_model: resolved_model.to_string(),
-                context_window: crate::models::context_window_for_model(resolved_model)
-                    .unwrap_or(crate::models::LEGACY_DEEPSEEK_CONTEXT_WINDOW_TOKENS),
-                max_output: crate::models::max_output_tokens_for_model(resolved_model),
-                thinking_supported: crate::models::model_supports_reasoning(resolved_model),
-                cache_telemetry_supported: false,
-                request_payload_mode: RequestPayloadMode::AnthropicMessages,
-                alias_deprecation: None,
-            };
+                resolved_model,
+                RequestPayloadMode::AnthropicMessages,
+            );
         }
-        if wire_dialect_prefers_responses(wire) {
-            return ProviderCapability {
-                provider,
-                resolved_model: resolved_model.to_string(),
-                context_window: crate::models::context_window_for_model(resolved_model)
-                    .unwrap_or(crate::models::LEGACY_DEEPSEEK_CONTEXT_WINDOW_TOKENS),
-                max_output: crate::models::max_output_tokens_for_model(resolved_model),
-                thinking_supported: crate::models::model_supports_reasoning(resolved_model),
-                cache_telemetry_supported: false,
-                request_payload_mode: RequestPayloadMode::Responses,
-                alias_deprecation: None,
-            };
-        }
+        return ProviderCapability {
+            provider,
+            resolved_model: resolved_model.to_string(),
+            context_window: crate::models::context_window_for_model(resolved_model)
+                .unwrap_or(crate::models::LEGACY_DEEPSEEK_CONTEXT_WINDOW_TOKENS),
+            max_output: crate::models::max_output_tokens_for_model(resolved_model),
+            thinking_supported: crate::models::model_supports_reasoning(resolved_model),
+            cache_telemetry_supported: false,
+            request_payload_mode: match override_wire {
+                // `wire_dialect_override` currently maps `chat`/`openai` to
+                // None (descriptor default); keep the arm exhaustive if a
+                // future parse returns an explicit Chat override.
+                codewhale_config::provider::WireFormat::ChatCompletions => {
+                    RequestPayloadMode::ChatCompletions
+                }
+                codewhale_config::provider::WireFormat::Responses => RequestPayloadMode::Responses,
+                codewhale_config::provider::WireFormat::AnthropicMessages => {
+                    RequestPayloadMode::AnthropicMessages
+                }
+            },
+            alias_deprecation: None,
+        };
     }
 
     if matches!(
         provider,
-        ApiProvider::Anthropic | ApiProvider::MinimaxAnthropic | ApiProvider::Openmodel
+        ApiProvider::Anthropic
+            | ApiProvider::MinimaxAnthropic
+            | ApiProvider::Openmodel
+            | ApiProvider::ModelstudioTokenPlanAnthropic
+            | ApiProvider::ModelstudioCodingPlanAnthropic
     ) {
-        return ProviderCapability {
+        return anthropic_messages_capability(
             provider,
-            resolved_model: resolved_model.to_string(),
-            // 200K is the conservative Anthropic floor; 4.6+ models resolve
-            // their 1M windows from models.rs rows (#3014).
-            context_window: crate::models::context_window_for_model(resolved_model)
-                .unwrap_or(200_000),
-            // 64K is the documented Anthropic Messages floor. For a model
-            // the catalogue describes this carries its documented ceiling;
-            // for an unknown one it is an *assumed* floor, and
-            // `route_budget::output_ceiling_source` labels it unverified so
-            // no receipt renders it as "documented" (#5440).
-            max_output: Some(
-                crate::models::max_output_tokens_for_model(resolved_model).unwrap_or(64_000),
-            ),
-            thinking_supported: crate::models::model_supports_reasoning(resolved_model),
-            cache_telemetry_supported: matches!(provider, ApiProvider::Anthropic),
-            request_payload_mode: RequestPayloadMode::AnthropicMessages,
-            alias_deprecation: None,
-        };
+            resolved_model,
+            RequestPayloadMode::AnthropicMessages,
+        );
+    }
+
+    if provider
+        .kind()
+        .is_some_and(codewhale_config::provider::is_fixed_dual_wire_family)
+    {
+        // Both wire identities of a Fixed dual-wire vendor family share the
+        // same conservative Anthropic-family floors (200K context fallback /
+        // 64K output floor) for models the static catalogue does not
+        // describe; only the request payload mode differs by wire. Keeping
+        // this static branch avoids a 128K/None fallback in un-wired callers
+        // (route budgets, model inventory, doctor) disagreeing with the
+        // wire-aware capability.
+        return anthropic_messages_capability(
+            provider,
+            resolved_model,
+            RequestPayloadMode::ChatCompletions,
+        );
     }
 
     if matches!(provider, ApiProvider::OpenaiCodex) {
@@ -4335,9 +4382,12 @@ pub struct ProviderConfig {
     )]
     pub context_window: Option<u32>,
     pub mode: Option<String>,
-    /// Dual-wire dialect toggle: `openai` (default) or `anthropic`.
-    /// Not a separate catalog provider — config only (DeepSeek / MiniMax /
-    /// Model Studio).
+    /// Per-table wire dialect toggle: Custom tables accept `responses`,
+    /// `anthropic`, or `chat`/`openai` (default); MiniMax and Model Studio
+    /// fixed dual-wire tables accept `anthropic` to select the vendor
+    /// Anthropic endpoint. Other values keep the default policy (typos warn).
+    /// DeepSeek TUI routes do not take this key (use the `deepseek-anthropic`
+    /// provider identity). Not a separate catalog provider.
     #[serde(
         default,
         alias = "apiStyle",
@@ -10317,23 +10367,6 @@ fn xiaomi_mimo_env_api_key_for_runtime(
     xiaomi_mimo_env_var(TOKEN_PLAN_ENV_VARS).or_else(|| xiaomi_mimo_env_var(STANDARD_ENV_VARS))
 }
 
-fn modelstudio_mode_is_coding_plan(provider: ApiProvider, mode: Option<&str>) -> bool {
-    if matches!(
-        provider,
-        ApiProvider::ModelstudioCodingPlan | ApiProvider::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
-    let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    let normalized = raw.to_ascii_lowercase().replace(['_', ' '], "-");
-    matches!(
-        normalized.as_str(),
-        "coding-plan" | "coding" | "codingplan" | "dashscope-coding" | "code"
-    )
-}
-
 fn resolve_modelstudio_base_url_for_tui(
     configured: Option<String>,
     provider: ApiProvider,
@@ -10343,17 +10376,13 @@ fn resolve_modelstudio_base_url_for_tui(
     if let Some(url) = configured.filter(|value| !value.trim().is_empty()) {
         return url;
     }
-    let coding = modelstudio_mode_is_coding_plan(provider, mode);
-    let anthropic = matches!(
-        provider,
-        ApiProvider::ModelstudioTokenPlanAnthropic | ApiProvider::ModelstudioCodingPlanAnthropic
-    ) || wire_dialect_prefers_anthropic(wire);
-    match (coding, anthropic) {
-        (true, true) => MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL.to_string(),
-        (true, false) => DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL.to_string(),
-        (false, true) => MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL.to_string(),
-        (false, false) => DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string(),
-    }
+    provider
+        .kind()
+        .and_then(|kind| {
+            codewhale_config::provider::fixed_dual_wire_default_base_url(kind, mode, wire)
+        })
+        .unwrap_or(DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL)
+        .to_string()
 }
 
 fn resolve_minimax_base_url_for_tui(
@@ -10364,11 +10393,13 @@ fn resolve_minimax_base_url_for_tui(
     if let Some(url) = configured.filter(|value| !value.trim().is_empty()) {
         return url;
     }
-    if matches!(provider, ApiProvider::MinimaxAnthropic) || wire_dialect_prefers_anthropic(wire) {
-        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string()
-    } else {
-        DEFAULT_MINIMAX_BASE_URL.to_string()
-    }
+    provider
+        .kind()
+        .and_then(|kind| {
+            codewhale_config::provider::fixed_dual_wire_default_base_url(kind, None, wire)
+        })
+        .unwrap_or(DEFAULT_MINIMAX_BASE_URL)
+        .to_string()
 }
 
 fn resolve_deepseek_base_url_for_tui(configured: Option<String>, provider: ApiProvider) -> String {
@@ -10854,19 +10885,24 @@ pub(crate) fn is_exact_minimax_m3_route(
 
 /// Whether a route is exactly MiniMax-M3 on a first-party Anthropic-compatible
 /// Messages endpoint. The wire supports adaptive/disabled thinking, but no
-/// distinct effort tier.
+/// distinct effort tier. Both identities that land on that endpoint qualify:
+/// the legacy `MinimaxAnthropic` kind and the wire-selected route
+/// (`provider = "minimax"` + `wire = "anthropic"`, introduced when the route
+/// resolver started honoring the Fixed dual-wire override).
 #[must_use]
 pub(crate) fn is_exact_minimax_anthropic_m3_route(
     provider: ApiProvider,
     base_url: &str,
     model: &str,
 ) -> bool {
-    provider == ApiProvider::MinimaxAnthropic
+    let first_party_anthropic_url = (provider == ApiProvider::MinimaxAnthropic
         && codewhale_config::provider::is_exact_minimax_anthropic_route(
             codewhale_config::ProviderKind::MinimaxAnthropic,
             base_url,
-        )
-        && model.trim().eq_ignore_ascii_case(DEFAULT_MINIMAX_MODEL)
+        ))
+        || (provider == ApiProvider::Minimax
+            && codewhale_config::provider::is_minimax_anthropic_base_url(base_url));
+    first_party_anthropic_url && model.trim().eq_ignore_ascii_case(DEFAULT_MINIMAX_MODEL)
 }
 
 #[must_use]

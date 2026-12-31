@@ -267,9 +267,21 @@ pub(crate) fn output_ceiling_source(provider: ApiProvider, model: &str) -> Outpu
     if provider == ApiProvider::OpenaiCodex {
         return OutputCeilingSource::Unverified(CODEX_OAUTH_MAX_OUTPUT_TOKENS);
     }
+    // This arm is the Anthropic-family classifier, deliberately broader than
+    // the config crate's `is_fixed_dual_wire_family`: both dialect identities
+    // of the dual-wire families (plus Anthropic/Openmodel) share the
+    // conservative output floor for models the static catalogue does not
+    // describe, whatever the wire.
     if matches!(
         provider,
-        ApiProvider::Anthropic | ApiProvider::MinimaxAnthropic | ApiProvider::Openmodel
+        ApiProvider::Anthropic
+            | ApiProvider::Minimax
+            | ApiProvider::MinimaxAnthropic
+            | ApiProvider::Openmodel
+            | ApiProvider::ModelstudioTokenPlan
+            | ApiProvider::ModelstudioTokenPlanAnthropic
+            | ApiProvider::ModelstudioCodingPlan
+            | ApiProvider::ModelstudioCodingPlanAnthropic
     ) && crate::models::max_output_tokens_for_model(model).is_none()
     {
         return OutputCeilingSource::Unverified(ANTHROPIC_UNKNOWN_MAX_OUTPUT_TOKENS);
@@ -977,6 +989,52 @@ mod tests {
         assert_eq!(
             output_ceiling_source(ApiProvider::Openmodel, "claude-future-99"),
             OutputCeilingSource::Unverified(64_000)
+        );
+        // Fixed dual-wire family routes (both wires) use the same
+        // Anthropic-family floor for catalogued-but-unlisted and unknown model
+        // ids; only the payload mode follows the wire.
+        for provider in [
+            ApiProvider::Minimax,
+            ApiProvider::ModelstudioTokenPlan,
+            ApiProvider::ModelstudioTokenPlanAnthropic,
+            ApiProvider::ModelstudioCodingPlan,
+            ApiProvider::ModelstudioCodingPlanAnthropic,
+        ] {
+            assert_eq!(
+                output_ceiling_source(provider, crate::config::MINIMAX_M2_7_HIGHSPEED_MODEL),
+                OutputCeilingSource::Unverified(64_000),
+                "{provider:?}"
+            );
+            assert_eq!(
+                output_ceiling_source(provider, "vendor-unknown-model"),
+                OutputCeilingSource::Unverified(64_000),
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_selected_minimax_highspeed_keeps_the_anthropic_output_cap() {
+        let _lock = crate::test_support::lock_test_env();
+        let _codewhale = crate::test_support::EnvVarGuard::remove("CODEWHALE_MAX_OUTPUT_TOKENS");
+        let _deepseek = crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
+        assert_eq!(
+            effective_max_output_tokens_for_route(
+                ApiProvider::Minimax,
+                crate::config::MINIMAX_M2_7_HIGHSPEED_MODEL,
+                None,
+            ),
+            64_000,
+            "wire-selected MiniMax highspeed must not clamp to the 8K uncatalogued cap"
+        );
+        assert_eq!(
+            effective_max_output_tokens_for_route(
+                ApiProvider::MinimaxAnthropic,
+                crate::config::MINIMAX_M2_7_HIGHSPEED_MODEL,
+                None,
+            ),
+            64_000,
+            "legacy MinimaxAnthropic keeps the same floor"
         );
     }
 

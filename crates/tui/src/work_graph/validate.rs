@@ -101,6 +101,42 @@ impl std::fmt::Display for ValidationReport {
 
 impl std::error::Error for ValidationReport {}
 
+/// Whether a recorded reasoning receipt predates the current route
+/// capabilities in a way that stays structurally valid: on the upgraded
+/// wire-selected MiniMax M3 Anthropic route (provider `minimax` + exact
+/// first-party `/anthropic` URL + M3 model, with no surrounding whitespace),
+/// base-era snapshots recorded `Unavailable` for every requested tier —
+/// including `Off` and `Auto`, which the upgraded route now reports directly,
+/// and effort tiers, which now report enabled-granularity. Tolerating a
+/// recorded `Unavailable` for those three upgraded expectations on this route
+/// only is a compatible upgrade, not corruption; any other route, any padded
+/// endpoint, or any other recorded value against a changed expectation still
+/// violates.
+fn recorded_unavailability_matches_upgraded_route(
+    effective: super::ReasoningEffortTier,
+    constrained: Option<super::ReasoningEffortTier>,
+    api_provider: crate::config::ApiProvider,
+    endpoint_identity: &str,
+    model: &str,
+) -> bool {
+    use super::ReasoningEffortTier::{
+        Auto, Off, ThinkingEnabledGranularityUnavailable, Unavailable,
+    };
+    matches!(effective, Unavailable)
+        && api_provider == crate::config::ApiProvider::Minimax
+        && endpoint_identity.trim() == endpoint_identity
+        && codewhale_config::provider::is_minimax_anthropic_base_url(endpoint_identity)
+        && crate::config::is_exact_minimax_anthropic_m3_route(
+            api_provider,
+            endpoint_identity,
+            model,
+        )
+        && matches!(
+            constrained,
+            Some(Off | Auto | ThinkingEnabledGranularityUnavailable)
+        )
+}
+
 /// Validate a whole snapshot. `Ok(())` or every violation found.
 pub fn validate(snapshot: &WorkGraphSnapshot) -> Result<(), ValidationReport> {
     let mut violations = Vec::new();
@@ -334,7 +370,15 @@ fn check_structural(snapshot: &WorkGraphSnapshot, out: &mut Vec<Violation>) {
                     model.as_deref().expect("bounded above"),
                 ),
             };
-            if constrained.is_some_and(|expected| *effective != expected) {
+            if constrained.is_some_and(|expected| *effective != expected)
+                && !recorded_unavailability_matches_upgraded_route(
+                    *effective,
+                    constrained,
+                    api_provider,
+                    endpoint_identity.as_deref().expect("bounded above"),
+                    model.as_deref().expect("bounded above"),
+                )
+            {
                 out.push(Violation {
                     code: ValidationCode::Structural,
                     message: "activity effective reasoning is impossible for its recorded route"
@@ -630,5 +674,77 @@ fn check_v8_history_bounded_monotonic(snapshot: &WorkGraphSnapshot, out: &mut Ve
                 ),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded_upgrade_tolerance_tests {
+    use super::super::ReasoningEffortTier as Tier;
+    use super::super::ReasoningEffortTier::{
+        Auto as TierAuto, High as TierHigh, Off as TierOff,
+        ThinkingEnabledGranularityUnavailable as TierGranular, Unavailable as TierUnavailable,
+    };
+    use super::recorded_unavailability_matches_upgraded_route;
+    use crate::config::ApiProvider;
+
+    #[test]
+    fn legacy_unavailable_against_upgraded_minimax_m3_tiers_stays_valid() {
+        for constrained in [Some(TierOff), Some(TierAuto), Some(TierGranular)] {
+            assert!(recorded_unavailability_matches_upgraded_route(
+                Tier::Unavailable,
+                constrained,
+                ApiProvider::Minimax,
+                "https://api.minimax.io/anthropic",
+                "MiniMax-M3",
+            ));
+        }
+    }
+
+    #[test]
+    fn every_other_mismatch_against_a_changed_expectation_violates() {
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Tier::High,
+            Some(TierGranular),
+            ApiProvider::Minimax,
+            "https://api.minimax.io/anthropic",
+            "MiniMax-M3",
+        ));
+        // Non-target routes, padded endpoints, and non-upgraded expectations
+        // never receive legacy tolerance.
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Tier::Unavailable,
+            Some(TierOff),
+            ApiProvider::Minimax,
+            " https://api.minimax.io/anthropic",
+            "MiniMax-M3",
+        ));
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Tier::Unavailable,
+            Some(TierHigh),
+            ApiProvider::Minimax,
+            "https://api.minimax.io/v1",
+            "MiniMax-M3",
+        ));
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Tier::Unavailable,
+            Some(TierOff),
+            ApiProvider::MinimaxAnthropic,
+            "https://api.minimax.io/anthropic",
+            "MiniMax-M3",
+        ));
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Tier::Unavailable,
+            Some(Tier::High),
+            ApiProvider::Zai,
+            "https://api.z.ai/api/coding/paas/v4",
+            "glm-4.6",
+        ));
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Tier::Unavailable,
+            Some(TierUnavailable),
+            ApiProvider::Minimax,
+            "https://api.minimax.io/anthropic",
+            "MiniMax-M3",
+        ));
     }
 }

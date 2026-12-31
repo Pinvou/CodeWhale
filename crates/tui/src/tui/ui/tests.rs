@@ -3869,6 +3869,71 @@ fn create_test_app() -> App {
     app
 }
 
+/// A loaded session on a wire-selected dual-wire route (`wire = "anthropic"`
+/// on minimax) must install the vendor Anthropic base URL and limits in the
+/// active route state via `resolve_loaded_session_route`, and the wire
+/// override paired with that URL resolves an Anthropic Messages candidate
+/// (`messages` endpoint key), not a Chat candidate on the Anthropic URL. A
+/// route without the wire override must instead install Chat's base URL.
+#[test]
+fn resolve_loaded_session_route_threads_wire_selected_endpoint() {
+    let _home = SettingsHomeGuard::new();
+    let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+    let _minimax_anthropic_base =
+        crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+    let mut app = create_test_app();
+    app.set_provider_identity(ApiProvider::Minimax, "minimax");
+    app.model = "MiniMax-M3".to_string();
+    app.auto_model = false;
+
+    let anthropic: Config = toml::from_str(
+        r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+api_key = "session-restore-key"
+model = "MiniMax-M3"
+"#,
+    )
+    .expect("minimax wire config parses");
+    super::session_state::resolve_loaded_session_route(&mut app, &anthropic);
+    assert_eq!(
+        app.active_route_base_url,
+        crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        "restored wire-selected route must expose the vendor Anthropic endpoint"
+    );
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::AnthropicMessages),
+        "session restore must install the wire-true protocol from the config's wire key"
+    );
+    assert!(
+        app.active_route_limits.is_some(),
+        "the restored route installs its resolved limits"
+    );
+
+    let chat: Config = toml::from_str(
+        r#"
+provider = "minimax"
+[providers.minimax]
+api_key = "session-restore-key"
+model = "MiniMax-M3"
+"#,
+    )
+    .expect("minimax chat config parses");
+    super::session_state::resolve_loaded_session_route(&mut app, &chat);
+    assert_eq!(
+        app.active_route_base_url,
+        crate::config::DEFAULT_MINIMAX_BASE_URL,
+        "an unchosen wire key keeps the Chat endpoint"
+    );
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::ChatCompletions),
+        "an unchosen wire key restores the Chat protocol"
+    );
+}
+
 #[test]
 fn autosave_snapshot_sanitizes_a_poisoned_live_root_set() {
     // Round-39 minor 11: the autosave belt's non-identity case — a live set
@@ -21602,6 +21667,7 @@ async fn provider_switch_auth_error_restores_previous_provider_and_model() {
     app.onboarding_needs_api_key = false;
     app.api_key_env_only = true;
     app.active_context_window_override = Some(1_000_000);
+    app.active_route_protocol = Some(codewhale_config::provider::WireFormat::Responses);
     let mut engine = mock_engine_handle();
     let mut config = Config {
         provider: Some("deepseek".to_string()),
@@ -21633,6 +21699,11 @@ async fn provider_switch_auth_error_restores_previous_provider_and_model() {
     .await;
     assert_eq!(app.api_provider, ApiProvider::Moonshot);
     assert_eq!(app.active_context_window_override, Some(262_144));
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::ChatCompletions),
+        "a successful switch must install the resolved candidate protocol"
+    );
     assert_eq!(config.provider.as_deref(), Some("moonshot"));
     assert!(app.pending_provider_switch.is_some());
 
@@ -21645,6 +21716,11 @@ async fn provider_switch_auth_error_restores_previous_provider_and_model() {
 
     assert_eq!(app.api_provider, ApiProvider::Deepseek);
     assert_eq!(app.model, "deepseek-v4-pro");
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::Responses),
+        "rollback must restore the previous route protocol"
+    );
     assert_eq!(app.active_context_window_override, Some(1_000_000));
     assert!(!app.model_ids_passthrough);
     assert!(!app.offline_mode);

@@ -63,14 +63,18 @@ pub struct RouteRequest {
     /// for adjusting a route's effective limits: the candidate itself is
     /// immutable once minted.
     pub limit_overrides: Vec<SourcedLimitOverride>,
-    /// Explicit wire-format override for `ProviderKind::Custom` routes.
+    /// Explicit wire-format override for `Custom` and Fixed dual-wire routes
+    /// (`Minimax`, `ModelstudioTokenPlan`, `ModelstudioCodingPlan`).
     ///
-    /// The Custom descriptor's static policy is Chat Completions for backward
-    /// compatibility; a per-config `[providers.<name>] wire = "responses" |
-    /// "anthropic" | "chat"` table must mint a wire-true candidate so the
-    /// billing receipt, preflight, and the per-turn client binding all read
-    /// the same protocol. Ignored for every other kind: built-ins keep their
-    /// descriptor policy.
+    /// A per-config `[providers.<name>] wire = "responses" | "anthropic" |
+    /// "chat"` table must mint a wire-true candidate so the billing receipt,
+    /// preflight, and per-turn client binding all read the same protocol and
+    /// endpoint key as the base-URL resolver. The Fixed dual-wire families
+    /// accept only [`RequestProtocol::AnthropicMessages`]; their `Responses`
+    /// and `ChatCompletions` values fall back to the descriptor policy. Other
+    /// built-in kinds ignore stray overrides. Combined with an explicit
+    /// `base_url_override`, the explicit URL is kept and the protocol and
+    /// endpoint key follow the override.
     pub wire_override: Option<RequestProtocol>,
 }
 
@@ -261,26 +265,60 @@ impl RouteResolver {
             selected.capabilities = RouteCapabilities::default();
             selected.pricing = PricingSku::UnknownOrStale;
         }
-        // The Custom-only wire channel, bound once: the endpoint-key remap
-        // here and the protocol selection further down must read the same
-        // override, or a future edit to one `Custom` gate silently desyncs
-        // the key from the protocol. Built-ins keep their descriptor policy
-        // even if a stray override is set.
-        let wire_override = (provider_kind == ProviderKind::Custom)
-            .then_some(req.wire_override)
-            .flatten();
+        // The per-config wire channel, bound once: the endpoint-key remap here
+        // and the protocol selection further down must read the same override,
+        // or a future edit to one kind gate silently desyncs the key from the
+        // protocol. Fixed dual-wire families accept only Anthropic Messages
+        // (they have no Responses endpoint); other built-ins keep their
+        // descriptor policy even if a stray override is set.
+        let wire_override = req.wire_override.filter(|protocol| {
+            crate::provider::provider_kind_accepts_wire_protocol(provider_kind, *protocol)
+        });
         if let Some(protocol_override) = wire_override {
-            // A per-config `wire` override names the endpoint the custom
-            // table actually serves; the static descriptor policy stays Chat
+            // A per-config `wire` override names the endpoint the table
+            // actually serves; the static descriptor policy stays Chat
             // Completions for backward compatibility, so the candidate's
             // endpoint key and protocol must come from the override (the
             // tui route layer reads `[providers.<name>] wire` into the
-            // request; see `route_runtime::custom_wire_override_for`).
+            // request; see `route_runtime::route_wire_override_for`).
             selected.endpoint_key = match protocol_override {
                 RequestProtocol::Responses => "responses".to_string(),
                 RequestProtocol::AnthropicMessages => "messages".to_string(),
-                RequestProtocol::ChatCompletions => selected.endpoint_key,
+                RequestProtocol::ChatCompletions => "chat".to_string(),
             };
+        }
+        let protocol = wire_override
+            .or_else(|| descriptor.protocol_for_endpoint(&selected.endpoint_key))
+            .ok_or_else(|| RouteError::UnsupportedModelProtocol {
+                provider: provider_id.clone(),
+                model: selected.wire_model_id.as_str().to_string(),
+                endpoint_key: selected.endpoint_key.clone(),
+            })?;
+        // Keep the endpoint key truthful for legacy fixed-Anthropic identities
+        // too: they carry descriptor protocol AnthropicMessages but catalog
+        // rows still seed `endpoint_key = "chat"`.
+        let endpoint_key = if protocol == RequestProtocol::AnthropicMessages
+            && selected.endpoint_key != "messages"
+        {
+            "messages".to_string()
+        } else {
+            selected.endpoint_key.clone()
+        };
+        if crate::provider::is_modelstudio_family(provider_kind) {
+            // Model Studio's documented server-side search is a Token Plan
+            // Chat/Responses capability on the exact Token Plan Chat
+            // endpoint. Official cross-plan URLs, Anthropic endpoints, and
+            // custom URLs must not inherit that capability.
+            let effective_base_url = req
+                .base_url_override
+                .as_deref()
+                .unwrap_or_else(|| descriptor.default_base_url());
+            let token_plan_chat_url = effective_base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL);
+            if protocol == RequestProtocol::AnthropicMessages || !token_plan_chat_url {
+                selected.capabilities.server_side_web_search = super::CapabilityState::Unknown;
+            }
         }
         if provider_kind == ProviderKind::Zai {
             let effective_base_url = req
@@ -305,19 +343,29 @@ impl RouteResolver {
             );
         }
 
-        let protocol = wire_override
-            .or_else(|| descriptor.protocol_for_endpoint(&selected.endpoint_key))
-            .ok_or_else(|| RouteError::UnsupportedModelProtocol {
-                provider: provider_id.clone(),
-                model: selected.wire_model_id.as_str().to_string(),
-                endpoint_key: selected.endpoint_key.clone(),
-            })?;
+        // A fixed dual-wire family's Anthropic override names the vendor
+        // Messages endpoint; pair it with that endpoint's default base URL
+        // when the caller did not supply one (callers that resolved config
+        // pass the mode-aware URL explicitly). The `mode` argument is `None`
+        // here, so a Model Studio caller that resolves a wire override without
+        // a `base_url_override` would receive the Token-Plan Messages URL
+        // regardless of the table's plan `mode`; every live caller passes a
+        // mode-aware URL — keep that invariant when adding callers.
+        let default_wire_base_url = (wire_override == Some(RequestProtocol::AnthropicMessages))
+            .then(|| {
+                crate::provider::fixed_dual_wire_default_base_url(
+                    provider_kind,
+                    None,
+                    Some("anthropic"),
+                )
+            })
+            .flatten();
         let endpoint = ResolvedEndpoint {
-            base_url: req
-                .base_url_override
-                .clone()
-                .unwrap_or_else(|| descriptor.default_base_url().to_string()),
-            endpoint_key: selected.endpoint_key,
+            base_url: req.base_url_override.clone().unwrap_or_else(|| {
+                default_wire_base_url
+                    .map_or_else(|| descriptor.default_base_url().to_string(), str::to_string)
+            }),
+            endpoint_key,
             protocol,
         };
 

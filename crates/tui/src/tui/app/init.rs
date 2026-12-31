@@ -377,55 +377,60 @@ impl App {
         push_enabled_provider_model(&mut enabled_provider_models, &provider_identity, &model);
         let active_context_window_override = config.context_window_for_provider_config(provider);
         let configured_route_base_url = effective_auth_config.deepseek_base_url();
-        let (active_route_limits, active_route_base_url, active_context_window_source) =
-            if auto_model {
+        let (
+            active_route_limits,
+            active_route_base_url,
+            active_route_protocol,
+            active_context_window_source,
+        ) = if auto_model {
+            (
+                active_context_window_override.map(|window| RouteLimits {
+                    context_tokens: Some(u64::from(window)),
+                    ..RouteLimits::default()
+                }),
+                configured_route_base_url,
+                None,
+                if active_context_window_override.is_some() {
+                    crate::route_runtime::ContextWindowSource::Configured
+                } else {
+                    crate::route_runtime::ContextWindowSource::Fallback
+                },
+            )
+        } else {
+            let saved_provider_model = config
+                .provider_config_for(provider)
+                .and_then(|provider| provider.model.as_deref());
+            crate::route_runtime::resolve_route_candidate_with_context_metadata(
+                provider,
+                Some(&model),
+                saved_provider_model,
+                Some(configured_route_base_url.clone()),
+                active_context_window_override,
+                None,
+                // The launch identity's wire — `effective_auth_config` is
+                // scoped to the same identity that resolved
+                // `configured_route_base_url` above, which is not always
+                // the ambient selection: `settings.default_provider` can
+                // re-point the launch at a different custom table, and
+                // the Fixed dual-wire families select their vendor
+                // Anthropic endpoint from the same `wire` key.
+                crate::route_runtime::route_wire_override_for(&effective_auth_config, provider),
+            )
+            .map(|resolution| {
                 (
-                    active_context_window_override.map(|window| RouteLimits {
-                        context_tokens: Some(u64::from(window)),
-                        ..RouteLimits::default()
-                    }),
-                    configured_route_base_url,
-                    if active_context_window_override.is_some() {
-                        crate::route_runtime::ContextWindowSource::Configured
-                    } else {
-                        crate::route_runtime::ContextWindowSource::Fallback
-                    },
+                    crate::route_budget::known_route_limits(resolution.candidate.limits()),
+                    resolution.candidate.endpoint().base_url.clone(),
+                    Some(resolution.candidate.protocol()),
+                    resolution.context_window.source,
                 )
-            } else {
-                let saved_provider_model = config
-                    .provider_config_for(provider)
-                    .and_then(|provider| provider.model.as_deref());
-                crate::route_runtime::resolve_route_candidate_with_context_metadata(
-                    provider,
-                    Some(&model),
-                    saved_provider_model,
-                    Some(configured_route_base_url.clone()),
-                    active_context_window_override,
-                    None,
-                    // The launch identity's dialect — `effective_auth_config`
-                    // is scoped to the same identity that resolved
-                    // `configured_route_base_url` above, which is not always
-                    // the ambient selection: `settings.default_provider` can
-                    // re-point the launch at a different custom table.
-                    (provider == ApiProvider::Custom)
-                        .then(|| {
-                            crate::route_runtime::custom_wire_override_for(&effective_auth_config)
-                        })
-                        .flatten(),
-                )
-                .map(|resolution| {
-                    (
-                        crate::route_budget::known_route_limits(resolution.candidate.limits()),
-                        resolution.candidate.endpoint().base_url.clone(),
-                        resolution.context_window.source,
-                    )
-                })
-                .unwrap_or((
-                    None,
-                    configured_route_base_url,
-                    crate::route_runtime::ContextWindowSource::Fallback,
-                ))
-            };
+            })
+            .unwrap_or((
+                None,
+                configured_route_base_url,
+                None,
+                crate::route_runtime::ContextWindowSource::Fallback,
+            ))
+        };
         let reasoning_effort_explicit = config.fleet_operator_reasoning_applied
             || settings.reasoning_effort.is_some()
             || config.reasoning_effort_is_explicit();
@@ -827,6 +832,7 @@ impl App {
             model_ids_passthrough,
             active_route_limits,
             active_route_base_url,
+            active_route_protocol,
             active_context_window_source,
             active_context_window_override,
             pending_provider_switch: None,

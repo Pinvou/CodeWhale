@@ -1309,6 +1309,7 @@ pub(crate) struct PendingProviderSwitch {
     pub previous_model_ids_passthrough: bool,
     pub previous_route_limits: Option<RouteLimits>,
     pub previous_route_base_url: String,
+    pub previous_route_protocol: Option<codewhale_config::provider::WireFormat>,
     pub previous_context_window_source: crate::route_runtime::ContextWindowSource,
     pub previous_context_window_override: Option<u32>,
     pub previous_config: Config,
@@ -1557,6 +1558,10 @@ pub struct App {
     /// (notably Kimi Code's bare `k3`) is never inferred from a provider name
     /// alone.
     pub active_route_base_url: String,
+    /// Resolved wire protocol for the active runtime route when it was
+    /// installed from a resolved candidate. `None` means the state was
+    /// derived from config without a candidate protocol.
+    pub active_route_protocol: Option<codewhale_config::provider::WireFormat>,
     /// Provenance for `active_route_limits`' effective context window. This
     /// is an operator-facing receipt, not a claim about provider billing.
     pub active_context_window_source: crate::route_runtime::ContextWindowSource,
@@ -5750,10 +5755,12 @@ impl App {
     pub fn set_active_route_resolution(
         &mut self,
         base_url: impl Into<String>,
+        protocol: Option<codewhale_config::provider::WireFormat>,
         limits: RouteLimits,
         context_window_source: crate::route_runtime::ContextWindowSource,
     ) {
         self.active_route_base_url = base_url.into();
+        self.active_route_protocol = protocol;
         self.set_active_route_limits(limits);
         self.active_context_window_source = context_window_source;
     }

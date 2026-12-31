@@ -164,12 +164,16 @@ pub struct ProviderConfigToml {
     pub mode: Option<String>,
     /// Wire dialect override. Named custom-provider tables accept
     /// `responses`, `anthropic` (or `messages`/`claude`), and `chat` or
-    /// `openai` (the Chat Completions default); dual-protocol built-in
-    /// vendors (DeepSeek, MiniMax, Model Studio) accept `openai` (default)
-    /// or `anthropic` (Messages). An unrecognized value falls back to the
-    /// default policy — custom tables log a warning as they degrade, while
-    /// a built-in vendor's dialect space is silently `openai`/`anthropic`.
-    /// Not a separate catalog provider — a power-user toggle.
+    /// `openai` (the Chat Completions default). The fixed dual-wire built-in
+    /// vendors (MiniMax, Model Studio) accept `anthropic` (Messages) to select
+    /// the vendor Anthropic endpoint; other values are ignored. DeepSeek's TUI
+    /// route and dispatch do not take this override — its vendor Messages
+    /// opt-in is the `deepseek-anthropic` provider identity/alias — although
+    /// config-crate `resolve_deepseek_base_url` still uses `wire = "anthropic"`
+    /// to select the config `base_url`. Other built-in vendors ignore the key.
+    /// An unrecognized value falls back to the default policy and is logged
+    /// as a warning against the owning table. Not a separate catalog provider
+    /// — a power-user toggle.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -3241,7 +3245,7 @@ impl ConfigToml {
                 explicit_api_key_for_endpoint,
                 xiaomi_mimo_mode.as_deref(),
             )
-        } else if is_modelstudio_family(provider) {
+        } else if provider::is_modelstudio_family(provider) {
             resolve_modelstudio_base_url(
                 configured_base_url,
                 provider,
@@ -3399,14 +3403,16 @@ impl ConfigToml {
         // selection resolves — a typo warning that points at `relay_a` while
         // the degraded dialect came from `[providers.custom]` would send the
         // user to the wrong table.
-        let custom_table_label = if provider == ProviderKind::Custom
-            && matches!(provider_source, ProviderSource::Config)
-        {
-            self.named_custom_provider_id()
-                .unwrap_or("custom")
-                .to_string()
+        let route_wire_table = if provider == ProviderKind::Custom {
+            if matches!(provider_source, ProviderSource::Config) {
+                self.named_custom_provider_id()
+                    .unwrap_or("custom")
+                    .to_string()
+            } else {
+                "custom".to_string()
+            }
         } else {
-            "custom".to_string()
+            provider.provider().provider_config_key().to_string()
         };
         let route = crate::route::RouteResolver::new()
             .resolve(&crate::route::RouteRequest {
@@ -3415,17 +3421,15 @@ impl ConfigToml {
                 saved_provider_model: None,
                 base_url_override: Some(base_url.clone()),
                 limit_overrides: Vec::new(),
-                // provider_cfg above is the active custom table (named or
-                // legacy); its dialect is the same fact the tui route layer
-                // threads, so this receipt cannot disagree with the turn.
-                wire_override: (provider == ProviderKind::Custom)
-                    .then(|| {
-                        provider::wire_dialect_override(
-                            &custom_table_label,
-                            provider_cfg.wire.as_deref(),
-                        )
-                    })
-                    .flatten(),
+                // provider_cfg above supplies the endpoint and the active
+                // table's `wire`; use the shared kind mapping (Custom plus
+                // Fixed dual-wire families) so this receipt cannot disagree
+                // with the tui route layer or the per-turn client.
+                wire_override: provider::provider_wire_override_for(
+                    provider,
+                    &route_wire_table,
+                    provider_cfg.wire.as_deref(),
+                ),
             })
             .ok();
 
@@ -4633,51 +4637,6 @@ fn moonshot_base_url_uses_kimi_code(base_url: &str) -> bool {
         || normalized.starts_with("https://api.kimi.ai/coding/")
 }
 
-/// Dual-wire vendors: dialect is config (`wire`), not a separate ProviderKind.
-/// The `anthropic` alias tail is the canonical parse in
-/// [`provider::wire_dialect_prefers_anthropic`] — the built-in dialect space
-/// only ever branches openai/anthropic, so it shares that alias list rather
-/// than keeping a second one that can drift.
-fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
-    if matches!(
-        kind,
-        ProviderKind::DeepseekAnthropic
-            | ProviderKind::MinimaxAnthropic
-            | ProviderKind::ModelstudioTokenPlanAnthropic
-            | ProviderKind::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
-    provider::wire_dialect_prefers_anthropic(wire)
-}
-
-fn modelstudio_mode_is_coding_plan(kind: ProviderKind, mode: Option<&str>) -> bool {
-    if matches!(
-        kind,
-        ProviderKind::ModelstudioCodingPlan | ProviderKind::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
-    let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    let normalized = raw.to_ascii_lowercase().replace(['_', ' '], "-");
-    matches!(
-        normalized.as_str(),
-        "coding-plan" | "coding" | "codingplan" | "dashscope-coding" | "code"
-    )
-}
-
-fn is_modelstudio_family(kind: ProviderKind) -> bool {
-    matches!(
-        kind,
-        ProviderKind::ModelstudioTokenPlan
-            | ProviderKind::ModelstudioTokenPlanAnthropic
-            | ProviderKind::ModelstudioCodingPlan
-            | ProviderKind::ModelstudioCodingPlanAnthropic
-    )
-}
-
 fn resolve_modelstudio_base_url(
     configured: Option<String>,
     kind: ProviderKind,
@@ -4687,14 +4646,9 @@ fn resolve_modelstudio_base_url(
     if let Some(url) = configured.filter(|value| !value.trim().is_empty()) {
         return url;
     }
-    let coding = modelstudio_mode_is_coding_plan(kind, mode);
-    let anthropic = wire_prefers_anthropic(kind, wire);
-    match (coding, anthropic) {
-        (true, true) => MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL.to_string(),
-        (true, false) => DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL.to_string(),
-        (false, true) => MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL.to_string(),
-        (false, false) => DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string(),
-    }
+    provider::fixed_dual_wire_default_base_url(kind, mode, wire)
+        .unwrap_or(DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL)
+        .to_string()
 }
 
 fn resolve_minimax_base_url(
@@ -4705,11 +4659,9 @@ fn resolve_minimax_base_url(
     if let Some(url) = configured.filter(|value| !value.trim().is_empty()) {
         return url;
     }
-    if wire_prefers_anthropic(kind, wire) {
-        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string()
-    } else {
-        DEFAULT_MINIMAX_BASE_URL.to_string()
-    }
+    provider::fixed_dual_wire_default_base_url(kind, None, wire)
+        .unwrap_or(DEFAULT_MINIMAX_BASE_URL)
+        .to_string()
 }
 
 fn resolve_deepseek_base_url(
@@ -4725,6 +4677,15 @@ fn resolve_deepseek_base_url(
     } else {
         DEFAULT_DEEPSEEK_BASE_URL.to_string()
     }
+}
+
+/// DeepSeek config-crate base-URL selector: the legacy
+/// `deepseek-anthropic` identity or `wire = "anthropic"` selects the vendor
+/// `/anthropic` base URL. TUI route/dispatch still ignores `wire` for
+/// DeepSeek; other dual-wire kinds resolve through the shared
+/// [`provider::fixed_dual_wire_default_base_url`] mapping.
+fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
+    kind == ProviderKind::DeepseekAnthropic || provider::wire_dialect_prefers_anthropic(wire)
 }
 
 fn xiaomi_mimo_base_url_for_mode(mode: &str) -> Option<&'static str> {
@@ -4938,8 +4899,9 @@ fn minimax_official_route_parts(base_url: &str) -> Option<(&str, Option<&str>)> 
 /// consumes the canonical lists directly, so a list edit reaches officialness
 /// automatically and cannot drift from the wire surfaces reading the same sets.
 /// The MiniMax arms likewise consume [`provider::MINIMAX_OFFICIAL_AUTHORITIES`]:
-/// `Minimax` covers bare and `/v1` hosts and `MinimaxAnthropic` covers
-/// `/anthropic`. Like their exact-route gates they fold scheme/authority case
+/// `Minimax` covers bare and `/v1` hosts plus the wire-selected `/anthropic`
+/// Messages route, and `MinimaxAnthropic` covers `/anthropic`. Like their
+/// exact-route gates they fold scheme/authority case
 /// but keep paths case-sensitive; only surrounding-whitespace trimming differs
 /// (officialness rejects padded URLs fail-closed).
 #[must_use]
@@ -4990,8 +4952,17 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
         // case-sensitive like the exact route gates (`/V1` is a neighboring
         // spelling, not the documented route).
         ProviderKind::Minimax => {
+            // Bare hosts and `/v1` are the Chat route; `/anthropic` is the
+            // vendor's Messages endpoint on the same official hosts, sharing
+            // MiniMax credentials and model namespace. Officialness is scoped
+            // to the URL family (it has no `wire` input), so `/anthropic` is
+            // accepted even when a table omits `wire = "anthropic"` and the
+            // route therefore still speaks Chat; route protocol selection
+            // remains wire-driven. `minimax_official_route_parts` matches
+            // `base_url` without `.trim()` so padded URLs and `/<case-variant>`
+            // stay fail-closed.
             minimax_official_route_parts(base_url).is_some_and(|(authority, path)| {
-                matches!(path, None | Some("v1"))
+                matches!(path, None | Some("v1") | Some("anthropic"))
                     && provider::MINIMAX_OFFICIAL_AUTHORITIES
                         .iter()
                         .any(|official| authority.eq_ignore_ascii_case(official))
@@ -5025,6 +4996,32 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
             "https://api.edenai.run/v3" | "https://api.eu.edenai.run/v3"
         ),
         ProviderKind::Concentrate => normalized == DEFAULT_CONCENTRATE_BASE_URL,
+        // All four Model Studio plan/dialect kinds can select either plan's
+        // Chat or Anthropic URL via `mode`/`wire` (all share one credential
+        // slot), so the family officialness set must include all four
+        // first-party URLs to avoid dropping even literal config keys on
+        // cross-plan `mode`. Like the MiniMax arm this is URL-family scoped
+        // and does not depend on `wire`; padded or path-case variants stay
+        // fail-closed.
+        ProviderKind::ModelstudioTokenPlan
+        | ProviderKind::ModelstudioTokenPlanAnthropic
+        | ProviderKind::ModelstudioCodingPlan
+        | ProviderKind::ModelstudioCodingPlanAnthropic => {
+            official_https_route_matches(
+                base_url,
+                "token-plan.ap-southeast-1.maas.aliyuncs.com",
+                "compatible-mode/v1",
+            ) || official_https_route_matches(
+                base_url,
+                "token-plan.ap-southeast-1.maas.aliyuncs.com",
+                "apps/anthropic",
+            ) || official_https_route_matches(base_url, "coding-intl.dashscope.aliyuncs.com", "v1")
+                || official_https_route_matches(
+                    base_url,
+                    "coding-intl.dashscope.aliyuncs.com",
+                    "apps/anthropic",
+                )
+        }
         // Custom routes have no Codewhale-owned official endpoint. The
         // descriptor URL is a schema placeholder, never a credential scope.
         ProviderKind::Custom => false,
@@ -5036,6 +5033,22 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
                     .to_ascii_lowercase()
         }
     }
+}
+
+/// Non-trimming counterpart to `provider::is_exact_https_route` for
+/// `provider_base_url_is_official`: scheme and authority compare
+/// ASCII-case-insensitively, path compares case-sensitively, trailing slashes
+/// are ignored, and leading/trailing whitespace is rejected outright (the
+/// explicit guard below; the shared matcher would silently trim it).
+fn official_https_route_matches(
+    base_url: &str,
+    expected_authority: &str,
+    expected_path: &str,
+) -> bool {
+    if base_url.trim() != base_url {
+        return false;
+    }
+    provider::is_exact_https_route(base_url, expected_authority, expected_path)
 }
 
 fn base_url_is_custom_for_provider(provider: ProviderKind, base_url: &str) -> bool {

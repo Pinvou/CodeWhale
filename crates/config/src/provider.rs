@@ -645,11 +645,12 @@ pub fn is_exact_zai_chat_route(kind: ProviderKind, base_url: &str) -> bool {
 /// shared by exact-route and officialness gates.
 ///
 /// [`is_exact_minimax_chat_route`] and the `Minimax` officialness arm accept
-/// bare and `/v1` spellings; [`is_exact_minimax_anthropic_route`] and the
-/// `MinimaxAnthropic` officialness arm accept `/anthropic`. The exact route
-/// gates and officialness arms both fold scheme/host case and compare paths
-/// case-sensitively; the exact gates trim surrounding whitespace, while
-/// officialness deliberately does not.
+/// bare and `/v1` spellings; the `Minimax` officialness arm also covers the
+/// wire-selected `/anthropic` Messages route, and
+/// [`is_exact_minimax_anthropic_route`] / the `MinimaxAnthropic` officialness
+/// arm accept `/anthropic`. The exact route gates and officialness arms both
+/// fold scheme/host case and compare paths case-sensitively; the exact gates
+/// trim surrounding whitespace, while officialness deliberately does not.
 pub const MINIMAX_OFFICIAL_AUTHORITIES: &[&str] = &["api.minimax.io", "api.minimaxi.com"];
 
 /// Whether a configured route is one of MiniMax's exact first-party OpenAI
@@ -1858,6 +1859,161 @@ pub fn wire_dialect_prefers_anthropic(wire: Option<&str>) -> bool {
     )
 }
 
+/// Whether a provider kind honors a parsed per-config wire override protocol.
+///
+/// `Custom` tables gain the three-way dialect switch, and the Fixed
+/// dual-wire families ([`is_fixed_dual_wire_family`]) have a native
+/// Anthropic Messages endpoint alongside their Chat Completions endpoint, so
+/// only [`WireFormat::AnthropicMessages`] is meaningful there. Other built-ins
+/// keep their descriptor policy and ignore stray overrides. Exported across
+/// crates so TUI wire-route consumers share this accepted-protocol policy
+/// rather than re-deriving it per site; consumers that need the family list
+/// itself (capability floors, probe routing) use [`is_fixed_dual_wire_family`].
+#[must_use]
+pub fn provider_kind_accepts_wire_protocol(kind: ProviderKind, protocol: WireFormat) -> bool {
+    match kind {
+        ProviderKind::Custom => true,
+        _ if is_fixed_dual_wire_family(kind) => protocol == WireFormat::AnthropicMessages,
+        _ => false,
+    }
+}
+
+/// Whether `kind` is one of the Fixed dual-wire vendor families (MiniMax,
+/// Model Studio Token/Coding Plan): the kinds whose primary table serves a
+/// native Anthropic Messages endpoint alongside Chat Completions, so a
+/// per-config `wire = "anthropic"` switches protocol on the same table.
+/// Pure kind classifier; plan `mode` and wire-dialect parsing live in
+/// [`fixed_dual_wire_default_base_url`] and [`wire_dialect_override`].
+/// Wire-honoring kinds additionally include `Custom`, which is covered by
+/// [`provider_kind_accepts_wire_protocol`] instead.
+#[must_use]
+pub fn is_fixed_dual_wire_family(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::Minimax
+            | ProviderKind::ModelstudioTokenPlan
+            | ProviderKind::ModelstudioCodingPlan
+    )
+}
+
+/// Map a provider kind's per-config `wire` dialect to the override the route
+/// resolver, readiness, runtime route, client binding, and config receipt
+/// should apply.
+///
+/// This is the single source of truth for which kinds honor `wire` and for
+/// which parsed override each kind accepts:
+/// - `Custom` tables support the three-way `responses` / `anthropic` / `chat`
+///   dialect switch through [`wire_dialect_override`].
+/// - The Fixed dual-wire families (`Minimax`, `ModelstudioTokenPlan`,
+///   `ModelstudioCodingPlan`) accept only [`WireFormat::AnthropicMessages`].
+///   A `responses` or `chat` value is ignored so the route stays on the
+///   descriptor's Chat Completions policy.
+/// - Every other built-in kind ignores per-config `wire` overrides.
+///
+/// `table` names the config table in the unrecognized-dialect warning.
+#[must_use]
+pub fn provider_wire_override_for(
+    kind: ProviderKind,
+    table: &str,
+    wire: Option<&str>,
+) -> Option<WireFormat> {
+    match kind {
+        ProviderKind::Custom => wire_dialect_override(table, wire),
+        _ if provider_kind_accepts_wire_protocol(kind, WireFormat::AnthropicMessages) => {
+            wire_dialect_override(table, wire)
+                .filter(|protocol| provider_kind_accepts_wire_protocol(kind, *protocol))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `kind` is in the Model Studio plan family (legacy `*Anthropic`
+/// aliases included). Pure kind classifier; plan `mode` and `wire` dialect
+/// selection live in [`fixed_dual_wire_default_base_url`].
+pub(crate) fn is_modelstudio_family(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::ModelstudioTokenPlan
+            | ProviderKind::ModelstudioTokenPlanAnthropic
+            | ProviderKind::ModelstudioCodingPlan
+            | ProviderKind::ModelstudioCodingPlanAnthropic
+    )
+}
+
+/// Whether a Model Studio `mode` value selects the Coding Plan endpoint.
+fn modelstudio_mode_is_coding_plan(mode: Option<&str>) -> bool {
+    let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let normalized = raw.to_ascii_lowercase().replace(['_', ' '], "-");
+    matches!(
+        normalized.as_str(),
+        "coding-plan" | "coding" | "codingplan" | "dashscope-coding" | "code"
+    )
+}
+
+/// The default vendor base URL for a Fixed dual-wire family selected by its
+/// per-config `wire` dialect (and Model Studio plan `mode`).
+///
+/// Returns `None` for kinds outside the Fixed dual-wire families. An explicit
+/// configured `base_url` always wins at the caller; this supplies the family's
+/// built-in endpoint pair so a wire-selected Anthropic route never dispatches
+/// to the Chat host and vice versa. Legacy `*Anthropic` kinds force the
+/// vendor Anthropic endpoint regardless of `wire`.
+#[must_use]
+pub fn fixed_dual_wire_default_base_url(
+    kind: ProviderKind,
+    mode: Option<&str>,
+    wire: Option<&str>,
+) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Minimax | ProviderKind::MinimaxAnthropic => {
+            let anthropic =
+                kind == ProviderKind::MinimaxAnthropic || wire_dialect_prefers_anthropic(wire);
+            Some(if anthropic {
+                DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+            } else {
+                DEFAULT_MINIMAX_BASE_URL
+            })
+        }
+        ProviderKind::ModelstudioTokenPlan
+        | ProviderKind::ModelstudioTokenPlanAnthropic
+        | ProviderKind::ModelstudioCodingPlan
+        | ProviderKind::ModelstudioCodingPlanAnthropic => {
+            let coding = matches!(
+                kind,
+                ProviderKind::ModelstudioCodingPlan | ProviderKind::ModelstudioCodingPlanAnthropic
+            ) || modelstudio_mode_is_coding_plan(mode);
+            let anthropic = matches!(
+                kind,
+                ProviderKind::ModelstudioTokenPlanAnthropic
+                    | ProviderKind::ModelstudioCodingPlanAnthropic
+            ) || wire_dialect_prefers_anthropic(wire);
+            Some(match (coding, anthropic) {
+                (true, true) => MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+                (true, false) => DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+                (false, true) => MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+                (false, false) => DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a base URL is one of MiniMax's first-party Anthropic-compatible
+/// Messages endpoints — the kind-free analog of the Model Studio Anthropic
+/// predicates. Route predicates that accept both the legacy
+/// `minimax-anthropic` identity and the wire-selected `minimax` +
+/// `wire = "anthropic"` route combine this with their own kind gate. The
+/// authority list is shared with [`MINIMAX_OFFICIAL_AUTHORITIES`] so a new
+/// regional host edits one list.
+#[must_use]
+pub fn is_minimax_anthropic_base_url(base_url: &str) -> bool {
+    MINIMAX_OFFICIAL_AUTHORITIES
+        .iter()
+        .any(|authority| is_exact_https_route(base_url, authority, "anthropic"))
+}
+
 /// Whether a per-config `wire` dialect string names the OpenAI Responses
 /// endpoint. See [`wire_dialect_prefers_anthropic`] for the sharing contract.
 #[must_use]
@@ -1882,13 +2038,16 @@ pub fn wire_dialect_prefers_responses(wire: Option<&str>) -> bool {
 /// The wire override a per-config `wire` dialect asks for: `Some(Responses)` /
 /// `Some(AnthropicMessages)` when the string names that endpoint, `None` for
 /// `chat` / absent / unrecognized values (the static descriptor policy
-/// applies). The resolver honors the override only for `ProviderKind::Custom`,
-/// and every other consumer gates the same way, so the warning below can only
-/// fire for a custom table — `table` names it in the log, since several
-/// tables can coexist and the typo must be locatable. A non-empty
-/// unrecognized value is most likely a typo of the one string that switches
-/// the endpoint's protocol, so it is logged before degrading to the default
-/// policy — the parse stays total and forward-compatible.
+/// applies).
+///
+/// Callers that need the provider-kind filter (including the resolver,
+/// readiness, runtime route, client, and config receipt) should use
+/// [`provider_wire_override_for`], which applies this parse and then drops
+/// protocols the kind has no endpoint for. `table` names the config table in
+/// the log, since several tables can coexist and a typo must be locatable. A
+/// non-empty unrecognized value is most likely a typo of one of the strings
+/// that switches the endpoint's protocol, so it is logged before degrading to
+/// the default policy — the parse stays total and forward-compatible.
 #[must_use]
 pub fn wire_dialect_override(table: &str, wire: Option<&str>) -> Option<WireFormat> {
     if wire_dialect_prefers_responses(wire) {
@@ -1905,7 +2064,7 @@ pub fn wire_dialect_override(table: &str, wire: Option<&str>) -> Option<WireForm
                 tracing::warn!(
                     table = %table,
                     dialect = %raw,
-                    "unrecognized custom-provider wire dialect; using the default Chat Completions policy"
+                    "unrecognized provider wire dialect; using the default Chat Completions policy"
                 );
             }
         }
@@ -2219,6 +2378,164 @@ mod tests {
             events[0].message.contains("unrecognized"),
             "warning must describe the degrade: {:?}",
             events[0].message
+        );
+    }
+
+    #[test]
+    fn provider_wire_override_mapping_is_shared_and_kind_filtered() {
+        for kind in [
+            ProviderKind::Minimax,
+            ProviderKind::ModelstudioTokenPlan,
+            ProviderKind::ModelstudioCodingPlan,
+        ] {
+            assert_eq!(
+                provider_wire_override_for(kind, TEST_TABLE, Some("anthropic")),
+                Some(WireFormat::AnthropicMessages),
+                "{kind:?}"
+            );
+            assert_eq!(
+                provider_wire_override_for(kind, TEST_TABLE, Some("responses")),
+                None,
+                "{kind:?}: fixed families have no Responses endpoint"
+            );
+            assert_eq!(
+                provider_wire_override_for(kind, TEST_TABLE, Some("chat")),
+                None,
+                "{kind:?}"
+            );
+            assert_eq!(provider_wire_override_for(kind, TEST_TABLE, None), None);
+        }
+        assert_eq!(
+            provider_wire_override_for(ProviderKind::Custom, TEST_TABLE, Some("responses")),
+            Some(WireFormat::Responses)
+        );
+        assert_eq!(
+            provider_wire_override_for(ProviderKind::Custom, TEST_TABLE, Some("anthropic")),
+            Some(WireFormat::AnthropicMessages)
+        );
+        assert_eq!(
+            provider_wire_override_for(ProviderKind::Custom, TEST_TABLE, Some("chat")),
+            None
+        );
+        assert_eq!(
+            provider_wire_override_for(ProviderKind::Openai, TEST_TABLE, Some("responses")),
+            None
+        );
+
+        // A typo on a fixed dual-wire table warns with the same table label
+        // contract as a Custom table.
+        let captured = CapturedEvents::default();
+        tracing::subscriber::with_default(captured.clone(), || {
+            assert_eq!(
+                provider_wire_override_for(ProviderKind::Minimax, "minimax", Some("respones")),
+                None
+            );
+        });
+        let events = captured.events();
+        assert_eq!(events.len(), 1, "only the typo warns: {events:?}");
+        assert_eq!(events[0].field("table"), Some("minimax"));
+        assert_eq!(events[0].field("dialect"), Some("respones"));
+    }
+
+    #[test]
+    fn is_fixed_dual_wire_family_classifies_exactly_the_three_families() {
+        for kind in [
+            ProviderKind::Minimax,
+            ProviderKind::ModelstudioTokenPlan,
+            ProviderKind::ModelstudioCodingPlan,
+        ] {
+            assert!(is_fixed_dual_wire_family(kind), "{kind:?}");
+        }
+        for kind in [
+            ProviderKind::Custom,
+            ProviderKind::Anthropic,
+            ProviderKind::Deepseek,
+            ProviderKind::MinimaxAnthropic,
+            ProviderKind::ModelstudioTokenPlanAnthropic,
+            ProviderKind::ModelstudioCodingPlanAnthropic,
+        ] {
+            assert!(!is_fixed_dual_wire_family(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn deepseek_and_anthropic_wire_keys_are_ignored_by_the_shared_mapping() {
+        // The TUI DeepSeek route deliberately ignores `wire`; only
+        // `resolve_deepseek_base_url` (a separate config base-URL selector)
+        // honors it. The shared mapping must not mint a Messages override for
+        // either DeepSeek identity or for the Anthropic kind, whose wire is
+        // descriptor policy — document the exclusion by pinning it.
+        for (kind, table) in [
+            (ProviderKind::Deepseek, "deepseek"),
+            (ProviderKind::DeepseekAnthropic, "deepseek_anthropic"),
+            (ProviderKind::Anthropic, "anthropic"),
+        ] {
+            assert_eq!(
+                provider_wire_override_for(kind, table, Some("anthropic")),
+                None,
+                "{kind:?}: wire is not a TUI protocol switch for this kind"
+            );
+        }
+    }
+
+    #[test]
+    fn is_minimax_anthropic_base_url_matches_only_the_exact_official_routes() {
+        for url in [
+            "https://api.minimax.io/anthropic",
+            "https://api.minimaxi.com/anthropic",
+            "https://api.minimax.io/anthropic/",
+            "https://api.minimax.io/anthropic//",
+            // Whitespace padding is NOT rejected by this route gate: it trims
+            // like the transport (`is_exact_https_route`). The fail-closed
+            // padding contract lives in officialness instead.
+            " https://api.minimax.io/anthropic",
+        ] {
+            assert!(is_minimax_anthropic_base_url(url), "{url}");
+        }
+        for url in [
+            "https://api.minimax.io/Anthropic",
+            "https://api.minimax.io/v1",
+            "https://api.minimax.io",
+            "http://api.minimax.io/anthropic",
+            "https://api.example.com/anthropic",
+        ] {
+            assert!(!is_minimax_anthropic_base_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn fixed_dual_wire_default_base_url_tracks_wire_and_modelstudio_mode() {
+        assert_eq!(
+            fixed_dual_wire_default_base_url(ProviderKind::Minimax, None, Some("anthropic")),
+            Some(DEFAULT_MINIMAX_ANTHROPIC_BASE_URL)
+        );
+        assert_eq!(
+            fixed_dual_wire_default_base_url(ProviderKind::Minimax, None, Some("responses")),
+            Some(DEFAULT_MINIMAX_BASE_URL)
+        );
+        assert_eq!(
+            fixed_dual_wire_default_base_url(
+                ProviderKind::ModelstudioTokenPlan,
+                None,
+                Some("anthropic")
+            ),
+            Some(MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL)
+        );
+        assert_eq!(
+            fixed_dual_wire_default_base_url(
+                ProviderKind::ModelstudioTokenPlan,
+                Some("coding-plan"),
+                Some("anthropic")
+            ),
+            Some(MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL)
+        );
+        assert_eq!(
+            fixed_dual_wire_default_base_url(ProviderKind::ModelstudioCodingPlan, None, None),
+            Some(DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL)
+        );
+        assert_eq!(
+            fixed_dual_wire_default_base_url(ProviderKind::Openai, None, Some("anthropic")),
+            None
         );
     }
 

@@ -772,6 +772,7 @@ fn minimax_anthropic_routes_use_catalog_limits_and_messages_protocol() {
             route.endpoint().protocol,
             RequestProtocol::AnthropicMessages
         );
+        assert_eq!(route.endpoint().endpoint_key, "messages");
         assert_eq!(
             route.endpoint().base_url,
             "https://api.minimax.io/anthropic"
@@ -1719,6 +1720,48 @@ fn qwen_native_search_is_exact_to_token_plan_responses_routes() {
             "{base_url} must not inherit Token Plan Responses search"
         );
     }
+
+    // The Anthropic wire override also clears the Chat-only search capability
+    // even when the base URL stays the exact Token Plan Chat endpoint.
+    let anthropic_wire = resolver
+        .resolve(&RouteRequest {
+            explicit_provider: Some(ProviderKind::ModelstudioTokenPlan),
+            model_selector: Some(LogicalModelRef::from("qwen3.8-max")),
+            saved_provider_model: None,
+            base_url_override: Some(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string()),
+            limit_overrides: Vec::new(),
+            wire_override: Some(RequestProtocol::AnthropicMessages),
+        })
+        .expect("wire-selected Token Plan route resolves");
+    assert_eq!(
+        anthropic_wire.capabilities().server_side_web_search,
+        CapabilityState::Unknown,
+        "Anthropic Messages must not inherit Token Plan Chat search"
+    );
+
+    // Legacy fixed-Anthropic identities resolve descriptor protocol Messages
+    // even without a wire override; the Chat-only search gate and endpoint key
+    // must still follow that resolved protocol.
+    let legacy_anthropic = resolver
+        .resolve(&RouteRequest {
+            explicit_provider: Some(ProviderKind::ModelstudioTokenPlanAnthropic),
+            model_selector: Some(LogicalModelRef::from("qwen3.8-max")),
+            saved_provider_model: None,
+            base_url_override: Some(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string()),
+            limit_overrides: Vec::new(),
+            wire_override: None,
+        })
+        .expect("legacy Model Studio Anthropic route resolves");
+    assert_eq!(
+        legacy_anthropic.protocol(),
+        RequestProtocol::AnthropicMessages
+    );
+    assert_eq!(legacy_anthropic.endpoint().endpoint_key, "messages");
+    assert_eq!(
+        legacy_anthropic.capabilities().server_side_web_search,
+        CapabilityState::Unknown,
+        "legacy Messages identity must not inherit Token Plan Chat search"
+    );
 }
 
 #[test]
@@ -1969,9 +2012,139 @@ fn custom_wire_override_mints_a_wire_true_candidate() {
     assert_eq!(chat.endpoint().endpoint_key, "chat");
 }
 
-/// The override channel is Custom-only: built-ins keep their descriptor
-/// policy even when a request carries a wire override, so a stray override
-/// cannot silently rewire a first-party route.
+#[test]
+fn fixed_dual_wire_families_honor_anthropic_wire_override() {
+    let resolver = RouteResolver::new();
+    for (provider, model, base_url) in [
+        (
+            ProviderKind::Minimax,
+            "MiniMax-M3",
+            crate::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ),
+    ] {
+        let resolved = resolver
+            .resolve(&RouteRequest {
+                explicit_provider: Some(provider),
+                model_selector: Some(LogicalModelRef::from(model)),
+                saved_provider_model: None,
+                base_url_override: Some(base_url.to_string()),
+                limit_overrides: Vec::new(),
+                wire_override: Some(RequestProtocol::AnthropicMessages),
+            })
+            .expect("fixed dual-wire route resolves");
+        assert_eq!(resolved.protocol(), RequestProtocol::AnthropicMessages);
+        assert_eq!(resolved.endpoint().endpoint_key, "messages");
+        assert_eq!(resolved.endpoint().base_url, base_url);
+    }
+}
+
+/// Fixed dual-wire families have no Responses endpoint: only an Anthropic
+/// override is honored, while `Responses`/`ChatCompletions` stay on the
+/// descriptor's Chat Completions policy instead of minting an impossible
+/// protocol/endpoint pair.
+#[test]
+fn fixed_dual_wire_families_ignore_non_anthropic_overrides() {
+    let resolver = RouteResolver::new();
+    for (provider, model, base_url) in [
+        (
+            ProviderKind::Minimax,
+            "MiniMax-M3",
+            crate::DEFAULT_MINIMAX_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "qwen3.8-max",
+            crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "qwen3.8-max",
+            crate::DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+        ),
+    ] {
+        for wire_override in [
+            Some(RequestProtocol::Responses),
+            Some(RequestProtocol::ChatCompletions),
+            None,
+        ] {
+            let resolved = resolver
+                .resolve(&RouteRequest {
+                    explicit_provider: Some(provider),
+                    model_selector: Some(LogicalModelRef::from(model)),
+                    saved_provider_model: None,
+                    base_url_override: Some(base_url.to_string()),
+                    limit_overrides: Vec::new(),
+                    wire_override,
+                })
+                .expect("fixed dual-wire route resolves");
+            assert_eq!(
+                resolved.protocol(),
+                RequestProtocol::ChatCompletions,
+                "{provider:?} wire={wire_override:?}"
+            );
+            assert_eq!(
+                resolved.endpoint().endpoint_key,
+                "chat",
+                "{provider:?} wire={wire_override:?}"
+            );
+            assert_eq!(resolved.endpoint().base_url, base_url);
+        }
+    }
+}
+
+/// An Anthropic override without an explicit base URL resolves to the
+/// family's vendor Messages default rather than pairing Messages with the
+/// descriptor's Chat URL.
+#[test]
+fn fixed_dual_wire_anthropic_override_without_base_url_uses_vendor_messages_default() {
+    let resolver = RouteResolver::new();
+    for (provider, model, expected_url) in [
+        (
+            ProviderKind::Minimax,
+            "MiniMax-M3",
+            crate::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ),
+    ] {
+        let resolved = resolver
+            .resolve(&RouteRequest {
+                explicit_provider: Some(provider),
+                model_selector: Some(LogicalModelRef::from(model)),
+                saved_provider_model: None,
+                base_url_override: None,
+                limit_overrides: Vec::new(),
+                wire_override: Some(RequestProtocol::AnthropicMessages),
+            })
+            .expect("fixed dual-wire Anthropic route resolves");
+        assert_eq!(resolved.protocol(), RequestProtocol::AnthropicMessages);
+        assert_eq!(resolved.endpoint().endpoint_key, "messages");
+        assert_eq!(resolved.endpoint().base_url, expected_url, "{provider:?}");
+    }
+}
+
+/// The override channel is limited to `Custom` and the Fixed dual-wire
+/// families: other built-ins keep their descriptor policy even when a request
+/// carries a wire override, so a stray override cannot silently rewire a
+/// first-party route.
 #[test]
 fn wire_override_is_ignored_for_builtin_kinds() {
     let resolver = RouteResolver::new();
