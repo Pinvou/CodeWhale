@@ -527,7 +527,10 @@ pub struct EngineConfig {
     /// exempt on every provider: it keeps its declared schema and is never
     /// sent as strict.
     pub strict_tool_mode: bool,
-    /// Provider-neutral tool schema projection, independent of `tool_choice`.
+    /// Provider-neutral tool schema projection. `auto` leaves `tool_choice`
+    /// to strict projection commit/thinking rules; `relaxed` skips strict
+    /// preparation and (under route-gated `strict_tool_mode`) still forces
+    /// parent `required` when thinking is disabled.
     pub tool_schema_policy: crate::config::ToolSchemaPolicy,
     /// Workshop / large-tool-output routing (#548). `None` disables routing.
     pub workshop: Option<crate::tools::large_output_router::WorkshopConfig>,

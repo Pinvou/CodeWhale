@@ -4713,11 +4713,12 @@ async fn run_doctor(
     println!();
     println!("{}", "API Connectivity:".bold());
     let api_target = doctor_api_target(config);
-    // Configured-vs-active honesty (DGF-01): doctor describes the route a
-    // session launched NOW would resolve. It cannot see inside an already
-    // running session, which keeps the route it resolved at its own launch.
+    // Configured-vs-active honesty (DGF-01): sibling route fields describe the
+    // configured base route; strict_tool_mode below adds launch-prepared saved
+    // settings, workspace, project, and fresh-launch Fleet merges. A resumed or
+    // already running session keeps the route it resolved at launch.
     println!(
-        "  · scope: configured base route for provider/model/base_url (strict_tool_mode below adds launch-prepared workspace, project, and Fleet merges); a running session keeps the route it resolved at launch (its TUI header shows the live route)"
+        "  · scope: configured base route for provider/model/base_url; strict_tool_mode below adds launch-prepared saved-settings, workspace, project, and Fleet merges for a fresh launch (resumed sessions skip the Fleet route); a running session keeps the route it resolved at launch (its TUI header shows the live route)"
     );
     println!("  · provider: {}", api_target.provider);
     println!(
@@ -7095,8 +7096,9 @@ fn run_doctor_json(
         "base_url": crate::doctor::structural_url_authority(&api_target.base_url),
         "default_text_model": api_target.model,
         // DGF-01: sibling route fields describe the base config route; only
-        // strict_tool_mode applies project/Fleet launch merges. A running
-        // session keeps its launch-time route.
+        // strict_tool_mode applies the launch-prepared saved-settings, project,
+        // and fresh-launch Fleet merges. A resumed or running session keeps
+        // its launch-time route.
         "route_scope": "configured_base_route",
         "model_resolution": match api_target.resolution {
             DoctorModelResolution::Resolved => "resolved",
@@ -7521,12 +7523,13 @@ struct DoctorStrictToolModeStatus {
 
 fn doctor_api_target(config: &Config) -> DoctorApiTarget {
     let provider = config.api_provider();
-    // Report the model through the same resolver the live client uses at
-    // session launch (`client.rs` → `resolve_runtime_route`), so doctor's
-    // answer matches what a session started now would actually serve —
-    // saved provider models, alias normalization, and roster preference
-    // included — instead of re-deriving a config default that can diverge
-    // from the engine (DGF-01, dogfood 2026-08-02).
+    // Report the configured base route's model through the same resolver the
+    // live client uses (`client.rs` → `resolve_runtime_route`) for alias
+    // normalization and roster preference. Saved `/model` settings
+    // (`default_provider`/`provider_models`/`default_model`) and project/Fleet
+    // launch overlays are intentionally only applied by the launch-aware
+    // `strict_tool_mode` verdict below; this field keeps the configured base
+    // route scope (see the human scope line / JSON `route_scope`).
     let (model, resolution) =
         match crate::route_runtime::resolve_runtime_route(config, provider, None) {
             Ok(route) => (route.model.clone(), DoctorModelResolution::Resolved),
@@ -7543,6 +7546,16 @@ fn doctor_api_target(config: &Config) -> DoctorApiTarget {
     }
 }
 
+fn doctor_strict_tool_mode_disabled_status() -> DoctorStrictToolModeStatus {
+    DoctorStrictToolModeStatus {
+        enabled: false,
+        status: "disabled",
+        function_strict_sent: false,
+        message: "disabled".to_string(),
+        recommended_base_url: None,
+    }
+}
+
 fn doctor_strict_tool_mode_status_for_launch(
     config: &Config,
     workspace: &Path,
@@ -7554,30 +7567,23 @@ fn doctor_strict_tool_mode_status_for_launch(
     if !config.strict_tool_mode.unwrap_or(false) {
         return doctor_strict_tool_mode_status(config);
     }
-    // Mirror the fresh-launch config preparation in `run_interactive_with_notice`
-    // before reading launch identity/model via the shared `config.rs` helpers.
+    // Prepare the fresh-launch config in one place (shared with
+    // `run_interactive_with_notice`) and load persisted settings once for both
+    // the project approval baseline and the launch identity/model derivation.
+    let settings = crate::settings::Settings::load_persisted_read_only().unwrap_or_default();
+    let saved_permission_posture = if no_project_config {
+        None
+    } else {
+        settings.permission_posture.clone()
+    };
     let mut launch_config = config.clone();
-    merge_user_workspace_config(
+    if prepare_fresh_launch_config(
         &mut launch_config,
         config_path_override.map(Path::to_path_buf),
         workspace,
-    );
-    if !no_project_config {
-        let saved_permission_posture = crate::settings::Settings::load_persisted_read_only()
-            .ok()
-            .and_then(|settings| settings.permission_posture);
-        merge_project_config_with_approval_baseline(
-            &mut launch_config,
-            workspace,
-            saved_permission_posture.as_deref(),
-        );
-    }
-    let explicit_route_override = crate::config::explicit_launch_provider_override().is_some()
-        || crate::config::explicit_launch_model_override().is_some();
-    if apply_selected_fleet_operator_for_launch(
-        &mut launch_config,
-        workspace,
-        explicit_route_override,
+        no_project_config,
+        saved_permission_posture.as_deref(),
+        true,
         false,
     )
     .is_err()
@@ -7591,29 +7597,31 @@ fn doctor_strict_tool_mode_status_for_launch(
             recommended_base_url: None,
         };
     }
-    doctor_strict_tool_mode_status(&launch_config)
+    doctor_strict_tool_mode_status_with_settings(&launch_config, &settings)
 }
 
 fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus {
+    if !config.strict_tool_mode.unwrap_or(false) {
+        return doctor_strict_tool_mode_disabled_status();
+    }
+    let settings = crate::settings::Settings::load_persisted_read_only().unwrap_or_default();
+    doctor_strict_tool_mode_status_with_settings(config, &settings)
+}
+
+fn doctor_strict_tool_mode_status_with_settings(
+    config: &Config,
+    settings: &crate::settings::Settings,
+) -> DoctorStrictToolModeStatus {
     let flag = config.strict_tool_mode.unwrap_or(false);
     if !flag {
-        return DoctorStrictToolModeStatus {
-            enabled: false,
-            status: "disabled",
-            function_strict_sent: false,
-            message: "disabled".to_string(),
-            recommended_base_url: None,
-        };
+        return doctor_strict_tool_mode_disabled_status();
     }
 
-    let settings = crate::settings::Settings::load_persisted_read_only().unwrap_or_default();
-    let identity = crate::config::launch_provider_identity(config, &settings);
+    let identity = crate::config::launch_provider_identity(config, settings);
     let provider = identity.provider;
     let configured_model = config.default_model();
     let model =
-        crate::config::launch_model_for_identity(config, &settings, &identity, &configured_model);
-    let mut scoped = config.clone();
-    scoped.scope_to_provider_identity(&identity);
+        crate::config::launch_model_for_identity(config, settings, &identity, &configured_model);
     let resolved = crate::route_runtime::resolve_runtime_route_for_identity(
         config,
         &identity,
@@ -7645,45 +7653,70 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
             // Route resolution failed: `gate` must stay false so doctor never
             // reports `ready` for a launch whose model route does not resolve.
             // Never substitute `provider_wire_format_for_config` for the gate.
+            // Classify the endpoint from the prepared route view so a stale
+            // foreign legacy root `base_url` does not mislabel the canonical
+            // DeepSeek default the route layer would actually use.
+            let mut prepared = config.clone();
+            crate::route_runtime::prepare_route_config_in_place(&mut prepared, &identity);
             (
-                scoped.base_url_for_route(provider),
+                prepared.base_url_for_route(provider),
                 None,
-                scoped
+                prepared
                     .provider_config_for(provider)
                     .and_then(|p| p.path_suffix.clone()),
                 false,
             )
         }
     };
+    // DeepseekAnthropic's fixed wire is AnthropicMessages even when route
+    // resolution fails (`wire == None`), so the note applies there too.
     let messages_note = if provider == crate::config::ApiProvider::DeepseekAnthropic
-        && wire == Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+        && (wire.is_none()
+            || wire == Some(codewhale_config::provider::WireFormat::AnthropicMessages))
     {
         "; on DeepSeek Messages, tool_choice other than none is omitted while thinking is on the wire"
     } else {
         ""
     };
+    let auto_model = model.trim().eq_ignore_ascii_case("auto");
 
-    if gate && model.trim().eq_ignore_ascii_case("auto") {
-        return DoctorStrictToolModeStatus {
-            enabled: true,
-            status: "auto_model",
-            function_strict_sent: false,
-            message: "model = \"auto\" routes turns dynamically: strict_tool_mode applies only on turns routed to DeepSeek Chat on canonical /beta, not on Flash/Responses turns; on gate-passing Chat turns tool_choice is forced required only per policy commit and thinking rules".to_string(),
-            recommended_base_url: None,
-        };
-    }
-
-    if config.tool_schema_policy.unwrap_or_default() == crate::config::ToolSchemaPolicy::Relaxed {
+    // Relaxed policy takes precedence over the auto-model caveat (matching the
+    // docs order and pre-PR precedence); the gate-true message keeps the
+    // turn-routing caveat when the launch model is auto. An unresolved route
+    // (`resolved.is_err()`) still falls through to the endpoint taxonomy so a
+    // broken model selector is never reported as an enabled relaxed route.
+    if resolved.is_ok()
+        && config.tool_schema_policy.unwrap_or_default() == crate::config::ToolSchemaPolicy::Relaxed
+    {
         let message = if gate {
-            "enabled on canonical DeepSeek /beta Chat; relaxed sets engine Tool.strict = Some(false) without additional strict-schema preparation (Chat strips it to no wire strict key); parent tool_choice is required on the wire only when thinking is disabled (off/disabled/none/false) and omitted while thinking is enabled or unset (effective auto)"
+            let auto_caveat = if auto_model {
+                "model = \"auto\" routes turns dynamically, so strict_tool_mode applies only on turns routed to DeepSeek Chat on canonical /beta, not on Flash/Responses turns; "
+            } else {
+                ""
+            };
+            format!(
+                "enabled on canonical DeepSeek /beta Chat; {auto_caveat}relaxed sets engine Tool.strict = Some(false) without additional strict-schema preparation (Chat strips it to no wire strict key); parent tool_choice is required on the wire only when thinking is disabled (off/disabled/none/false) and omitted while thinking is enabled or unset (effective auto){messages_note}"
+            )
         } else {
-            "tool_schema_policy = relaxed sets engine Tool.strict = Some(false) without additional strict-schema preparation; strict_tool_mode is out of scope on this route so parent tool_choice follows normal route rules (not forced required by strict_tool_mode)"
+            format!(
+                "tool_schema_policy = relaxed sets engine Tool.strict = Some(false) without additional strict-schema preparation; strict_tool_mode is out of scope on this route so parent tool_choice follows normal route rules (not forced required by strict_tool_mode){messages_note}"
+            )
         };
         return DoctorStrictToolModeStatus {
             enabled: true,
             status: "schema_relaxed",
             function_strict_sent: false,
-            message: message.to_string(),
+            message,
+            recommended_base_url: None,
+        };
+    }
+
+    if gate && auto_model {
+        return DoctorStrictToolModeStatus {
+            enabled: true,
+            status: "auto_model",
+            function_strict_sent: false,
+            message: "model = \"auto\" routes turns dynamically: strict_tool_mode applies only on turns routed to DeepSeek Chat on canonical /beta, not on Flash/Responses turns; on gate-passing Chat turns tool_choice is forced required only per policy commit and thinking rules".to_string(),
             recommended_base_url: None,
         };
     }
@@ -7787,27 +7820,6 @@ fn doctor_tls_status(config: &Config) -> DoctorTlsStatus {
         insecure_skip_tls_verify,
         provider,
         message,
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeepSeekBaseUrlKind {
-    Beta,
-    NonBeta,
-}
-
-#[cfg(test)]
-fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
-    // Derived from the config crate's canonical predicates — the same ones the
-    // chat strip and the beta routing read — so the doctor's classifier cannot
-    // drift from the wire surfaces that report on it.
-    if crate::config::deepseek_base_url_is_canonical_beta(base_url) {
-        Some(DeepSeekBaseUrlKind::Beta)
-    } else if crate::config::deepseek_base_url_is_canonical_non_beta(base_url) {
-        Some(DeepSeekBaseUrlKind::NonBeta)
-    } else {
-        None
     }
 }
 
@@ -8513,6 +8525,40 @@ fn apply_selected_fleet_operator_for_launch(
     }
     *config = selected_config;
     Ok(true)
+}
+
+/// Apply the fresh-launch config overlays in one place so the interactive
+/// launch path and doctor's strict-verdict prediction cannot drift.
+///
+/// User workspace config is always merged; the project overlay (including a
+/// project `model`) is skipped with `--no-project-config`; the selected Fleet
+/// operator is applied only for fresh sessions (`apply_fleet`) unless an
+/// explicit launch provider/model override owns the route. `saved_permission_posture`
+/// is the caller-loaded settings baseline for the project approval merge.
+fn prepare_fresh_launch_config(
+    config: &mut Config,
+    config_path: Option<std::path::PathBuf>,
+    workspace: &Path,
+    no_project_config: bool,
+    saved_permission_posture: Option<&str>,
+    apply_fleet: bool,
+    explicit_reasoning_override: bool,
+) -> Result<()> {
+    merge_user_workspace_config(config, config_path, workspace);
+    if !no_project_config {
+        merge_project_config_with_approval_baseline(config, workspace, saved_permission_posture);
+    }
+    if apply_fleet {
+        let explicit_route_override = crate::config::explicit_launch_provider_override().is_some()
+            || crate::config::explicit_launch_model_override().is_some();
+        apply_selected_fleet_operator_for_launch(
+            config,
+            workspace,
+            explicit_route_override,
+            explicit_reasoning_override,
+        )?;
+    }
+    Ok(())
 }
 
 /// Resolve `project_instruction_imports` into the loader's opt-in set.
@@ -11279,27 +11325,22 @@ async fn run_interactive_with_notice(
     // or legacy $WORKSPACE/.deepseek/config.toml
     // unless --no-project-config was passed (#485).
     let mut merged_config = config.clone();
-    merge_user_workspace_config(&mut merged_config, cli.config.clone(), &workspace);
-    if !cli.no_project_config {
-        let saved_permission_posture = crate::settings::Settings::load_persisted()
+    let saved_permission_posture = if cli.no_project_config {
+        None
+    } else {
+        crate::settings::Settings::load_persisted()
             .ok()
-            .and_then(|settings| settings.permission_posture);
-        merge_project_config_with_approval_baseline(
-            &mut merged_config,
-            &workspace,
-            saved_permission_posture.as_deref(),
-        );
-    }
-    if resume_session_id.is_none() {
-        let explicit_route_override = crate::config::explicit_launch_provider_override().is_some()
-            || crate::config::explicit_launch_model_override().is_some();
-        apply_selected_fleet_operator_for_launch(
-            &mut merged_config,
-            &workspace,
-            explicit_route_override,
-            false,
-        )?;
-    }
+            .and_then(|settings| settings.permission_posture)
+    };
+    prepare_fresh_launch_config(
+        &mut merged_config,
+        cli.config.clone(),
+        &workspace,
+        cli.no_project_config,
+        saved_permission_posture.as_deref(),
+        resume_session_id.is_none(),
+        false,
+    )?;
     let config = &merged_config;
 
     if !cli.skip_onboarding {
@@ -14212,16 +14253,32 @@ mod doctor_endpoint_tests {
 
     #[test]
     fn doctor_known_base_urls_are_ascii_case_insensitive() {
+        let _sealed = crate::test_support::sealed_empty_settings_env();
         assert!(doctor_xiaomi_mimo_base_url_uses_token_plan(
             "HTTPS://TOKEN-PLAN-CN.XIAOMIMIMO.COM/V1/"
         ));
+        for base_url in [
+            "HTTPS://API.DEEPSEEK.COM/BETA/",
+            "https://api.deepseek.com/beta/",
+        ] {
+            let config = Config {
+                strict_tool_mode: Some(true),
+                base_url: Some(base_url.to_string()),
+                ..Default::default()
+            };
+            let status = doctor_strict_tool_mode_status(&config);
+            assert_eq!(status.status, "ready", "canonical beta {base_url}");
+        }
+        let non_beta = Config {
+            strict_tool_mode: Some(true),
+            base_url: Some("HTTPS://API.DEEPSEEK.COM/V1/".to_string()),
+            ..Default::default()
+        };
+        let status = doctor_strict_tool_mode_status(&non_beta);
+        assert_eq!(status.status, "fallback_non_beta");
         assert_eq!(
-            known_deepseek_base_url_kind("HTTPS://API.DEEPSEEK.COM/BETA/"),
-            Some(DeepSeekBaseUrlKind::Beta)
-        );
-        assert_eq!(
-            known_deepseek_base_url_kind("HTTPS://API.DEEPSEEK.COM/V1/"),
-            Some(DeepSeekBaseUrlKind::NonBeta)
+            status.recommended_base_url.as_deref(),
+            Some(crate::config::DEFAULT_DEEPSEEK_BASE_URL)
         );
     }
 
@@ -14261,6 +14318,12 @@ mod doctor_endpoint_tests {
         assert!(status.recommended_base_url.is_none());
         assert!(status.message.contains("Tool.strict = Some(false)"));
         assert!(status.message.contains("only when thinking is disabled"));
+        assert!(
+            status
+                .message
+                .contains("without additional strict-schema preparation")
+        );
+        assert!(!status.message.contains("sends function.strict"));
         assert_eq!(
             doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
             false
@@ -14298,6 +14361,10 @@ mod doctor_endpoint_tests {
         assert_eq!(
             doctor_strict_tool_mode_report_json(&status)["recommended_base_url"],
             "https://api.deepseek.com/beta"
+        );
+        assert_eq!(
+            strict_recommendation_line(crate::config::DEFAULT_DEEPSEEK_BASE_URL),
+            "Use the https://api.deepseek.com/beta endpoint for DeepSeek strict schemas."
         );
     }
 
@@ -14436,9 +14503,14 @@ mod doctor_endpoint_tests {
             );
 
             let status = doctor_strict_tool_mode_status(&config);
-            assert_ne!(
-                status.status, "ready",
-                "unresolved route must never be ready"
+            assert_eq!(
+                status.status, "provider_mismatch",
+                "unresolved route on canonical beta must classify as provider_mismatch"
+            );
+            assert!(
+                status.message.contains("unresolvable model selector"),
+                "message must name the unresolved route: {}",
+                status.message
             );
             assert!(!status.function_strict_sent);
             assert!(status.recommended_base_url.is_none());
@@ -14459,7 +14531,7 @@ mod doctor_endpoint_tests {
             ..Default::default()
         };
         let suffix_status = doctor_strict_tool_mode_status(&suffix_config);
-        assert_ne!(suffix_status.status, "fallback_non_beta");
+        assert_eq!(suffix_status.status, "provider_mismatch");
         assert!(suffix_status.recommended_base_url.is_none());
 
         let flash_non_beta = Config {
@@ -14470,7 +14542,7 @@ mod doctor_endpoint_tests {
             ..Default::default()
         };
         let flash_status = doctor_strict_tool_mode_status(&flash_non_beta);
-        assert_ne!(flash_status.status, "fallback_non_beta");
+        assert_eq!(flash_status.status, "provider_mismatch");
         assert!(flash_status.recommended_base_url.is_none());
 
         let mut openai_providers = crate::config::ProvidersConfig::default();
@@ -14550,6 +14622,173 @@ mod doctor_endpoint_tests {
         assert_eq!(on_status.status, "provider_mismatch");
         assert!(!on_status.function_strict_sent);
         assert!(on_status.message.contains("Fleet"));
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_relaxed_takes_precedence_over_auto_model() {
+        let _sealed = crate::test_support::sealed_empty_settings_env();
+        let config = Config {
+            default_text_model: Some("auto".to_string()),
+            strict_tool_mode: Some(true),
+            tool_schema_policy: Some(crate::config::ToolSchemaPolicy::Relaxed),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert!(status.enabled);
+        assert_eq!(status.status, "schema_relaxed");
+        assert!(!status.function_strict_sent);
+        assert!(status.message.contains("Tool.strict = Some(false)"));
+        assert!(
+            status.message.contains("Flash/Responses turns"),
+            "relaxed+auto message must keep the auto turn-routing caveat: {}",
+            status.message
+        );
+        assert!(status.message.contains("only when thinking is disabled"));
+        assert!(
+            !status.message.contains("only per policy commit"),
+            "relaxed skips the all-strict commit check: {}",
+            status.message
+        );
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_relaxed_unresolved_route_reports_mismatch() {
+        let sealed = crate::test_support::sealed_empty_settings_env();
+        let settings_path = sealed.0.path().join(".codewhale").join("settings.toml");
+        std::fs::write(
+            &settings_path,
+            "[provider_models]\ndeepseek = \"openai/gpt-4o\"\n",
+        )
+        .unwrap();
+        let config = Config {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            strict_tool_mode: Some(true),
+            tool_schema_policy: Some(crate::config::ToolSchemaPolicy::Relaxed),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert_eq!(status.status, "provider_mismatch");
+        assert!(!status.function_strict_sent);
+        assert!(status.message.contains("unresolvable model selector"));
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_deepseek_messages_note_follows_the_route() {
+        let _sealed = crate::test_support::sealed_empty_settings_env();
+        let anthropic = Config {
+            provider: Some("deepseek-anthropic".to_string()),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+        let status = doctor_strict_tool_mode_status(&anthropic);
+        assert_eq!(status.status, "provider_mismatch");
+        assert!(
+            status
+                .message
+                .contains("on DeepSeek Messages, tool_choice other than none is omitted"),
+            "resolved DeepSeek Messages verdict must carry the note: {}",
+            status.message
+        );
+
+        let relaxed = Config {
+            provider: Some("deepseek-anthropic".to_string()),
+            strict_tool_mode: Some(true),
+            tool_schema_policy: Some(crate::config::ToolSchemaPolicy::Relaxed),
+            ..Default::default()
+        };
+        let relaxed_status = doctor_strict_tool_mode_status(&relaxed);
+        assert_eq!(relaxed_status.status, "schema_relaxed");
+        assert!(
+            relaxed_status
+                .message
+                .contains("on DeepSeek Messages, tool_choice other than none is omitted"),
+            "relaxed DeepSeek Messages verdict must carry the note: {}",
+            relaxed_status.message
+        );
+
+        let other = Config {
+            provider: Some("openai".to_string()),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            !doctor_strict_tool_mode_status(&other)
+                .message
+                .contains("on DeepSeek Messages")
+        );
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_err_classifies_prepared_base_url_for_stale_foreign_root() {
+        let sealed = crate::test_support::sealed_empty_settings_env();
+        let settings_path = sealed.0.path().join(".codewhale").join("settings.toml");
+        std::fs::write(
+            &settings_path,
+            "[provider_models]\ndeepseek = \"openai/gpt-4o\"\n",
+        )
+        .unwrap();
+        let config = Config {
+            provider: Some("deepseek".to_string()),
+            // Foreign legacy root named another vendor; route preparation clears
+            // it so the selected DeepSeek route falls back to its beta default.
+            base_url: Some("https://openrouter.ai/api/v1".to_string()),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert_eq!(status.status, "provider_mismatch");
+        assert!(
+            status.message.contains("canonical /beta"),
+            "prepared route is canonical beta, not the stale foreign root: {}",
+            status.message
+        );
+        assert!(
+            !status
+                .message
+                .contains("this endpoint ships tools without strict reshaping")
+        );
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_for_launch_applies_successful_fleet_operator() {
+        let _sealed = crate::test_support::sealed_empty_settings_env();
+        let write_fleet = |workspace: &std::path::Path, provider: &str, model: &str| {
+            let fleets = workspace.join(".codewhale").join("fleets");
+            std::fs::create_dir_all(&fleets).unwrap();
+            std::fs::write(fleets.join("selected"), "Launch\n").unwrap();
+            std::fs::write(
+                fleets.join("launch.toml"),
+                format!(
+                    "schema = \"fleet\"\nschema_revision = 2\nname = \"Launch\"\n\n[operator]\nprovider = \"{provider}\"\nmodel = \"{model}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        let config = Config {
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+
+        let flash_workspace = tempfile::tempdir().unwrap();
+        write_fleet(flash_workspace.path(), "deepseek", "deepseek-v4-flash");
+        let flash =
+            doctor_strict_tool_mode_status_for_launch(&config, flash_workspace.path(), None, false);
+        assert_eq!(flash.status, "provider_mismatch");
+        assert!(!flash.function_strict_sent);
+
+        let pro_workspace = tempfile::tempdir().unwrap();
+        write_fleet(pro_workspace.path(), "deepseek", "deepseek-v4-pro");
+        let pro =
+            doctor_strict_tool_mode_status_for_launch(&config, pro_workspace.path(), None, false);
+        assert_eq!(pro.status, "ready");
+        assert!(pro.function_strict_sent);
     }
 
     #[test]

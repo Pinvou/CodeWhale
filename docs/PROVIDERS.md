@@ -12,8 +12,11 @@ is a first-class selectable provider route. `ALL` is the catalog/picker
 surface — one identity per vendor. Dual-wire dialect kinds (`*Anthropic`, e.g.
 `deepseek-anthropic`) and the Model Studio plan variants stay on the enum for
 serde and `provider_for_kind` but are deliberately **not** catalog rows:
-a plan is `mode`/`base_url` and a dialect is `wire = openai|anthropic` on the
-primary provider config (`crates/config/src/provider_kind.rs:221-226`). Hosted
+a plan is `mode`/`base_url`, while a dialect is `providers.<id>.wire` where the
+vendor's resolver consumes it (named custom tables, MiniMax, and Model Studio).
+Built-in DeepSeek is model-aware and ignores the `wire` key; its Anthropic
+Messages dialect is selected as `provider = "deepseek-anthropic"` (with its own
+`[providers.deepseek_anthropic]` table). Hosted
 routes, generic OpenAI-compatible endpoints, the OpenAI Codex/ChatGPT route,
 native Anthropic, and local runtimes all run the same terminal harness against
 the selected provider/model/base URL.
@@ -106,8 +109,11 @@ The canonical provider IDs are the 42 entries of `ProviderKind::ALL`
 `opencode-zen`, `meta`, `xai`, `mistral`, `telecomjs`, `modelstudio-token-plan`,
 `google`, `edenai`, `concentrate`, and `custom`.
 
-`deepseek-anthropic` is *not* on this list — it is a wire dialect of
-`deepseek`, reached with `wire = "anthropic"`, not a separate route to select.
+`deepseek-anthropic` is *not* on this catalog list — it is a dual-wire
+provider route selected as `provider = "deepseek-anthropic"` (with aliases)
+and its own `[providers.deepseek_anthropic]` table/tools; setting
+`[providers.deepseek] wire = "anthropic"` does not switch the built-in DeepSeek
+route to Messages.
 
 Use any of these surfaces to select a provider:
 

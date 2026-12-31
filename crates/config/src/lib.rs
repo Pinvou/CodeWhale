@@ -4865,14 +4865,15 @@ fn xiaomi_mimo_base_url_is_pay_as_you_go(base_url: &str) -> bool {
 /// `beta/chat/completions` (`client.rs`) — and, together with
 /// [`DEEPSEEK_CANONICAL_NON_BETA_URLS`], where the Responses dialect
 /// resolves its URL (`responses_api_url` keys on the union) and where the
-/// doctor reports the beta verdict once the stack's doctor layer wires it.
+/// doctor's strict gate applies on canonical beta.
 /// One constant so those consumers cannot drift; the TUI re-exports them.
 /// Membership here is the official family as well as the wire set.
 pub const DEEPSEEK_CANONICAL_BETA_URLS: &[&str] = &["https://api.deepseek.com/beta"];
 
 /// The canonical DeepSeek non-beta chat endpoints, lowercase with any
 /// trailing `/` trimmed: the chat wire strips `function.strict` here
-/// (only `/beta` supports it) and the doctor reports `fallback_non_beta`.
+/// (only `/beta` supports it) and the doctor reports `fallback_non_beta`
+/// when the URL is the only remaining gate blocker.
 /// The strict host gate (`url_is_official_deepseek_host` in the TUI) is
 /// deliberately broader than both canonical lists — any path on the hosts
 /// it recognizes — and every URL in these lists is pinned to pass that

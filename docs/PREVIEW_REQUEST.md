@@ -234,7 +234,8 @@ request.
 
 `tool_choice` is likewise read from the finished provider body, not the
 logical request: Anthropic may carry an object, Responses carries its mapped
-string, and DeepSeek thinking requests omit the field entirely.
+string, and DeepSeek thinking requests omit non-`none` choices while preserving
+an explicit `none` (`{"type":"none"}` / `"none"`).
 
 ## What the manifest tells you
 

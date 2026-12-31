@@ -752,9 +752,11 @@ on the bound transport client's facts (provider, `base_url`, `wire_format`, and
   the gate and receives no strict reshaping or `strict` flag from this mode.
 - Effective base URL is canonical `https://api.deepseek.com/beta` (ASCII case and
   trailing slash folded).
-- `path_suffix` is unset (`None`). Any `Some(...)` override (even `""` or
-  `"/beta/chat/completions"`) diverts `chat/completions` through
-  `api_url_with_suffix` instead of canonical beta routing.
+- `path_suffix` is unset (`None`). Any `Some(...)` override disables the gate
+  (even `""` or `"/beta/chat/completions"`): `chat/completions` is assembled
+  through `api_url_with_suffix` rather than the canonical beta routing switch.
+  A suffix that spells the beta path can resolve to the same final URL, but the
+  route still opts out of strict mode.
 
 On a gate-passing route strict projection runs in the engine turn surface and
 per-step rebuild, child sub-agent request schemas, and `/preview-request` (the ACP
@@ -769,11 +771,17 @@ the active request tool set** (`active_tools_for_request`):
   committed only when **every** active tool ends with `strict == Some(true)` —
   no schema refusal, no name-wall hit, and no author `strict: false` opt-out. Only
   then does every active tool ship with `strict: true` on `/beta/chat/completions`.
-- Otherwise the whole active set ships unshaped with authored schemas and no wire
-  `strict` key on non-Moonshot Chat (the fallback also clears authored
-  `strict: Some(true)` flags, and non-Moonshot Chat strips `strict: false`). Those
+- Otherwise the whole active set ships unshaped and no wire `strict` key on
+  non-Moonshot Chat (the fallback also clears authored `strict: Some(true)`
+  flags, and non-Moonshot Chat strips `strict: false`). On non-Moonshot Chat,
+  explicit non-strict tools still pass baseline schema normalization before
+  serialization, so wire schemas are not necessarily byte-identical to the
+  authored schema (see the registry-sanitization caveat below). Those
   non-strict requests route to standard `/v1/chat/completions` rather than
-  `/beta/chat/completions`.
+  `/beta/chat/completions`; a canonical beta base-URL spelling is folded
+  ASCII-case-insensitively, so `HTTPS://API.DEEPSEEK.COM/BETA` also falls back
+  to `/v1/chat/completions` while strict commits use lowercase
+  `beta/chat/completions`.
 - DeepSeek `/beta` (`deepseek-recipe` `resolve_output_constraint` and strict guide
   step 2) rejects mixed `strict: true` + non-strict tool arrays with HTTP 400
   (`Cannot use strict tool with non-strict tool in the same request`) whenever
@@ -809,18 +817,27 @@ the active request tool set** (`active_tools_for_request`):
   sent as `"auto"` on the wire when thinking is disabled, and omitted while
   thinking is enabled or unset (server default `auto`).
 
-On DeepSeek Anthropic Messages (`deepseek-anthropic`) routes — which do not
-enter this strict gate because their wire is `AnthropicMessages` — `tool_choice`
-also follows the final on-wire `thinking.type` (`build_anthropic_body`):
+On DeepSeek Anthropic Messages routes, `tool_choice` also follows the final
+on-wire `thinking.type` (`build_anthropic_body`). The rule is server-dialect
+scoped: it applies to first-class `deepseek-anthropic` routes and to
+Anthropic-wire routes whose endpoint is on an official DeepSeek host (for
+example a named custom-provider table with `wire = "anthropic"` at
+`https://api.deepseek.com/anthropic`). Those routes do not enter the Chat
+strict gate (the provider is not `deepseek`/`deepseek-cn`, and their wire is
+`AnthropicMessages`):
 
 - When `thinking.type` on the wire is not `"disabled"` (`adaptive`/`enabled`),
   forced choices (`required`/`any`/named `tool`) and `auto` are omitted (`auto`
   omission is behavior-neutral because server default is `auto`), while `none`
   is still sent as `{"type": "none"}`. `auto` is omitted deliberately even
-  though DeepSeek documents `auto` as supported.
-- When `thinking.type` on the wire is `"disabled"`, or `tool_choice` is `none`,
-  the mapped choice is written; non-DeepSeek Messages lanes keep their mapped
-  `tool_choice` unchanged.
+  though DeepSeek documents `auto` as supported. On the `deepseek-anthropic`
+  lane the wire shapes are `adaptive` (effort omitted/thinking tiers) or
+  `disabled` (off/disabled/none/false); an absent `thinking` field counts as
+  not on the wire and writes the mapped choice.
+- When `thinking.type` on the wire is `"disabled"`, `thinking` is absent, or
+  `tool_choice` is `none`, the mapped choice is written; non-DeepSeek Messages
+  hosts (and non-official Anthropic relays) keep their mapped `tool_choice`
+  unchanged.
 
 Stock parent and child catalogs include name-wall or `strict: false` opt-out
 tools, so they normally take the unshaped fallback unless `allowed_tools` narrows
@@ -843,12 +860,14 @@ builder (it never runs generic `sanitize` or manufactures `nullable`; native
   and `format` is whitelisted to `email`/`hostname`/`ipv4`/`ipv6`/`uuid` (`pattern`
   and allowed `format` may coexist).
 - Numbers/integers allow numeric range keywords (`minimum`/`maximum` and
-  inclusive/exclusive forms), positive `multipleOf`, numeric `const` (`i64` for
-  `integer`), and `default` preserved **only** when non-null and valid for the type
-  (`number`: any number; `integer`: `i64`; invalid non-null `default` refuses, `null`
-  `default` is omitted). Numeric `enum` is refused (server numeric schemas do not
-  retain `enum`). Booleans ship `type: "boolean"` plus admitted annotations. Arrays
-  require a single schema object `items`.
+  inclusive/exclusive forms), positive `multipleOf`, numeric `const`, and
+  `default` preserved **only** when non-null and valid for the type (`number`:
+  any number; `integer`: every numeric keyword — range bounds, `multipleOf`,
+  `const`, `default` — must be an `i64`; a fractional integer bound refuses;
+  invalid non-null `default` refuses, `null` `default` is omitted). Numeric
+  `enum` is refused (server numeric schemas do not retain `enum`). Booleans
+  ship `type: "boolean"` plus admitted annotations. Arrays require a single
+  schema object `items`.
 - Strict output copies **only** string `description` on non-`$ref` nodes (a
   non-string `description` refuses on typed and `anyOf` nodes; on `$ref` nodes
   `description` is ignored and omitted without type validation) plus the
@@ -861,7 +880,9 @@ builder (it never runs generic `sanitize` or manufactures `nullable`; native
   a single-name local definition (`#/$def/`, `#/$defs/`, or `#/definitions/`). The
   name token permits only RFC 3986 fragment-safe ASCII characters plus `~0`/`~1`
   escapes — raw spaces, controls, non-ASCII, `%`, `#`, multi-segment `/` paths,
-  and bare `~` are refused. Target names must exist in the root definition table.
+  and bare `~` are refused. Target names must exist in the root definition table,
+  and definition bodies must be concrete non-`$ref` objects (a bare-`$ref` alias
+  definition or a self/mutual reference cycle refuses).
   At most one root `$def`/`$defs`/`definitions` table is accepted; output
   normalizes it to `$def` with rewritten `#/$def/<escaped>` refs and keeps only
   reachable definitions sorted by name.
@@ -910,15 +931,20 @@ emits `strict_tool_mode.status` and `strict_tool_mode.recommended_base_url`:
 
 - `disabled` (flag off, checked before launch merges so a broken Fleet cannot
   report `enabled: true`; `function_strict_sent: false`).
-- `schema_relaxed` (`tool_schema_policy = "relaxed"`; `function_strict_sent: false`;
-  message states the relaxed `Tool.strict = Some(false)` behavior and thinking
-  rule on gate-passing routes, or normal route `tool_choice` rules on out-of-scope
-  routes).
-- `auto_model` (launch model is `"auto"` and its static default offering passes
-  the gate; `function_strict_sent: false`; message warns that strict applies
-  only on turns auto-routed to Chat `/beta`, not Flash/Responses turns).
-- `ready` (resolved route passes gate and launch model is not `"auto"`;
-  `function_strict_sent: true` means the
+- `schema_relaxed` (resolved route under `tool_schema_policy = "relaxed"`;
+  `function_strict_sent: false`; message states the relaxed
+  `Tool.strict = Some(false)` behavior and thinking rule on gate-passing routes,
+  or normal route `tool_choice` rules on out-of-scope routes. This verdict
+  takes precedence over `auto_model`; when the launch model is `"auto"` on a
+  gate-passing route the message also carries the auto turn-routing caveat. An
+  unresolved launch model route is not reported as relaxed: it falls through to
+  `provider_mismatch`/`custom_endpoint` below).
+- `auto_model` (non-relaxed policy, launch model is `"auto"`, and its static
+  default offering passes the gate; `function_strict_sent: false`; message warns
+  that strict applies only on turns auto-routed to Chat `/beta`, not
+  Flash/Responses turns).
+- `ready` (resolved route passes gate, launch model is not `"auto"`, and
+  `tool_schema_policy` is not `"relaxed"`; `function_strict_sent: true` means the
   route supports strict projection — message states that the per-request
   all-or-nothing rule decides whether `strict: true` actually ships, and that
   `tool_choice` is `required` only when that projection commits and thinking is
@@ -933,7 +959,7 @@ emits `strict_tool_mode.status` and `strict_tool_mode.recommended_base_url`:
   bare non-beta URL — e.g. Flash Responses, `path_suffix`, or non-DeepSeek
   provider; an invalid selected Fleet operator route; or a non-canonical
   official DeepSeek URL; `function_strict_sent: false`; no `recommended_base_url`).
-- `custom_endpoint` (any other non-official URL; `function_strict_sent: false`;
+- `custom_endpoint` (any other non-official DeepSeek URL; `function_strict_sent: false`;
   `strict_tool_mode` does not reshape schemas or force `tool_choice`).
 
 Non-`ready` verdicts describe `strict_tool_mode` reshaping and `strict: true`
@@ -2068,7 +2094,7 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 - `context_window` (integer, optional provider-table key): override the total context window for the active `[providers.<name>]` route when an OpenAI-compatible gateway, hosted model alias, or self-hosted runtime has a different limit than Codewhale's static model table. For example, `[providers.openai] context_window = 1000000` lets an OpenAI-compatible DashScope/Qwen route budget against a 1M-token window instead of the conservative fallback. For Kimi Code K3, keep `model = "k3"` and set `[providers.moonshot] context_window = 1048576` only when the membership plan includes 1M access; otherwise omit it to retain the 262,144-token safe baseline. The value must be greater than 0 and affects prompt context notes, compaction thresholds, context-pressure checks, and request output caps. Full resolution order, and how to see which rung produced the current window: [Context length (context window)](#context-length-context-window).
 - `path_suffix` (string, optional provider-table key): override the chat-completions path for OpenAI-compatible gateways that do not serve `/v1/chat/completions`. For example, `[providers.openai] path_suffix = "/chat/completions"` sends chat requests to the unversioned base URL plus `/chat/completions`; `models` and `beta/*` requests keep their normal routing.
 - `reasoning_stream_style` (string, optional provider-table key): override how streaming reasoning is separated from answer text for the active provider route. Use `separate_field` for `reasoning_content` / `reasoning` deltas, `inline_tags` for gateways that stream `<think>...</think>` inside `delta.content`, or `none` to render incoming content exactly as answer text.
-- `wire` (string, optional provider-table key): select the wire protocol the active route speaks. On a named custom-provider table (`[providers.<name>] kind = "openai-compatible"` selected with `provider = "<name>"`), `wire = "responses"` (aliases `responses-api`, `openai-responses`, `openai-responses-api`, `response-api`, `responses-compat`, ...) switches the route to the OpenAI Responses API at `{base}/responses`, and `wire = "anthropic"` (aliases `messages`, `claude`, `anthropic-messages`, `anthropic-compatible`, `anthropic-compat`) switches it to the Anthropic Messages API at `{base}/messages`; `wire = "chat"` / `wire = "openai"` or omitting the key keeps the default OpenAI Chat Completions contract. The dialect is the route's wire everywhere — the per-turn client binding, receipts, preflight, the `/provider` row, encrypted-reasoning capture, and prompt-suggestion eligibility (suggestions only speak Chat Completions and stay off on a non-chat custom route) — and the built-in OpenAI-compatible `/v1/chat/completions` pass-through rejects a non-chat custom table with `provider_wire_format_unsupported` instead of forwarding it a chat body. An unrecognized value (a typo such as `respones`) degrades to the default Chat policy with a warning naming the table: fix the spelling rather than assuming the endpoint is served. Dual-protocol built-in vendors (DeepSeek, MiniMax, Model Studio) accept the same key for their narrower `openai` / `anthropic` dialect space and degrade silently on anything else.
+- `wire` (string, optional provider-table key): select the wire protocol the active route speaks. On a named custom-provider table (`[providers.<name>] kind = "openai-compatible"` selected with `provider = "<name>"`), `wire = "responses"` (aliases `responses-api`, `openai-responses`, `openai-responses-api`, `response-api`, `responses-compat`, ...) switches the route to the OpenAI Responses API at `{base}/responses`, and `wire = "anthropic"` (aliases `messages`, `claude`, `anthropic-messages`, `anthropic-compatible`, `anthropic-compat`) switches it to the Anthropic Messages API at `{base}/messages`; `wire = "chat"` / `wire = "openai"` or omitting the key keeps the default OpenAI Chat Completions contract. The dialect is the route's wire everywhere — the per-turn client binding, receipts, preflight, the `/provider` row, encrypted-reasoning capture, and prompt-suggestion eligibility (suggestions only speak Chat Completions and stay off on a non-chat custom route) — and the built-in OpenAI-compatible `/v1/chat/completions` pass-through rejects a non-chat custom table with `provider_wire_format_unsupported` instead of forwarding it a chat body. An unrecognized value (a typo such as `respones`) degrades to the default Chat policy with a warning naming the table: fix the spelling rather than assuming the endpoint is served. Built-in MiniMax and Model Studio routes accept the same key for their narrower `openai` / `anthropic` dialect space and degrade silently on anything else; built-in DeepSeek is model-aware and ignores a `wire` key (its Anthropic Messages dialect is the separate `deepseek-anthropic` provider identity), and `provider_wire_format_unsupported` still rejects non-chat custom tables as described above.
 - `[providers.<name>.auth]` (table, optional): provider-scoped auth source metadata. `source = "command"` stores a command argv plus optional `timeout_ms`; `source = "secret"` stores a `secret_id`. This slice lets provider readiness, `/provider`, and doctor JSON report the auth source class without exposing command argv output or secret values; executing commands and resolving external secret material is handled by the follow-up resolver work.
 - `insecure_skip_tls_verify` (bool, optional provider-table key): legacy compatibility key, disabled by default. When true on the active provider table, provider clients reject the configuration instead of skipping TLS certificate verification. Use `SSL_CERT_FILE` for corporate or private CA bundles; `codewhale doctor` reports stale uses of this setting.
 - `tool_schema_policy` (string, optional): `auto` (default) or `relaxed`. `auto` preserves incoming `strict` values when route-effective `strict_tool_mode` is off, and otherwise runs request-wide all-or-nothing strict projection (`strict: true` on every tool when all shape cleanly, or unshaped schemas with no wire `strict` key and authored `strict: true` cleared to `None` on fallback). `relaxed` sets engine-level `Tool.strict = Some(false)` on every selected tool without additional strict-schema preparation, even when `strict_tool_mode = true`; under route-gated `strict_tool_mode` it skips the all-strict commit check and forces parent `tool_choice: "required"` when thinking is disabled (omitted per Chat thinking rules when thinking is enabled/unset), while `strict_tool_mode` off leaves `tool_choice` unforced (`auto`). Provider-specific wire normalization and strict-flag stripping still apply, so this setting does not guarantee that every provider receives `function.strict = false` or an unchanged wire schema. This provider-neutral engine setting applies to parent and subagent requests.

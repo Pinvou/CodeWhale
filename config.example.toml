@@ -30,7 +30,9 @@ provider = "deepseek" # deepseek | deepseek-cn | deepseek-anthropic | nvidia-nim
 api_key = "YOUR_DEEPSEEK_API_KEY" # must be non-empty
 base_url = "https://api.deepseek.com/beta"
 # Relaxed sets engine Tool.strict=Some(false) and skips additional strict-schema preparation.
-# Provider-specific wire normalization and strict-flag stripping still apply.
+# Under route-gated strict_tool_mode it also skips the all-strict commit check and forces
+# parent tool_choice=required when thinking is disabled (omitted per Chat rules when thinking
+# is enabled/unset). Provider-specific wire normalization and strict-flag stripping still apply.
 # tool_schema_policy = "auto" # auto | relaxed
 # provider = "deepseek-cn"                       # legacy alias (official host is still https://api.deepseek.com)
 # base_url = "https://api.deepseek.com"         # opt out of DeepSeek beta features
@@ -135,14 +137,20 @@ reasoning_effort = "max"
 # when all of them shape cleanly without wall hits or `strict: false` opt-outs;
 # otherwise the whole active set ships unshaped without a wire `strict` key (mixed
 # sets are rejected by DeepSeek with HTTP 400) and goes to `/v1/chat/completions`.
-# Stock catalogs (wall `read`/`bash`/`todo_write` and `tool_search`/`agent` opt-outs)
-# normally fall back; narrow `allowed_tools` excluding those can commit strict.
+# Stock catalogs (wall tools such as `read`/`bash`/`todo_write`/`read_media` and
+# `tool_search`/`agent` opt-outs) normally fall back; narrow `allowed_tools`
+# excluding those can commit strict.
 # Out-of-route routes are not reshaped. Under `tool_schema_policy = "auto"`,
 # parent `tool_choice` is `required` on the wire only when strict commits and
 # thinking is explicitly disabled (`off`/`disabled`/`none`/`false`); `Auto`
-# fallback is unforced. While thinking is on or unset, `required`, named, and
-# `auto` `tool_choice` are omitted (server default `auto`) and `none` ships; child
+# fallback is unforced. Under `tool_schema_policy = "relaxed"` on an in-scope route,
+# parent `tool_choice` is forced `required` when thinking is disabled without the
+# commit check. While thinking is on or unset, `required`, named, and `auto`
+# `tool_choice` are omitted (server default `auto`) and `none` ships; child
 # sub-agents send `auto` when thinking is off and omit it while thinking is on.
+# DeepSeek Anthropic Messages routes (`deepseek-anthropic`, or an Anthropic-wire
+# custom route on an official DeepSeek host) omit non-`none` `tool_choice` while
+# thinking is on the wire and preserve explicit `none`.
 # strict_tool_mode = false
 
 # Kill switch for the Moonshot relaxed tool lane (Moonshot only, default
