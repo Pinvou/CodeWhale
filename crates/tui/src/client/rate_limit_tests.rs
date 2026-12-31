@@ -291,18 +291,19 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     let host_policy = DeepSeekClient::new(&policy_config).unwrap();
     assert!(!host_policy.allows_codex_stream_output(&official, true, true));
 
+    let cert = rcgen::generate_simple_self_signed(vec!["other.invalid".into()]).unwrap();
+    // Native root loading on Linux rejects an empty SSL_CERT_DIR.
+    let ca_dir = directory.path().join("roots");
+    std::fs::create_dir(&ca_dir).unwrap();
+    let cert_path = ca_dir.join("fixture-ca.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
     {
-        let ca_dir = directory.path().join("roots");
-        std::fs::create_dir(&ca_dir).unwrap();
         let _roots = crate::test_support::EnvVarGuard::set("SSL_CERT_DIR", &ca_dir);
         let custom_dir = DeepSeekClient::new(&config).unwrap();
         assert!(custom_dir.reasoning_scope.is_some());
         assert!(!custom_dir.allows_codex_stream_output(&official, true, true));
     }
 
-    let cert = rcgen::generate_simple_self_signed(vec!["other.invalid".into()]).unwrap();
-    let cert_path = directory.path().join("fixture-ca.pem");
-    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
     let _roots = crate::test_support::EnvVarGuard::set("SSL_CERT_FILE", &cert_path);
     let custom_ca = DeepSeekClient::new(&config).unwrap();
     assert!(custom_ca.reasoning_scope.is_some());
