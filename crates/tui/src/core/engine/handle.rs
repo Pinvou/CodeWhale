@@ -335,8 +335,9 @@ impl EngineHandle {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // A full mailbox permits live publication; if it drained
                 // during publication, retry the wake rather than losing it.
-                self.publish_mode_and_wake(authority, changes_mode, || self.tx_op.try_send(op))?;
-                Ok(())
+                self.publish_mode_and_wake(authority, changes_mode, || {
+                    self.tx_op.try_send(op).map_err(anyhow::Error::from)
+                })
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 Err(mpsc::error::TrySendError::Closed(op).into())
