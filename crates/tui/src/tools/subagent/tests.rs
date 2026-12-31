@@ -404,12 +404,6 @@ fn make_worker_spec(worker_id: &str, workspace: PathBuf) -> AgentWorkerSpec {
     }
 }
 
-fn make_native_worker_spec(worker_id: &str, workspace: PathBuf) -> AgentWorkerSpec {
-    let mut spec = make_worker_spec(worker_id, workspace);
-    spec.runtime_profile.provider = Some("test-provider".to_owned());
-    spec
-}
-
 fn make_write_worker_spec(worker_id: &str, workspace: PathBuf, root: &str) -> AgentWorkerSpec {
     let mut spec = make_worker_spec(worker_id, workspace.clone());
     spec.agent_type = FleetRole::Builder;
@@ -10644,7 +10638,7 @@ async fn forkguard_api_timeout_preserves_checkpoint_and_worker_error_code() {
     {
         let mut manager = manager.write().await;
         manager.agents.insert(agent_id.clone(), agent);
-        manager.register_worker(make_native_worker_spec(&agent_id, tmp.path().to_path_buf()));
+        manager.register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
     }
 
     // Every attempt outlasts the 50ms step timeout, so the timeout-retry
@@ -11057,10 +11051,8 @@ fn subagent_rate_limit_exhaustion_interrupts_with_checkpoint() {
                     {
                         let mut manager = manager.write().await;
                         manager.agents.insert(agent_id.clone(), agent);
-                        manager.register_worker(make_native_worker_spec(
-                            &agent_id,
-                            tmp.path().to_path_buf(),
-                        ));
+                        manager
+                            .register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
                     }
 
                     let (client, calls) = always_rate_limited_chat_client().await;
@@ -12400,7 +12392,7 @@ fn reload_keeps_checkpoint_for_inspection_without_saved_worker_permissions() {
 
 #[tokio::test]
 async fn legacy_worker_without_saved_profile_stays_inspectable_after_reloading() {
-    let tmp = tempdir().expect("tempdir");
+    let tmp = init_subagent_git_repo();
     let workspace = tmp.path().to_path_buf();
     let path = default_state_path(&workspace).expect("state path");
     let mut manager = SubAgentManager::new(workspace.clone(), 4).with_state_path(path.clone());
@@ -12410,6 +12402,31 @@ async fn legacy_worker_without_saved_profile_stays_inspectable_after_reloading()
         vec![text_message("user", "prior work")],
     );
     manager.worker_records.get_mut(&agent_id).unwrap().status = AgentWorkerStatus::WaitingForUser;
+    let (default_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "recorded-default",
+        &workspace,
+        vec![text_message("user", "real default")],
+    );
+    let (stamped_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "stamped-no-denies",
+        &workspace,
+        vec![text_message("user", "no denies")],
+    );
+    let stamped = manager.worker_records.get_mut(&stamped_id).unwrap();
+    stamped.spec.runtime_profile = WorkerRuntimeProfile::default().with_persisted_explicit_denies();
+    let (fleet_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "legacy-hardened-fleet",
+        &workspace,
+        vec![text_message("user", "hardened")],
+    );
+    let fleet = manager.worker_records.get_mut(&fleet_id).unwrap();
+    fleet.spec = make_write_worker_spec(&fleet_id, workspace.clone(), "src");
+    fleet
+        .spec
+        .runtime_profile
+        .seed_operator_denies(Some(&["fleet_rule".into()]));
+    fleet.spec.runtime_profile.max_spawn_depth = 0;
+    assert!(fleet.spec.runtime_profile.provider.is_none());
     let (manifest_id, _) = manager.insert_test_interrupted_continuable_agent(
         "legacy-worker-with-manifest",
         &workspace,
@@ -12428,6 +12445,10 @@ async fn legacy_worker_without_saved_profile_stays_inspectable_after_reloading()
     replayed.spec.max_steps = u32::MAX;
     replayed.spec.runtime_profile = worker_profile_from_spec(&replayed.spec);
     replayed.spec.runtime_profile.max_steps = 0;
+    // Routing metadata can differ across versions without proving that
+    // effective permissions were ever persisted.
+    replayed.spec.runtime_profile.reasoning_effort = Some("high".into());
+    replayed.spec.runtime_profile.provider = Some("inherited-route".into());
     replayed.spec.migrate_ambiguous_deny_ledgers();
     replayed.status = AgentWorkerStatus::WaitingForUser;
     let (saved_id, _) = manager.insert_test_interrupted_continuable_agent(
@@ -12466,6 +12487,17 @@ async fn legacy_worker_without_saved_profile_stays_inspectable_after_reloading()
         .expect("persist state");
     let mut state: Value =
         serde_json::from_slice(&std::fs::read(&path).expect("state")).expect("state JSON");
+    for agent in state["agents"].as_array_mut().unwrap() {
+        // Keep the marker for a real default and for a damaged new record
+        // whose worker profile will be removed below.
+        if agent["id"] != default_id && agent["id"] != agent_id {
+            agent
+                .as_object_mut()
+                .unwrap()
+                .remove("recorded_permissions")
+                .unwrap();
+        }
+    }
     for worker in state["workers"].as_array_mut().expect("workers") {
         let spec = worker["spec"].as_object_mut().expect("saved spec");
         if matches!(spec["worker_id"].as_str(), Some(id) if id == agent_id || id == manifest_id) {
@@ -12524,34 +12556,62 @@ async fn legacy_worker_without_saved_profile_stays_inspectable_after_reloading()
                 .iter()
                 .any(|rule| rule == "old_rule")
         );
+        assert!(manager.saved_resume_worker(&replayed_manifest_id).is_none());
+        assert!(manager.saved_resume_worker(&manifest_id).is_none());
         assert!(
-            manager
-                .saved_resume_worker(&replayed_manifest_id)
-                .expect("the launch manifest takes precedence over the legacy fallback")
-                .1
-                .explicit_denied_tools
-                .iter()
-                .any(|rule| rule == "manifest_rule")
-        );
-        assert!(
-            manager
-                .saved_resume_worker(&manifest_id)
-                .expect("the manifest records the original profile")
-                .1
-                .permissions
-                .write
-        );
-        assert!(
-            manager
+            !manager
                 .get_result(&manifest_id)
                 .unwrap()
                 .checkpoint
                 .unwrap()
                 .continuable
         );
+        assert!(
+            manager
+                .saved_resume_worker(&stamped_id)
+                .unwrap()
+                .1
+                .explicit_denies_persisted
+        );
+        let fleet = manager.saved_resume_worker(&fleet_id).unwrap().1;
+        assert_eq!(fleet.denied_tools, ["fleet_rule"]);
+        assert_eq!(fleet.max_spawn_depth, 0);
+        assert_eq!(
+            manager.saved_resume_worker(&default_id).unwrap().1,
+            &WorkerRuntimeProfile::default()
+        );
         manager
             .persist_state_synchronously()
             .expect("persist state");
+    }
+
+    write_subagent_transcript_artifact_for_test(
+        &manager.state_root,
+        &agent_id,
+        &[text_message("user", "archived")],
+    )
+    .unwrap();
+    let mut runtime = stub_runtime();
+    runtime.context = ToolContext::new(workspace);
+    runtime.context.state_namespace = "workspace".into();
+    let manager = Arc::new(tokio::sync::RwLock::new(manager));
+    runtime.manager = Arc::clone(&manager);
+    let checkout_parent = tempdir().unwrap();
+    let checkout = checkout_parent.path().join("isolated");
+    for isolated in [false, true] {
+        let mut input = json!({"prompt": "continue", "resume_from": agent_id});
+        if isolated {
+            input["worktree"] = json!(true);
+            input["worktree_path"] = json!(checkout);
+        }
+        let error = spawn_subagent_from_input(input, Arc::clone(&manager), runtime.clone(), false)
+            .await
+            .expect_err("the transcript cannot restore unverified permissions");
+        assert!(
+            error.to_string().contains(MISSING_CHECKPOINT_PERMISSIONS),
+            "{error}"
+        );
+        assert!(!checkout.exists());
     }
 }
 
@@ -19423,7 +19483,7 @@ async fn fatal_provider_failure_mid_run_parks_a_continuable_checkpoint() {
     {
         let mut manager = manager.write().await;
         manager.agents.insert(agent_id.clone(), agent);
-        manager.register_worker(make_native_worker_spec(&agent_id, tmp.path().to_path_buf()));
+        manager.register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
     }
 
     let (client, calls) = tool_call_then_invalid_request_chat_client().await;
@@ -20841,7 +20901,7 @@ async fn queued_turn_owned_child_parks_without_a_false_start_transition() {
     };
     {
         let mut manager = manager.write().await;
-        manager.register_worker(make_native_worker_spec(&agent_id, tmp.path().to_path_buf()));
+        manager.register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
         manager.agents.insert(agent_id.clone(), agent);
     }
 

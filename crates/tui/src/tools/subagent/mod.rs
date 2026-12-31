@@ -645,25 +645,15 @@ pub struct AgentWorkerSpec {
 }
 
 impl AgentWorkerSpec {
-    fn saved_resume_profile(&self) -> Option<&WorkerRuntimeProfile> {
-        match &self.launch_manifest {
-            Some(manifest) if manifest.child_id == self.worker_id => {
-                Some(if self.runtime_profile.provider.is_some() {
-                    &self.runtime_profile
-                } else {
-                    &manifest.profile
-                })
-            }
-            Some(_) => None,
-            // Native launch records pre-dating the manifest still stored the
-            // effective provider. Legacy role-derived fallback profiles did
-            // not, even after an older version saved them to disk again.
-            None => self
-                .runtime_profile
-                .provider
-                .as_ref()
-                .map(|_| &self.runtime_profile),
-        }
+    // Real native and fleet saves stamp the explicit deny ledger, even
+    // when empty. Older captures may also have actual deny entries. Role
+    // inference produces neither. Differences in model, provider, role
+    // defaults or step limits cannot establish permission provenance.
+    fn recorded_legacy_permissions(&self) -> bool {
+        let profile = &self.runtime_profile;
+        profile.explicit_denies_persisted
+            || !profile.denied_tools.is_empty()
+            || !profile.explicit_denied_tools.is_empty()
     }
 
     /// Conservatively migrate ambiguous deny provenance on this spec (and
@@ -1493,9 +1483,9 @@ fn worker_profile_for_spawn(
     runtime.worker_profile.derive_child(&requested)
 }
 
-fn normalize_worker_record(mut record: AgentWorkerRecord) -> AgentWorkerRecord {
+fn normalize_worker_record(mut record: AgentWorkerRecord, recorded: bool) -> AgentWorkerRecord {
     record.spec = normalize_worker_spec(record.spec);
-    if record.spec.runtime_profile == WorkerRuntimeProfile::default() {
+    if !recorded && record.spec.runtime_profile == WorkerRuntimeProfile::default() {
         record.spec.runtime_profile = worker_profile_from_spec(&record.spec);
     }
     // Legacy persisted specs (pre-dual-ledger) lack explicit_denied_tools, and
@@ -1996,6 +1986,10 @@ fn is_zero(n: &usize) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSubAgent {
     id: String,
+    /// None identifies pre-marker snapshots. Never promote an inferred
+    /// profile to recorded permissions when saving a restored agent again.
+    #[serde(default)]
+    recorded_permissions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_name: Option<String>,
     #[serde(default)]
@@ -2057,10 +2051,59 @@ impl PersistedSubAgentState {
                 state.schema_version
             ));
         }
+        // The public spec uses a serde default for an omitted profile. Only
+        // for a marked, default-valued record do we need the original field
+        // presence to distinguish a real default from a missing field.
+        let workers: HashMap<_, _> = state
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.spec.worker_id.as_str(), (i, &row.spec)))
+            .collect();
+        let mut fields = None;
+        let mut recorded = HashSet::new();
+        for agent in &mut state.agents {
+            let known = match (agent.recorded_permissions, workers.get(agent.id.as_str())) {
+                (_, None) | (Some(false), _) => false,
+                (None, Some((_, spec))) => spec.recorded_legacy_permissions(),
+                (Some(true), Some((_, spec)))
+                    if spec.runtime_profile != WorkerRuntimeProfile::default() =>
+                {
+                    true
+                }
+                (Some(true), Some((index, _))) => {
+                    #[derive(Deserialize)]
+                    struct Snapshot {
+                        workers: Vec<Row>,
+                    }
+                    #[derive(Deserialize)]
+                    struct Row {
+                        spec: Fields,
+                    }
+                    #[derive(Deserialize)]
+                    struct Fields {
+                        runtime_profile: Option<serde::de::IgnoredAny>,
+                    }
+                    if fields.is_none() {
+                        fields = Some(serde_json::from_str::<Snapshot>(raw)?.workers);
+                    }
+                    fields
+                        .as_ref()
+                        .is_some_and(|rows| rows[*index].spec.runtime_profile.is_some())
+                }
+            };
+            agent.recorded_permissions = Some(known);
+            if known {
+                recorded.insert(&agent.id);
+            }
+        }
         state.workers = state
             .workers
             .into_iter()
-            .map(normalize_worker_record)
+            .map(|worker| {
+                let known = recorded.contains(&worker.spec.worker_id);
+                normalize_worker_record(worker, known)
+            })
             .collect();
         Ok(state)
     }
@@ -3310,6 +3353,7 @@ fn owner_state_from_worker_status(status: AgentWorkerStatus) -> OwnerState {
 /// A running sub-agent instance.
 pub struct SubAgent {
     pub id: String,
+    recorded_permissions: bool,
     pub session_name: String,
     pub fork_context: bool,
     pub agent_type: FleetRole,
@@ -3375,6 +3419,7 @@ impl SubAgent {
         let started_at = Instant::now();
         Self {
             id,
+            recorded_permissions: true,
             session_name,
             fork_context: false,
             agent_type,
@@ -4910,6 +4955,7 @@ impl SubAgentManager {
         for agent in self.agents.values() {
             agents.push(PersistedSubAgent {
                 id: agent.id.clone(),
+                recorded_permissions: Some(self.saved_resume_worker(&agent.id).is_some()),
                 session_name: Some(agent.session_name.clone()),
                 fork_context: agent.fork_context,
                 workspace: Some(agent.workspace.clone()),
@@ -5122,6 +5168,7 @@ impl SubAgentManager {
             canonicalize_persisted_advisory_role(&mut assignment.role);
             let agent = SubAgent {
                 id: persisted.id.clone(),
+                recorded_permissions: persisted.recorded_permissions == Some(true),
                 session_name: persisted
                     .session_name
                     .filter(|name| !name.trim().is_empty())
@@ -5203,7 +5250,7 @@ impl SubAgentManager {
                 ) {
                     SUBAGENT_RESTART_REASON
                 } else if record.status == AgentWorkerStatus::WaitingForUser
-                    && record.spec.saved_resume_profile().is_none()
+                    && self.saved_resume_worker(&record.spec.worker_id).is_none()
                     && self
                         .agents
                         .get(&record.spec.worker_id)
@@ -5362,7 +5409,16 @@ impl SubAgentManager {
         agent_id: &str,
     ) -> Option<(&AgentWorkerRecord, &WorkerRuntimeProfile)> {
         let worker = self.worker_records.get(agent_id)?;
-        Some((worker, worker.spec.saved_resume_profile()?))
+        if !self.agents.get(agent_id)?.recorded_permissions
+            || worker
+                .spec
+                .launch_manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.child_id != agent_id)
+        {
+            return None;
+        }
+        Some((worker, &worker.spec.runtime_profile))
     }
 
     pub fn register_worker(&mut self, spec: AgentWorkerSpec) {
@@ -7572,10 +7628,7 @@ impl SubAgentManager {
             context_mode: "fresh".to_string(),
             fork_context: false,
             tool_profile: AgentWorkerToolProfile::Inherited,
-            runtime_profile: WorkerRuntimeProfile {
-                provider: Some("test-provider".to_owned()),
-                ..WorkerRuntimeProfile::default()
-            },
+            runtime_profile: WorkerRuntimeProfile::default(),
             max_steps: WorkerRuntimeProfile::default().max_steps,
             spawn_depth: 1,
             max_spawn_depth: 3,
@@ -8557,7 +8610,7 @@ impl SubAgentManager {
         snap.from_prior_session = self.is_from_prior_session(agent);
         if let Some(record) = self.worker_records.get(&agent.id) {
             snap.worker_status = Some(record.status);
-            if let Some(profile) = record.spec.saved_resume_profile() {
+            if let Some((_, profile)) = self.saved_resume_worker(&agent.id) {
                 snap.runtime_permissions = Some(crate::fleet::role::fleet_effective_permissions(
                     &record.spec.agent_type,
                     profile,
@@ -10384,7 +10437,7 @@ impl ToolSpec for AgentTool {
                 },
                 "resume_from": {
                     "type": "string",
-                    "description": "Settled child's issued agent_id or unambiguous ordinary session name to continue. For an id-shaped session name, use that child's actual issued agent_id from its receipt; this field has no explicit name selector, and missing issued ids never fall back to names. The source must not be running. Its full transcript is loaded and prepended as the new child's context (fork_context=true), continuing the transcript lineage under a new role or profile (e.g. explore → implement → test). Mutually exclusive with fork_context=false. Cross-workspace or missing sources are rejected with a clear error."
+                    "description": "Settled child's issued agent_id or unambiguous ordinary session name to continue. For an id-shaped session name, use that child's actual issued agent_id from its receipt; this field has no explicit name selector, and missing issued ids never fall back to names. The source must not be running. Its full transcript is loaded and prepended as the new child's context (fork_context=true), continuing the transcript lineage under a new role or profile (e.g. explore → implement → test). Mutually exclusive with fork_context=false. Missing, cross-workspace or inspection-only sources are rejected."
                 }
             },
             "dependentSchemas": {
@@ -11405,54 +11458,6 @@ async fn spawn_subagent_from_input(
             .check_admission_capacity()
             .map_err(|err| ToolError::execution_failed(err.to_string()))?;
     }
-    let child_workspace = prepare_child_workspace(
-        &runtime.context.workspace,
-        spawn_request.cwd.as_deref(),
-        spawn_request.worktree.as_ref(),
-        spawn_request.session_name.as_deref(),
-        &spawn_request.agent_type,
-    )?;
-
-    child_runtime.max_spawn_depth = child_max_spawn_depth_for_spawn(
-        child_runtime.max_spawn_depth,
-        child_runtime.spawn_depth,
-        spawn_request.max_depth,
-    );
-    if let Some(workspace) = child_workspace {
-        if spawn_request.worktree.is_some() {
-            // A worktree child is an isolation boundary, not a wider
-            // session: its boundary is the worktree alone, so the parent's
-            // attached roots do not carry over (at base a worktree child
-            // could only resolve inside its worktree). The cloned sandbox
-            // policy must be re-derived too — it was built over the parent's
-            // full root set, and the exec lane consumes it verbatim.
-            // `rebase_roots` (round-26 B26-1): the pair swap MUST also drop
-            // the parent-shared boundary memo, or the child's file-tool
-            // containment keeps judging against the parent's boundary.
-            child_runtime
-                .context
-                .rebase_roots(workspace.clone(), Vec::new());
-            rederive_sandbox_policy_roots(&mut child_runtime.context);
-        } else {
-            // An explicit `cwd:` swap without a worktree is non-isolating and
-            // keeps the parent's root set (disclosed in the PR description) —
-            // but the memo still refreshes: the boundary normalizes the
-            // carried set against the NEW primary.
-            let carried = child_runtime.context.workspace_roots.clone();
-            child_runtime
-                .context
-                .rebase_roots(workspace.clone(), carried);
-        }
-        // A worktree child gets a distinct workspace-scoped plugin catalog.
-        // Reusing the parent's registry here would leak workspace plugins (and
-        // their authority receipts) across the exact isolation boundary the
-        // child requested. User-global roots remain available through the
-        // registry's frozen pre-dotenv discovery context.
-        if let Some(parent_plugins) = child_runtime.context.plugin_registry.as_ref() {
-            child_runtime.context.plugin_registry =
-                Some(parent_plugins.rediscover_for_workspace(&workspace));
-        }
-    }
     merge_spawn_deny_lists(&mut child_runtime.worker_profile, &spawn_request);
     apply_spawn_write_authority(&mut child_runtime, &spawn_request);
     let write_capable = spawn_request_is_write_capable(&spawn_request);
@@ -11521,16 +11526,17 @@ async fn spawn_subagent_from_input(
                         source.session_name
                     )));
                 }
+                if manager_read.saved_resume_worker(&source_id).is_none() {
+                    return Err(ToolError::invalid_input(
+                        MISSING_CHECKPOINT_PERMISSIONS.to_owned(),
+                    ));
+                }
                 // Capture checkpoint messages now while holding the read lock; used
                 // as a fallback when the transcript artifact is unavailable.
                 let checkpoint_messages = source
                     .checkpoint
                     .as_ref()
-                    .filter(|cp| {
-                        cp.continuable
-                            && !cp.messages.is_empty()
-                            && manager_read.saved_resume_worker(&source_id).is_some()
-                    })
+                    .filter(|cp| cp.continuable && !cp.messages.is_empty())
                     .map(|cp| cp.messages.clone())
                     .unwrap_or_default();
                 (
@@ -11570,6 +11576,56 @@ async fn spawn_subagent_from_input(
         } else {
             (fork_context, None)
         };
+
+    // Validate the history source before creating any Git worktree.
+    let child_workspace = prepare_child_workspace(
+        &runtime.context.workspace,
+        spawn_request.cwd.as_deref(),
+        spawn_request.worktree.as_ref(),
+        spawn_request.session_name.as_deref(),
+        &spawn_request.agent_type,
+    )?;
+
+    child_runtime.max_spawn_depth = child_max_spawn_depth_for_spawn(
+        child_runtime.max_spawn_depth,
+        child_runtime.spawn_depth,
+        spawn_request.max_depth,
+    );
+    if let Some(workspace) = child_workspace {
+        if spawn_request.worktree.is_some() {
+            // A worktree child is an isolation boundary, not a wider
+            // session: its boundary is the worktree alone, so the parent's
+            // attached roots do not carry over (at base a worktree child
+            // could only resolve inside its worktree). The cloned sandbox
+            // policy must be re-derived too — it was built over the parent's
+            // full root set, and the exec lane consumes it verbatim.
+            // `rebase_roots` (round-26 B26-1): the pair swap MUST also drop
+            // the parent-shared boundary memo, or the child's file-tool
+            // containment keeps judging against the parent's boundary.
+            child_runtime
+                .context
+                .rebase_roots(workspace.clone(), Vec::new());
+            rederive_sandbox_policy_roots(&mut child_runtime.context);
+        } else {
+            // An explicit `cwd:` swap without a worktree is non-isolating and
+            // keeps the parent's root set (disclosed in the PR description) —
+            // but the memo still refreshes: the boundary normalizes the
+            // carried set against the NEW primary.
+            let carried = child_runtime.context.workspace_roots.clone();
+            child_runtime
+                .context
+                .rebase_roots(workspace.clone(), carried);
+        }
+        // A worktree child gets a distinct workspace-scoped plugin catalog.
+        // Reusing the parent's registry here would leak workspace plugins (and
+        // their authority receipts) across the exact isolation boundary the
+        // child requested. User-global roots remain available through the
+        // registry's frozen pre-dotenv discovery context.
+        if let Some(parent_plugins) = child_runtime.context.plugin_registry.as_ref() {
+            child_runtime.context.plugin_registry =
+                Some(parent_plugins.rediscover_for_workspace(&workspace));
+        }
+    }
 
     let resident_lease = resident_context
         .as_ref()

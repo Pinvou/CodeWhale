@@ -192,6 +192,21 @@ Runtime adapters may transport an approval decision differently from the
 interactive modal. That transport and any continuation protocol are separate
 from this ordering contract; see [Runtime API](RUNTIME_API.md).
 
+## Worker checkpoints
+
+Checkpoint resume uses the recorded effective runtime profile, including fleet
+restrictions applied after launch. The provider is optional. The launch
+manifest still constrains identity and workspace, but cannot substitute for
+a missing runtime profile. New snapshots record permission provenance.
+For pre-marker records, a persisted deny ledger (even empty) or actual
+deny entries identify a saved profile. Without that evidence, older
+records remain inspection-only, even if their model or provider differs
+from today's default. Missing records and mismatched manifests are also
+inspection-only. This applies to transcript
+continuation via `resume_from`. Saving them again does not enable execution.
+For a verified source, `resume_from` forks the transcript into a new worker
+with the current spawn policy. It does not restore the original permissions.
+
 ## Project overlays
 
 The project config overlay at `<workspace>/.codewhale/config.toml` is not a
@@ -220,6 +235,9 @@ The contract is exercised by tests at the layers that own each decision:
 - `full_access_permission_allow_cannot_bypass_background_catastrophic_floor`
   and `full_access_permission_allow_cannot_bypass_repo_law` cover later safety
   layers overriding a remembered allow.
+- `legacy_worker_without_saved_profile_stays_inspectable_after_reloading`
+  covers inherited providers, post-launch restrictions and inspection-only
+  checkpoints across two loads and transcript continuation.
 - `project_merge_only_tightens_approval_and_sandbox_policy` covers project
   overlay monotonicity.
 
@@ -227,7 +245,7 @@ Focused commands:
 
 ```bash
 cargo test -p codewhale-execpolicy --test authorization_order --locked
-cargo test -p codewhale-tui --bin codewhale-tui --locked full_access_permission_allow_cannot_bypass
+cargo test -p codewhale-tui --lib --locked full_access_permission_allow_cannot_bypass
 cargo test -p codewhale-config --locked project_merge_only_tightens_approval_and_sandbox_policy
 ```
 
