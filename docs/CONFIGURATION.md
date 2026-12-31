@@ -1765,30 +1765,33 @@ If you are upgrading from older releases:
 
 ### Kimi Code membership model IDs
 
-The exact `https://api.kimi.com/coding/v1` endpoint accepts `k3`, `k3-256k`,
-`kimi-for-coding`, `kimi-for-coding-highspeed`, and the K3.1 spellings
-`k3.1-pro` and `k3.1-pro-highspeed`. Use `k3-256k` for a fixed
-262,144-token K3 window; use bare `k3` with `context_window = 1048576` only
-when the membership plan includes the 1M entitlement. The K3 ids share one
-nested `thinking: {type: enabled, effort: ...}` reasoning contract, the K3.1
-membership ids inherit it, and every membership id listed here omits generic
-sampling fields. The same endpoint is also served at the exact overseas alias
-`https://api.kimi.ai/coding/v1`, recognized identically and accepting the same
-K3.1 spellings with the same nested-effort and sampling-strip contract and
-bare `k3`'s budget treatment (262,144 safe baseline; 1M through the
-entitlement report or an explicit `context_window`). The direct-platform
-spellings `kimi-k3.1-pro` and `kimi-k3.1-pro-highspeed` belong on the exact
-Moonshot direct route with `kimi-k3`'s budget facts: 1,048,576 context, a
-131,072 provider default, and a documented 1,048,576 route output maximum.
-That documented 1,048,576 maximum is also the direct K3.1 spellings'
-static/offline ceiling, so an explicit output override on `kimi-k3.1-pro` or
-`kimi-k3.1-pro-highspeed` is honored up to it even when the route reports no
-output limit, subject to the resolved context-window/input headroom. Direct
-`kimi-k3` still needs that exact route's 1,048,576 output fact and otherwise
-keeps the 131,072 series default ceiling, and the membership spellings
-`k3.1-pro` and `k3.1-pro-highspeed` keep that 131,072 ceiling too. Automatic
-requests retain the ordinary 65,536 cap for every spelling. Every K3 and K3.1 cross-endpoint
-pairing fails closed with guidance.
+The exact `https://api.kimi.com/coding/v1` endpoint accepts `k3`, `k3-256k`, `kimi-for-coding`, `kimi-for-coding-highspeed`,
+and the K3.1 spellings `k3.1-pro` and `k3.1-pro-highspeed`. Use `k3-256k` for a fixed
+262,144-token K3 window; use bare `k3` with `context_window = 1048576` only when the
+membership plan includes the 1M entitlement. The K3 ids use nested `thinking`
+controls: enabled tiers share one `thinking: {type: enabled, effort: ...}` contract, user-level `off` on
+primary turns and fresh subagent spawns normalizes to `low`, and any raw
+disabling effort string reaching `MessageRequest.reasoning_effort` unnormalized — from a direct request
+body, the background advisor's internal `off` call, or a checkpoint-resumed
+subagent inheriting a disabling parent effort — produces `thinking: {type: disabled}` (routed by
+the vendor to non-thinking K2.8 Preview). The K3.1 membership ids inherit the
+enabled-tier contract (their `off` also normalizes to enabled `low`),
+and every membership id listed here omits generic sampling fields. The same
+endpoint is also served at the exact overseas alias `https://api.kimi.ai/coding/v1`, recognized
+identically and accepting the same K3.1 spellings with the same nested-effort
+and sampling-strip contract and bare `k3`'s budget treatment (262,144 safe
+baseline; 1M through the entitlement report or an explicit `context_window`). The
+direct-platform spellings `kimi-k3.1-pro` and `kimi-k3.1-pro-highspeed` belong on the exact Moonshot
+direct route with `kimi-k3`'s budget facts: 1,048,576 context, a 131,072
+provider default, and a documented 1,048,576 route output maximum. That
+documented 1,048,576 maximum is also the direct K3.1 spellings' static/offline
+ceiling, so an explicit output override on `kimi-k3.1-pro` or `kimi-k3.1-pro-highspeed` is honored
+up to it even when the route reports no output limit, subject to the resolved
+context-window/input headroom. Direct `kimi-k3` still needs that exact route's
+1,048,576 output fact and otherwise keeps the 131,072 series default ceiling,
+and the membership spellings `k3.1-pro` and `k3.1-pro-highspeed` keep that 131,072 ceiling
+too. Automatic requests retain the ordinary 65,536 cap for every spelling. Every
+K3 and K3.1 cross-endpoint pairing fails closed with guidance.
 
 ### Moonshot/Kimi Chat Completions tool schemas
 
@@ -1802,9 +1805,10 @@ MFJS specification, walle's validator, and the currently supported Kimi model
 contracts. An incompatible tool is dropped individually with a warning rather
 than widening the wire schema. Explicit `function.strict = false` is the
 official non-strict API entry: Codewhale preserves its original schema and
-description when its parameters prove a JSON object root and stay within the
-local relaxed-lane resource budgets, and fails closed for a root that does
-not (or for a schema that exceeds those budgets). A keyword the local object proof accepts can still be
+description when its parameters prove a JSON object root, stay within the
+local relaxed-lane resource budgets, and use only keywords from the reviewed
+relaxed keyword set (MFJS supported keywords plus reviewed relaxed extras);
+otherwise the tool is dropped per-tool with a warning. A keyword the local relaxed checks accept can still be
 rejected by Moonshot's server (the vendor's OpenAPI document requires
 `function.parameters` to conform to MFJS without qualification); on the
 relaxed lane that rejection fails the whole request rather than dropping the
@@ -1828,8 +1832,41 @@ from the wire while `none` still ships (`auto` is also omitted because omitted
 choice defaults to `auto` on the server). Stock parent and child
 catalogs include wall or opt-out tools, so they normally take the unshaped
 fallback; narrowed `allowed_tools` sets without those can commit strict.
+On Moonshot, `strict_tool_mode` config never forces `tool_choice: "required"` and never causes local
+forced-choice turn failures. Independent of `strict_tool_mode`, explicit `"required"`,
+`"any"`, or `{"type": "any"}` in a direct request body is still refused locally before
+any HTTP request on exact supported Moonshot routes that refuse forced tool
+choice (`moonshot_route_refuses_forced_tool_choice`), provided at least one tool survives Moonshot schema and
+wire-name filtering into the outgoing body: if all input tools are dropped, both
+`tools` and `tool_choice` are omitted and no refusal fires. The refusing routes
+are the legacy direct K2 routes (`kimi-k2.6`, `kimi-k2.7-code`, `kimi-k2.7-code-highspeed`), the
+membership coding ids (`kimi-for-coding`, `kimi-for-coding-highspeed`), and membership `k3` and
+`k3-256k` when the effort value reaching that request unnormalized explicitly
+disables thinking (`off`/`none`/`disabled`/`false`).
+
+For membership `k3`, that disabling value must be an unnormalized string
+reaching `MessageRequest.reasoning_effort` — a raw caller request body or another unnormalized internal
+caller, not primary-turn user `off` (which normalizes to `low` before
+dispatch and therefore does not trigger this refusal). The background advisor
+also sends raw `off` on `k3` but sets `tool_choice: None`, and subagent turns
+send `{"type": "auto"}` when tools exist (`None` when tool-less), so those internal `off` payloads can reach non-thinking K2.8
+Preview without tripping the forced-choice validator. On accepting K3-series
+routes, string `"required"` and `{"type": "any"}` are accepted and the object form maps to
+`"required"` on the wire; a bare JSON string `"any"` also passes validation
+there but `map_tool_choice_for_chat` passes bare strings through verbatim as `"any"` (and
+`{"type": "required"}` stays an object), so prefer `"required"` or `{"type": "any"}`. A named choice
+is refused while thinking is effectively enabled (a `{"type": "tool"}` object without a
+string `name` is omitted by the mapper before validation). Exact-route gates
+here check provider, `base_url`, and model only — not `path_suffix` — so overriding
+`path_suffix` on a canonical base URL still runs this local validator. Custom base
+URLs or gateways outside the exact supported routes skip `validate_moonshot_tool_choice` (though a
+separate check that a named forced tool is offered still runs on Moonshot Chat
+routes). The engine retains a defensive `turn_tool_choice` downgrade to `"auto"`
+(`tool_choice: "auto"` on the wire) plus a status-channel diagnostic when a strict
+forced-choice request reaches a refusing route, but user `strict_tool_mode` config does
+not arm it on Moonshot today.
 The relaxed lane carries a residual risk: if Moonshot's server rejects a
-keyword the local object proof accepted, the whole request fails. The
+keyword the local relaxed checks accepted, the whole request fails. The
 `moonshot_strict_tool_elimination` key (Moonshot-scoped, default false) is
 the kill switch for that exposure: with it on, tools declaring
 `strict: false` lose the relaxed lane and run through the same strict
@@ -1885,7 +1922,48 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 - `tool_schema_policy` (string, optional): `auto` (default) or `relaxed`. `auto` preserves incoming `strict` values when route-effective `strict_tool_mode` is off, and otherwise runs request-wide all-or-nothing strict projection (`strict: true` on every tool when all shape cleanly, or unshaped schemas with no wire `strict` key and authored `strict: true` cleared to `None` on fallback). `relaxed` sets engine-level `Tool.strict = Some(false)` on every selected tool without additional strict-schema preparation, even when `strict_tool_mode = true`; it does not change `tool_choice`. Provider-specific wire normalization and strict-flag stripping still apply, so this setting does not guarantee that every provider receives `function.strict = false` or an unchanged wire schema. This provider-neutral engine setting applies to parent and subagent requests.
 - `default_text_model` (string, optional): defaults to `deepseek-v4-pro` for DeepSeek and `deepseek-anthropic`, `gpt-5.6` for OpenAI, `grok-4.6` for xAI, `deepseek-ai/deepseek-v4-pro` for NVIDIA NIM, `deepseek-ai/deepseek-v4-flash` for AtlasCloud, `deepseek-reasoner` for Wanjie Ark, `DeepSeek-V4-Pro` for Volcengine Ark, `deepseek/deepseek-v4-pro` for OpenRouter and Novita, `mimo-v2.5-pro` for Xiaomi MiMo, `accounts/fireworks/models/deepseek-v4-pro` for Fireworks, `deepseek-ai/DeepSeek-V4-Pro` for SiliconFlow and DeepInfra, `trinity-large-thinking` for Arcee AI, `kimi-k3` for Moonshot, `MiniMax-M3` for MiniMax, `GLM-5.3` for Z.ai, `step-3.7-flash` for StepFun, `ernie-4.0-turbo-8k` for Qianfan, `fugu` for Sakana AI, `deepseek-ai/DeepSeek-V4-Pro` for SGLang/vLLM, `deepseek-v4-flash` for local Ollama, and `gpt-oss:120b` for Ollama Cloud. Hugging Face and Together AI both default to `deepseek-ai/DeepSeek-V4-Pro`; `openai-codex` defaults to `gpt-5.6`; `anthropic` defaults to `claude-sonnet-4-6`; `openmodel` defaults to `deepseek-v4-flash`. Current public DeepSeek IDs are `deepseek-v4-pro` and `deepseek-v4-flash`, both with 1M context windows, 384K max output, and thinking mode enabled by default. DeepSeek's live pricing/model page now labels the Pro backend `DeepSeek-V4-Pro-0813`; the callable API ID remains `deepseek-v4-pro`, so Codewhale does not send the backend label or the Claude Code-specific `deepseek-v4-pro[1m]` selector. DeepSeek retires `deepseek-chat` and `deepseek-reasoner` on July 24, 2026; direct first-party routes migrate both to `deepseek-v4-flash`, with omitted reasoning settings preserving their former non-thinking (`off`) and thinking (`high`) intent. Explicit `reasoning_effort` wins, and provider-owned ids on Wanjie Ark, aggregators, self-hosted runtimes, and custom endpoints are not globally rewritten. SiliconFlow retains its own mapping: `deepseek-reasoner` and `deepseek-r1` select its Pro model while `deepseek-chat` and `deepseek-v3` select Flash. Provider-specific mappings translate `deepseek-v4-pro` / `deepseek-v4-flash` to each provider's model ID where supported. OpenRouter also recognizes recent large IDs such as `arcee-ai/trinity-large-thinking`, `minimax/minimax-m3`, `minimax/minimax-m2.7`, `xiaomi/mimo-v2.5-pro`, `qwen/qwen3.6-flash`, `qwen/qwen3.6-35b-a3b`, `qwen/qwen3.6-max-preview`, `qwen/qwen3.6-27b`, `qwen/qwen3.6-plus`, `qwen/qwen3.7-max`, `google/gemma-4-31b-it`, `moonshotai/kimi-k2.7-code`, `moonshotai/kimi-k2.6`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`, and `nvidia/nemotron-3-ultra-550b-a55b`; direct Arcee uses bare IDs such as `trinity-large-thinking` and `trinity-large-preview`; direct Moonshot recognizes `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, and `kimi-k2.6`. The exact Kimi Code endpoint recognizes bare `k3` for K3 and `kimi-for-coding` for K2.8 Preview, plus the K3.1 membership spellings `k3.1-pro` and `k3.1-pro-highspeed`; those membership IDs are distinct from the direct Moonshot IDs and are never rewritten across routes. Direct MiniMax recognizes `MiniMax-M3` and the documented M2.x chat model IDs; direct Z.ai recognizes `GLM-5.3` (the default), `GLM-5.2`, `GLM-5.1`, and `GLM-5-Turbo`, and OpenRouter recognizes the matching `z-ai/glm-5.1`, `z-ai/glm-5.2`, `z-ai/glm-5.3`, and `z-ai/glm-5-turbo` IDs — `GLM-5.3` has been live on the Z.ai Coding Plan since 2026-08-13; it inherits its catalog metadata from `GLM-5.2` until Z.ai publishes distinct 5.3 numbers and carries no price, and an explicit `GLM-5.2` selection keeps its own id; direct Sakana recognizes `fugu` and `fugu-ultra-20260615`; direct Xiaomi MiMo recognizes chat IDs `mimo-v2.5-pro`, `mimo-v2.5-pro-ultraspeed`, and `mimo-v2.5`, while TTS IDs are selected through `codewhale speech` / `tts`. Generic `openai`, `atlascloud`, `wanjie-ark`, `xiaomi-mimo`, `arcee`, `moonshot`, `minimax`, `openmodel`, `zai`, `stepfun`, `qianfan`, `sakana`, local Ollama, and Ollama Cloud model IDs are passed through unchanged after known aliases are normalized. OpenRouter and SiliconFlow provider configs with a custom `base_url` also preserve explicit model values, which lets OpenAI-compatible gateways accept bare model IDs. Use `/models` or `codewhale models` to discover live IDs from your configured endpoint. `CODEWHALE_MODEL` overrides this for a single process; `DEEPSEEK_MODEL` is the legacy alias.
 - TelecomJS uses `deepseek-v4-pro` only as a conservative pre-refresh fallback. Once its key-scoped `/models` catalog is available, the picker uses those live rows; Codewhale omits unsupported reasoning request fields on this route.
-- `reasoning_effort` (string, optional): `off`, `low`, `medium`, `high`, `max`, `xhigh`, or `ultracode`; defaults to the configured UI tier. DeepSeek Platform receives top-level `thinking` / `reasoning_effort` fields. Ollama Cloud's OpenAI-compatible Chat Completions route preserves its documented `none` / `low` / `medium` / `high` / `max` ladder (`off` is sent as `none`; `xhigh` and `ultracode` normalize to `max`). Direct xAI `grok-4.6` on exact `https://api.x.ai/v1` receives top-level `reasoning_effort = "low" | "medium" | "high" | "xhigh"`; `off` normalizes to `high`, `max`/`ultracode` to `xhigh`, and `auto` leaves the field omitted so xAI's documented default `high` applies. A custom xAI-compatible `base_url` does not inherit that dialect. Direct Moonshot `kimi-k3` on exact `https://api.moonshot.ai/v1` is always-thinking and receives only top-level `reasoning_effort = "low" | "high" | "max"`; `off` normalizes to `low`, and `medium` to `high`. Kimi Code membership `k3` on exact `https://api.kimi.com/coding/v1` instead receives nested `thinking.effort`, and its `off` setting also normalizes to enabled `low`. The K3.1 family inherits both dialects verbatim — direct `kimi-k3.1-pro[-highspeed]` takes the top-level ladder and membership `k3.1-pro[-highspeed]` the nested one, on either membership host — with the K3.1 `off` normalization documented by the vendor (disabled-thinking requests are refused for the family), and the membership route additionally strips `temperature`/`top_p` for every membership id listed above, not only the K3.1 family. On exact direct `kimi-k2.7-code[-highspeed]` routes, legacy `off` becomes `thinking: {type: enabled}` (the platform documents `enabled` as the only `thinking.type` these models accept) and no adjustable effort field remains; exact direct `kimi-k2.6` and both membership coding ids, `kimi-for-coding` and `kimi-for-coding-highspeed`, instead send `thinking: {"type": "disabled"}` (models-overview documents the disabled form for K2.6; the Kimi Code model-configuration page's "Check thinking behavior" note says the K3 series, K2.8 Preview, and K2.7 Code Highspeed are routed to K2.8 Preview without thinking when thinking is disabled — [Kimi Code model configuration](https://www.kimi.com/code/docs/en/kimi-code/models.html), fetched 2026-12-07; the model table's own Reasoning row lists `kimi-for-coding-highspeed` as `Thinking: ON`, so the routing note, not the table, is the source). Normal dispatched `auto` uses Codewhale's auto-reasoning selector and sends a concrete route-normalized tier; only an omitted reasoning setting leaves the provider default in control. Neighboring gateways and model/endpoint combinations retain the generic Moonshot contract. OpenAI Codex normalizes stale `off` to `low` and sends `max` / `ultracode` as Responses `xhigh`. Z.ai receives documented `thinking` controls and treats enabled thinking as the GLM coding high/max lane. NVIDIA NIM receives equivalent settings through `chat_template_kwargs`.
+- `reasoning_effort` (string, optional): `off`, `low`, `medium`, `high`, `max`, `xhigh`, or `ultracode`;
+  defaults to the configured UI tier. DeepSeek Platform receives top-level `thinking` / `reasoning_effort` fields. Ollama Cloud's
+  OpenAI-compatible Chat Completions route preserves its documented `none` / `low` / `medium` / `high` /
+  `max` ladder (`off` is sent as `none`; `xhigh` and `ultracode` normalize to `max`). Direct xAI
+  `grok-4.6` on exact `https://api.x.ai/v1` receives top-level `reasoning_effort = "low" | "medium" | "high" | "xhigh"`; `off` normalizes to `high`,
+  `max`/`ultracode` to `xhigh`, and `auto` leaves the field omitted so xAI's documented default `high`
+  applies. A custom xAI-compatible `base_url` does not inherit that dialect. Direct Moonshot `kimi-k3` on exact
+  `https://api.moonshot.ai/v1` is always-thinking and receives only top-level `reasoning_effort = "low" | "high" | "max"`; `off` normalizes to `low`, and
+  `medium` to `high`. Kimi Code membership `k3` and `k3-256k` on exact Kimi Code endpoints (`https://api.kimi.com/coding/v1` or
+  `https://api.kimi.ai/coding/v1`) use Codewhale's nested `thinking` controls and omit `reasoning_effort` (the vendor's current models table lists
+  top-level `reasoning_effort`; Codewhale keeps the nested form verified in production). Primary-turn user settings (`reasoning_effort`
+  config key, `/reasoning`, CLI/ACP effort) and fresh subagent spawn effort normalize `off` (and
+  `none`/`disabled`/`false` aliases, where `false` is a Codewhale alias) to enabled `low` (`thinking: {"type": "enabled", "effort": "low"}`)
+  via `ReasoningEffort::normalize_for_route`, so those requests stay on K3. In practice `/reasoning off` on membership K3 cannot turn thinking off; to get
+  non-thinking Kimi Code service today, use `model = "kimi-for-coding"` with `off` (accepting its K2.8 Preview routing). At the wire
+  shaper, any `MessageRequest` whose `reasoning_effort` reaches it unnormalized as `off`/`none`/`disabled`/`false` makes
+  `apply_kimi_code_k3_reasoning_effort` send `thinking: {"type": "disabled"}` and omit `reasoning_effort`, which the Kimi Code "Check thinking behavior" routing rule (under
+  "Before you switch" on the Model Configuration page, not the model table) routes to K2.8 Preview without thinking.
+  Besides raw caller-supplied request bodies, that also happens on unnormalized internal caller paths — for example, the opt-in background advisor
+  hardcodes `off` for its review `MessageRequest` when its model is `k3`/`k3-256k` (defaulting to the session
+  model), and subagent checkpoint resume reuses the parent session's `reasoning_effort` without re-normalizing for the resumed
+  child's model (so a parent effort of `off` — e.g. from `kimi-for-coding` — resumes a `k3` child with disabled
+  thinking). Only an omitted or unhandled raw effort value at the `MessageRequest` layer leaves thinking fields to the
+  provider default. That raw disabled payload — when paired with explicit forced `tool_choice` and surviving tools — is
+  also what triggers the local forced `tool_choice` refusal on membership `k3`/`k3-256k`. The K3.1 family keeps both
+  dialects — direct `kimi-k3.1-pro[-highspeed]` takes the top-level ladder and membership `k3.1-pro[-highspeed]` the nested one, on either membership
+  host — with Codewhale's defensive K3.1 `off`-to-`low` remap (the vendor documents HTTP 400 refusal of
+  disabled-thinking `off`/`none`/`disabled` input for the family), and the membership route additionally strips
+  `temperature`/`top_p` for every membership id listed above, not only the K3.1 family. On exact direct `kimi-k2.7-code[-highspeed]`
+  routes, legacy `off` becomes `thinking: {type: enabled}` (the platform documents `enabled` as the only `thinking.type` these models
+  accept) and no adjustable effort field remains; exact direct `kimi-k2.6` and both membership coding ids, `kimi-for-coding` and
+  `kimi-for-coding-highspeed`, instead send `thinking: {"type": "disabled"}` (models-overview documents the disabled form for K2.6; the Kimi Code
+  model-configuration page's "Check thinking behavior" note says the K3 series, K2.8 Preview, and K2.7 Code Highspeed
+  are routed to K2.8 Preview without thinking when thinking is disabled — [Kimi Code model
+  configuration](https://www.kimi.com/code/docs/en/kimi-code/models.html), fetched 2026-12-24; the model table's own
+  Reasoning row lists `kimi-for-coding-highspeed` as `Thinking: ON`, so the routing note, not the table, is the source). Normal dispatched
+  `auto` uses Codewhale's auto-reasoning selector and sends a concrete route-normalized tier; at the wire-builder
+  layer, only an omitted or unhandled effort leaves the provider default in control (interactive TUI turns otherwise
+  supply their configured or default UI tier). Neighboring gateways and model/endpoint combinations retain the generic
+  Moonshot contract. OpenAI Codex normalizes stale `off` to `low` and sends `max` / `ultracode` as
+  Responses `xhigh`. Z.ai receives documented `thinking` controls and treats enabled thinking as the GLM coding
+  high/max lane. NVIDIA NIM receives equivalent settings through `chat_template_kwargs`.
 - `verbosity` (string, optional): `normal` or `concise`. `normal` keeps the
   default conversational prompt. `concise` appends a prompt discipline block
   for direct, low-chatter output; CLI noninteractive commands (`exec` and

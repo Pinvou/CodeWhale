@@ -130,7 +130,9 @@ reasoning_effort = "max"
 # DeepSeek strict tool mode (default false). Active only for `deepseek` or
 # `deepseek-cn` whose bound client wire is Chat Completions at canonical
 # https://api.deepseek.com/beta with no `path_suffix` override — never Responses
-# routes such as `deepseek-v4-flash` on `/beta`. Strict shaping is all-or-nothing
+# routes such as `deepseek-v4-flash` on `/beta`, and inert on Moonshot and every
+# other non-DeepSeek route (never forces `tool_choice: "required"` or triggers
+# local Moonshot forced-choice refusals there). Strict shaping is all-or-nothing
 # across the active request tools: every active tool ships `strict: true` only
 # when all of them shape cleanly without wall hits or `strict: false` opt-outs;
 # otherwise the whole active set ships unshaped without a wire `strict` key (mixed
@@ -724,7 +726,16 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 # api_key = "YOUR_KIMI_CODE_API_KEY"
 # base_url = "https://api.kimi.com/coding/v1" # or https://api.kimi.ai/coding/v1
 # model = "k3"                              # or k3.1-pro[-highspeed]
-# K3/K3.1 membership uses nested thinking.effort; off -> enabled/low.
+# K3/K3.1 membership uses nested thinking.effort and omits reasoning_effort.
+# Primary-turn and fresh-subagent user-level off (and none/disabled/false aliases)
+# normalizes to enabled/low via ReasoningEffort::normalize_for_route on k3/k3-256k
+# and k3.1-pro[-highspeed] (stays on the requested model; /reasoning off cannot
+# disable thinking on K3). At the wire layer, any MessageRequest effort string
+# reaching the shaper unnormalized as off/none/disabled/false sends
+# thinking: {type: disabled} on k3/k3-256k (vendor routes it to K2.8 Preview
+# without thinking) — including a raw caller body, the opt-in background advisor's
+# internal off review call on k3, or a checkpoint-resumed subagent inheriting a
+# disabling parent effort. Raw off on K3.1 stays enabled/low.
 # Legacy kimi-for-coding and kimi-for-coding-highspeed off -> thinking
 # disabled (the Kimi Code model-configuration page's "Check thinking behavior"
 # note routes both to K2.8 Preview without thinking when thinking is disabled,
