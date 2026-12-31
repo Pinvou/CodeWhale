@@ -5252,20 +5252,78 @@ fn readonly_spawn_env_overrides() -> Vec<(&'static str, String)> {
     overrides
 }
 
+fn is_powershell_smart_quote(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{201C}' | '\u{201D}' | '\u{201E}'
+    )
+}
+
+fn is_powershell_smart_dash(ch: char) -> bool {
+    matches!(ch, '\u{2013}' | '\u{2014}' | '\u{2015}')
+}
+
+/// Whether the command carries a PowerShell Unicode dash (en dash, em dash, or
+/// horizontal bar) outside an ASCII-quoted string or line comment. PowerShell's
+/// `CharTraits.IsDash` treats all three as parameter prefixes for
+/// `ScanParameter()` (`–Path../secret` splits into parameter `–Path` plus
+/// operand `../secret`), while the gate's tokenizer and option allowlists only
+/// recognize ASCII `-`; the split operand is never judged. Quoted occurrences
+/// are literal content to both tokenizers and stay admitted.
+fn contains_powershell_smart_dash(command: &str) -> bool {
+    powershell_token_scan(command).has_unquoted_smart_dash
+}
+
+/// Whether the command carries a PowerShell smart-quote delimiter outside an
+/// ASCII-quoted string or line comment. PowerShell reads U+2018/U+2019,
+/// U+201C/U+201D and their siblings as quote delimiters while the gate's
+/// tokenizer reads them as ordinary bytes; inside ASCII quotes or `#` comments
+/// both tokenizers agree, so the quote-aware scan only refuses the spellings
+/// that can change tokenization (`ls “env:PATH”`, `ls ‘env:*’`, `“env:”PATH`).
 fn contains_powershell_smart_quote(command: &str) -> bool {
-    command.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{2018}'
-                | '\u{2019}'
-                | '\u{201A}'
-                | '\u{201B}'
-                | '\u{201C}'
-                | '\u{201D}'
-                | '\u{201E}'
-                | '\u{201F}'
-        )
-    })
+    powershell_token_scan(command).has_unquoted_smart_quote
+}
+
+fn is_powershell_unicode_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{00A0}' | '\u{1680}' | '\u{180E}' | '\u{2000}'
+            ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// Fold one character with the same ASCII case folding PowerShell/.NET
+/// `OrdinalIgnoreCase` applies to provider and drive names (`ſ`->`s`,
+/// `ı`->`i`, `K` Kelvin->`k`), returning `None` when the character has no
+/// single-character ASCII fold.
+fn ascii_case_fold_char(ch: char) -> Option<char> {
+    if ch.is_ascii() {
+        return Some(ch.to_ascii_lowercase());
+    }
+    for mapped in [
+        ch.to_lowercase().collect::<String>(),
+        ch.to_uppercase().collect::<String>(),
+    ] {
+        let mut chars = mapped.chars();
+        if let (Some(folded), None) = (chars.next(), chars.next())
+            && folded.is_ascii()
+        {
+            return Some(folded.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Whether the command carries a PowerShell Unicode argument separator outside
+/// an ASCII-quoted string or line comment. PowerShell's tokenizer splits
+/// arguments on the full Unicode separator set (NBSP, ideographic space,
+/// U+2000–U+200A, line/paragraph separators, VT/FF, ...) while `shlex` splits
+/// only ASCII space/tab/LF; inside ASCII quotes or comments both agree, so only
+/// unquoted occurrences are refused. U+180E is included conservatively for
+/// Windows PowerShell 5.1 hosts on .NET Framework versions where it still
+/// carries the Zs category (pwsh 7 already treats it as ordinary).
+fn contains_powershell_unicode_separator(command: &str) -> bool {
+    powershell_token_scan(command).has_unquoted_unicode_separator
 }
 
 /// Whether one token spells a PowerShell provider/drive-qualified path.
@@ -5281,15 +5339,15 @@ fn contains_powershell_smart_quote(command: &str) -> bool {
 /// - a single drive letter with `/` or `\` (`C:/ws/...`, `C:\...`) is an
 ///   ordinary filesystem path, while a bare `C:` or drive-relative `C:foo`
 ///   fails closed;
-/// - a pre-colon head that is not entirely ASCII fails closed
-///   conservatively (provider and drive names are ASCII; ordinary non-ASCII
-///   colon operands are over-refused by design);
-/// - a pre-colon head containing `\` fails closed too: PowerShell
+/// - a pre-colon head containing `\` fails closed: PowerShell
 ///   module-qualified provider ids (`Microsoft.PowerShell.Core\Registry::…`)
-///   carry a backslash in the head, and refusing it here keeps the
-///   provider wall independent of the compound lane's separate backslash
-///   wall. The forward-slash module spelling is not a valid qualifier and
-///   stays inert;
+///   carry a backslash in the head, and refusing it here keeps the provider
+///   wall independent of the compound lane's separate backslash wall. The
+///   forward-slash module spelling is not a valid qualifier and stays inert;
+/// - the head folds with ASCII case folding before the provider-name match, so
+///   Unicode lookalikes that fold to an ASCII provider name (`Fileſystem::`,
+///   `Envıronment:`, `aliaſ:`, `HKLM:` with the Kelvin `k`) still refuse while
+///   ordinary non-ASCII colon operands (`修正:`, `café:1`) stay admitted;
 /// - recognized PowerShell provider/drive names (`env`, `environment`,
 ///   `variable`, `function`, `alias`, `hklm`, `hkcu`, `registry`, `cert`,
 ///   `certificate`, `wsman`, ...) refuse case-insensitively, including glob
@@ -5335,16 +5393,19 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     if provider.len() == 1 && provider.as_bytes()[0].is_ascii_alphabetic() {
         return !(rest.starts_with('\\') || rest.starts_with('/'));
     }
-    if !provider.is_ascii() {
-        return true;
-    }
     // Fold module-qualified provider ids (`Module\Registry::…`) into this
     // wall explicitly instead of relying on the compound lane's separate
     // backslash wall: a future softening of that wall must not reopen them.
     if provider.contains('\\') {
         return true;
     }
-    let provider = provider.to_ascii_lowercase();
+    let Some(provider) = provider
+        .chars()
+        .map(ascii_case_fold_char)
+        .collect::<Option<String>>()
+    else {
+        return false;
+    };
     matches!(
         provider.as_str(),
         "alias"
@@ -5367,23 +5428,6 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
             | "variable"
             | "wsman"
     )
-}
-
-/// Whether the command carries one of the Unicode code points PowerShell's
-/// tokenizer treats as argument separators (engine `CharTraits`: NBSP,
-/// next-line, ideographic space, the U+2000–U+200A en/(em)-space run, line and
-/// paragraph separators, and the narrow/medium/mathematical spaces, plus the
-/// ASCII vertical tab and form feed). Such a character can split a command
-/// into arguments under PowerShell that ASCII-whitespace tokenization glues
-/// into one word, hiding a provider path inside the merged token.
-fn contains_powershell_unicode_separator(command: &str) -> bool {
-    command.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-                ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-        )
-    })
 }
 
 fn is_powershell_token_separator(ch: char) -> bool {
@@ -5412,21 +5456,17 @@ fn push_powershell_backtick_escape(chars: &[char], i: &mut usize, out: &mut Stri
         'r' => '\r',
         't' => '\t',
         'v' => '\u{b}',
-        // Windows PowerShell 5.1 lacks `e (it reads a literal `e`); reading
-        // `e` here also keeps `env:PATH` spelled with a leading backtick
-        // failing closed instead of folding to a non-provider head.
-        'e' => 'e',
         other => other,
     };
     out.push(escaped);
     *i += 1;
 }
 
-/// Read one PowerShell quoted run starting at `chars[*i] == quote` (or after
-/// `-Parameter:`), returning the unquoted/unescaped value and advancing `i`
-/// past the closing quote (or to EOF for an unclosed quote). PowerShell reads
-/// doubled delimiters (`""` inside double quotes, `''` inside single quotes)
-/// as one literal delimiter rather than a close followed by a new open.
+/// Read one PowerShell quoted run starting at `chars[*i] == quote`, returning
+/// the unquoted/unescaped value and advancing `i` past the closing quote (or
+/// to EOF for an unclosed quote). PowerShell reads doubled delimiters (`""`
+/// inside double quotes, `''` inside single quotes) as one literal delimiter
+/// rather than a close followed by a new open.
 fn parse_powershell_quoted(chars: &[char], i: &mut usize, quote: char) -> String {
     *i += 1;
     let mut value = String::new();
@@ -5459,8 +5499,41 @@ fn is_powershell_label_continue(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+/// PowerShell starts a parameter token only for `-` followed by a letter,
+/// `_`, or `?` (`-a:`, `-Path:`, `-?x`); `--foo:`, `-:#`, `-1a`, and `-.a`
+/// are ordinary Generic tokens.
+fn is_powershell_parameter_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '?'
+}
+
+/// Characters PowerShell consumes inside a parameter token before `:` (or
+/// before the token ends): almost every non-separator except `.`, `:`, and
+/// quotes. A quote encountered before `:` makes the whole token Generic
+/// (`-a"x":y`), and `.` ends the parameter token so `-a."x"` / `-a./x` split.
+fn is_powershell_parameter_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !is_powershell_token_separator(ch)
+        && !matches!(ch, '.' | ':' | '\'' | '"')
+}
+
+fn is_powershell_variable_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | ':' | '?')
+}
+
+#[derive(Debug)]
+struct PowershellToken {
+    value: String,
+    /// Character-index span in the scanned text, used to merge attached
+    /// `-Parameter:` values back into the shlex spelling.
+    start: usize,
+    end: usize,
+    parameter_colon: bool,
+    splatted: bool,
+    bare_double_dash: bool,
+}
+
 struct PowershellTokenScan {
-    tokens: Vec<String>,
+    tokens: Vec<PowershellToken>,
     /// A token-start quote (or a standalone `.` before a quote) has a
     /// non-separator immediately after it. PowerShell ends the quoted token
     /// there and starts a new token (or comment) at the adjacent character,
@@ -5468,6 +5541,19 @@ struct PowershellTokenScan {
     /// `shlex` words, so any such splice could open an operand the gate never
     /// judged.
     quote_splice: bool,
+    has_unquoted_smart_quote: bool,
+    has_unquoted_smart_dash: bool,
+    has_unquoted_unicode_separator: bool,
+    /// A token-start quoted `"--"` is an ordinary argument to PowerShell,
+    /// while the gate's `shlex` tokenizer turns it into the `--` option
+    /// terminator that disables the classifier's option allowlists.
+    quoted_double_dash: bool,
+}
+
+impl PowershellTokenScan {
+    fn token_values(&self) -> impl Iterator<Item = &str> {
+        self.tokens.iter().map(|token| token.value.as_str())
+    }
 }
 
 /// Tokenize a PowerShell command line with PowerShell's own argument-token
@@ -5488,16 +5574,37 @@ struct PowershellTokenScan {
 ///   following `;` stays a live statement separator);
 /// - `-Parameter:` is its own token and the text after its colon is a fresh
 ///   value token (`-Path:"utf8"env:PATH` binds `utf8` to `-Path` and leaves
-///   `env:PATH` as the next argument);
+///   `env:PATH` as the next argument); a parameter token ends at `.`, quotes
+///   poison it into a Generic token before a colon, and `-:#`/`--foo:` are
+///   Generic tokens whose `#` is literal (not a line comment);
+/// - `@name` splats into arguments and ends before `=`, `.`, quotes, or
+///   separators (`@args=secret` -> `@args`, `=secret`), while `@args*` and
+///   `@args-x` stay one Generic token;
 /// - `#` begins a line comment at a token start (including right after a
-///   closing quote), but is an ordinary character mid-token (`foo#bar`).
+///   closing quote), but is an ordinary character mid-token (`foo#bar`);
+/// - Unicode smart-quote delimiters and Unicode argument separators are
+///   flagged only outside ASCII-quoted strings and `#` comments, where the
+///   two tokenizers agree.
 fn powershell_token_scan(command: &str) -> PowershellTokenScan {
     let chars: Vec<char> = command.chars().collect();
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<PowershellToken> = Vec::new();
     let mut quote_splice = false;
+    let mut has_unquoted_smart_quote = false;
+    let mut has_unquoted_smart_dash = false;
+    let mut has_unquoted_unicode_separator = false;
+    let mut quoted_double_dash = false;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        if is_powershell_smart_quote(ch) {
+            has_unquoted_smart_quote = true;
+        }
+        if is_powershell_smart_dash(ch) {
+            has_unquoted_smart_dash = true;
+        }
+        if is_powershell_unicode_separator(ch) {
+            has_unquoted_unicode_separator = true;
+        }
         if ch.is_whitespace() || is_powershell_token_separator(ch) {
             i += 1;
             continue;
@@ -5509,37 +5616,98 @@ fn powershell_token_scan(command: &str) -> PowershellTokenScan {
             continue;
         }
         if ch == '.' && matches!(chars.get(i + 1), Some('\'' | '"')) {
-            tokens.push(".".to_string());
+            let start = i;
+            tokens.push(PowershellToken {
+                value: ".".to_string(),
+                start,
+                end: i + 1,
+                parameter_colon: false,
+                splatted: false,
+                bare_double_dash: false,
+            });
             quote_splice = true;
             i += 1;
             continue;
         }
         if ch == '\'' || ch == '"' {
-            tokens.push(parse_powershell_quoted(&chars, &mut i, ch));
+            let start = i;
+            let value = parse_powershell_quoted(&chars, &mut i, ch);
+            if value == "--" {
+                quoted_double_dash = true;
+            }
             if i < chars.len()
                 && !chars[i].is_whitespace()
                 && !is_powershell_token_separator(chars[i])
             {
                 quote_splice = true;
             }
+            tokens.push(PowershellToken {
+                value,
+                start,
+                end: i,
+                parameter_colon: false,
+                splatted: false,
+                bare_double_dash: false,
+            });
             continue;
         }
-        if ch == '-' {
-            let mut colon = i + 1;
-            while colon < chars.len()
-                && chars[colon] != ':'
-                && !chars[colon].is_whitespace()
-                && !is_powershell_token_separator(chars[colon])
-                && !matches!(chars[colon], '\'' | '"' | '#')
-            {
-                colon += 1;
+        if ch == '-'
+            && chars
+                .get(i + 1)
+                .is_some_and(|next| is_powershell_parameter_start(*next))
+        {
+            let mut end = i + 1;
+            let mut quoted_before_colon = false;
+            while end < chars.len() && is_powershell_parameter_char(chars[end]) {
+                end += 1;
             }
-            if chars.get(colon) == Some(&':') {
-                tokens.push(chars[i..=colon].iter().collect());
-                i = colon + 1;
+            if matches!(chars.get(end), Some('\'' | '"')) {
+                quoted_before_colon = true;
+            }
+            if !quoted_before_colon {
+                let parameter_colon = chars.get(end) == Some(&':');
+                if parameter_colon {
+                    end += 1;
+                }
+                tokens.push(PowershellToken {
+                    value: chars[i..end].iter().collect(),
+                    start: i,
+                    end,
+                    parameter_colon,
+                    splatted: false,
+                    bare_double_dash: false,
+                });
+                i = end;
                 continue;
             }
         }
+        if ch == '@'
+            && chars
+                .get(i + 1)
+                .is_some_and(|next| is_powershell_variable_char(*next))
+        {
+            let mut end = i + 1;
+            while end < chars.len() && is_powershell_variable_char(chars[end]) {
+                end += 1;
+            }
+            let boundary = end == chars.len()
+                || chars[end].is_whitespace()
+                || is_powershell_token_separator(chars[end])
+                || matches!(chars[end], '=' | '.' | '\'' | '"');
+            if boundary {
+                tokens.push(PowershellToken {
+                    value: chars[i..end].iter().collect(),
+                    start: i,
+                    end,
+                    parameter_colon: false,
+                    splatted: true,
+                    bare_double_dash: false,
+                });
+                i = end;
+                continue;
+            }
+        }
+        let start = i;
         let mut value = String::new();
         if ch == ':'
             && chars
@@ -5558,12 +5726,27 @@ fn powershell_token_scan(command: &str) -> PowershellTokenScan {
                 && !chars[i].is_whitespace()
                 && !is_powershell_token_separator(chars[i])
             {
+                if is_powershell_smart_quote(chars[i]) {
+                    has_unquoted_smart_quote = true;
+                }
+                if is_powershell_smart_dash(chars[i]) {
+                    has_unquoted_smart_dash = true;
+                }
                 value.push(chars[i]);
                 i += 1;
             }
         }
         while i < chars.len() {
             let c = chars[i];
+            if is_powershell_smart_quote(c) {
+                has_unquoted_smart_quote = true;
+            }
+            if is_powershell_smart_dash(c) {
+                has_unquoted_smart_dash = true;
+            }
+            if is_powershell_unicode_separator(c) {
+                has_unquoted_unicode_separator = true;
+            }
             if c.is_whitespace() || is_powershell_token_separator(c) {
                 break;
             }
@@ -5576,11 +5759,23 @@ fn powershell_token_scan(command: &str) -> PowershellTokenScan {
                 i += 1;
             }
         }
-        tokens.push(value);
+        let bare_double_dash = i - start == 2 && chars[start] == '-' && chars[start + 1] == '-';
+        tokens.push(PowershellToken {
+            value,
+            start,
+            end: i,
+            parameter_colon: false,
+            splatted: false,
+            bare_double_dash,
+        });
     }
     PowershellTokenScan {
         tokens,
         quote_splice,
+        has_unquoted_smart_quote,
+        has_unquoted_smart_dash,
+        has_unquoted_unicode_separator,
+        quoted_double_dash,
     }
 }
 
@@ -5589,9 +5784,8 @@ fn readonly_command_has_powershell_provider_path(command: &str) -> bool {
         return false;
     }
     powershell_token_scan(command)
-        .tokens
-        .iter()
-        .any(|token| readonly_token_is_powershell_provider_path(token))
+        .token_values()
+        .any(readonly_token_is_powershell_provider_path)
 }
 
 fn readonly_command_has_powershell_quote_splice(command: &str) -> bool {
@@ -5599,6 +5793,81 @@ fn readonly_command_has_powershell_quote_splice(command: &str) -> bool {
         return false;
     }
     powershell_token_scan(command).quote_splice
+}
+
+fn readonly_command_has_powershell_splat(command: &str) -> bool {
+    if !command.contains('@') {
+        return false;
+    }
+    powershell_token_scan(command)
+        .tokens
+        .iter()
+        .any(|token| token.splatted)
+}
+
+fn readonly_command_has_powershell_quoted_double_dash(command: &str) -> bool {
+    if !command.contains("--") {
+        return false;
+    }
+    powershell_token_scan(command).quoted_double_dash
+}
+
+/// Rewrite the PowerShell token stream into the shlex spellings the operand
+/// gate judged: an attached `-Parameter:value` pair merges back into one word
+/// before the bare `--` terminator, matching NativeCommandParameterBinder's
+/// single-argument spelling there. After bare `--` PowerShell keeps the
+/// parameter fragment separate, so no merge happens.
+fn canonical_powershell_gate_tokens(tokens: &[PowershellToken]) -> Vec<String> {
+    let mut expected = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    let mut past_double_dash = false;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token.bare_double_dash {
+            past_double_dash = true;
+            expected.push("--".to_string());
+            index += 1;
+            continue;
+        }
+        if !past_double_dash
+            && token.parameter_colon
+            && let Some(next) = tokens.get(index + 1)
+            && next.start == token.end
+        {
+            expected.push(format!("{}{}", token.value, next.value));
+            index += 2;
+            continue;
+        }
+        expected.push(token.value.clone());
+        index += 1;
+    }
+    expected
+}
+
+/// Whether any sequence segment or pipeline stage tokenizes differently under
+/// PowerShell than under the shlex stream the operand gate walks. This is the
+/// generic backstop for tokenizer divergences (doubled `""`, label splices,
+/// parameter-token splits, splats, ...): a stage whose PowerShell tokens do
+/// not match the judged words refuses fail-closed rather than guessing which
+/// spelling the shell will execute.
+fn readonly_command_has_powershell_token_divergence(command: &str) -> bool {
+    let Some(segments) = crate::command_safety::readonly_sequence_segments_with_connectors(command)
+    else {
+        return false;
+    };
+    for (segment, _) in segments {
+        for stage in crate::command_safety::readonly_pipeline_stages(segment) {
+            let Ok(gate_tokens) = readonly_segment_argv(stage) else {
+                // The operand gate refuses an unparseable stage before spawn.
+                continue;
+            };
+            let scan = powershell_token_scan(stage);
+            if canonical_powershell_gate_tokens(&scan.tokens) != gate_tokens {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn readonly_command_has_powershell_stop_parsing(command: &str) -> bool {
@@ -5609,9 +5878,8 @@ fn readonly_command_has_powershell_stop_parsing(command: &str) -> bool {
         return false;
     }
     powershell_token_scan(command)
-        .tokens
-        .iter()
-        .any(|token| token.eq_ignore_ascii_case("--%"))
+        .token_values()
+        .any(|token| token == "--%")
 }
 
 fn readonly_compound_refused_by_shell_kind(
@@ -5741,6 +6009,16 @@ fn readonly_compound_refused_by_shell_kind(
             "[shell.readonly.sequence.unsupported_shell] PowerShell treats Unicode smart quotes as quote delimiters while the read-only gate's tokenizer reads them as ordinary characters, so a read-only probe containing one could resolve operands or provider paths the gate never judged (any occurrence refuses, fail-closed); spell quotes with ASCII `'` or `\"` or remove them.",
         );
     }
+    // PowerShell's `IsDash` treats U+2013/U+2014/U+2015 as parameter prefixes:
+    // `cat –Path../secret` splits into `–Path` and `../secret` under pwsh,
+    // while the gate's tokenizer/option allowlist only knows ASCII `-` and
+    // skips the glued word as one unjudged operand. Refuse Unicode dashes
+    // outside ASCII quotes/comments on both PowerShell kinds, fail-closed.
+    if kind.is_powershell() && contains_powershell_smart_dash(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell treats Unicode dashes (en dash, em dash, horizontal bar) as parameter prefixes while the read-only gate's tokenizer reads them as ordinary characters, so a read-only probe could split into operands the gate never judged; spell parameters with ASCII `-` or remove the Unicode dash.",
+        );
+    }
     // PowerShell's tokenizer splits arguments on the full Unicode separator
     // set (NBSP, ideographic space, line/paragraph separators, the
     // U+2000–U+200A space run, ...), while `shlex` splits only ASCII
@@ -5775,6 +6053,30 @@ fn readonly_compound_refused_by_shell_kind(
             "[shell.readonly.sequence.unsupported_shell] PowerShell provider-qualified paths (for example `env:PATH` or `env:*`) are resolved by the PowerShell provider, not the workspace filesystem, so a read-only probe could read environment variables or other provider content the gate never judged; run the probe without provider-qualified paths.",
         );
     }
+    // PowerShell splats an `@name` variable into zero or many arguments
+    // (`@args=secret` passes a separate `=secret` operand, `@HOME` enumerates
+    // the string into single-character operands, `@env:PATH` resolves a
+    // provider variable), while the gate's shlex walker judges the `@...`
+    // spelling as one literal word and skips it. Provider-shaped splats are
+    // already refused by the wall above; this catches every remaining splat
+    // spelling, fail-closed.
+    if kind.is_powershell() && readonly_command_has_powershell_splat(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell splats an `@name` variable into multiple arguments while the read-only gate's tokenizer judges the `@...` spelling as one word, so a read-only probe could run with operands the gate never judged; spell the arguments literally without `@` splatting.",
+        );
+    }
+    // A quoted `"--"` is an ordinary argument to PowerShell, while the gate's
+    // shlex tokenizer turns it into the `--` option terminator and stops
+    // checking the per-command option allowlist. Options or `-Parameter:`
+    // words after it then bind or split under PowerShell even though the gate
+    // judged them as plain operands (for example
+    // `cat -E "--" -Path:FileSystem::/etc/hostname`). Refuse quoted
+    // terminators on both PowerShell kinds, fail-closed.
+    if kind.is_powershell() && readonly_command_has_powershell_quoted_double_dash(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell reads a quoted `--` as an ordinary argument while the read-only gate's tokenizer treats it as the option terminator, so parameters after it would be judged as plain operands; write the terminator bare or remove the quotes.",
+        );
+    }
     // PowerShell ends a token-start quoted string at its closing delimiter,
     // and an immediately adjacent non-separator starts a NEW token (or a `#`
     // comment), while the gate's operand walker uses POSIX `shlex`, which
@@ -5787,6 +6089,17 @@ fn readonly_compound_refused_by_shell_kind(
     if kind.is_powershell() && readonly_command_has_powershell_quote_splice(command) {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] PowerShell ends a token-start quoted string and starts a new token (or comment) at an immediately adjacent character, while the read-only gate's operand tokenizer concatenates the pieces into one word, so a read-only probe could run with operands the gate never judged; put whitespace between a closing quote and the next token or remove the adjacent text.",
+        );
+    }
+    // Generic backstop for every remaining PowerShell/shlex token divergence
+    // (doubled `""` producing a literal quote, `:label"..."` quote-state
+    // shifts, `-Parameter:` or `-a."x"` parameter splitting, `@name=value`
+    // splat boundaries, ...). Each stage's PowerShell token stream must match
+    // the shlex words the operand gate walks (with attached `-Parameter:value`
+    // pairs merged back before bare `--`); any mismatch refuses fail-closed.
+    if kind.is_powershell() && readonly_command_has_powershell_token_divergence(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell tokenizes this command into different arguments than the read-only gate's tokenizer, so the executed operands could differ from the ones the gate judged; simplify the command's quoting and arguments.",
         );
     }
     if !matches!(kind, crate::shell_dispatcher::ShellKind::Cmd) {
@@ -5996,6 +6309,16 @@ fn readonly_compound_command_spec(
         _ => None,
     };
     let hardened = harden_readonly_shell_git_stages(command)?;
+    if hardened != command
+        && let Some(reason) = readonly_compound_refused_by_shell_kind(kind, &hardened)
+    {
+        // The raw-command wall ran before hardening, but re-emitting a Git
+        // stage through shlex drops a `#` comment (and its commented-out
+        // remainder), turning text the raw wall skipped into live stages
+        // (`git log #; cat env:PATH` -> `git log --...; cat env:PATH`). Judge
+        // the text that will actually execute as well.
+        return Err(anyhow!("{reason}"));
+    }
     let shell_bound = readonly_shell_bound_command(kind, &hardened);
     if let Some(program) = spawn_program {
         let mut spec = CommandSpec::program(
