@@ -2488,11 +2488,11 @@ pub(crate) fn build_chat_wire_body_with_policy(
         }
         if body.get("tools").is_some() {
             // Validated where it is put on the wire: a request whose tools
-            // were all dropped carries no `tool_choice` to refuse.
-            // `strict_tool_mode` passes `required` on every tool-bearing
-            // turn, so refusing it for a tool-less body failed legacy routes
-            // locally where base simply sent the request without the field
-            // (round-9 review).
+            // were all dropped carries no `tool_choice` to refuse. An in-scope
+            // strict_tool_mode turn can pass `required` on tool-bearing turns,
+            // so refusing it for a tool-less body failed legacy routes locally
+            // where base simply sent the request without the field (round-9
+            // review).
             validate_moonshot_tool_choice(
                 provider,
                 base_url,
@@ -4706,9 +4706,9 @@ pub(super) fn tool_to_chat_for_base_url(tool: &Tool, base_url: &str) -> Value {
 }
 
 fn deepseek_base_url_supports_strict_tools(base_url: &str) -> bool {
-    // Both canonical halves come from the config crate, as does the doctor's
-    // classifier (`known_deepseek_base_url_kind`) and the beta routing, so the
-    // strip set cannot drift from the surfaces that report on it. Only the
+    // Both canonical halves come from the config crate, as do the strict gate
+    // and the beta routing, so the strip set cannot drift from the surfaces
+    // that report on it. Only the
     // beta endpoints document strict mode, so the strip fires on canonical
     // non-beta URLs only. Non-canonical paths keep whatever authored `strict`
     // flag is on the `Tool`; strict-mode schema projection itself only runs
@@ -11250,11 +11250,11 @@ mod alias_thinking_detection_tests {
 
     #[test]
     fn tool_choice_is_refused_only_when_it_would_reach_the_wire() {
-        // Round-9 review (P3, routes): `strict_tool_mode` passes `required`
-        // on every tool-bearing turn. When the strict projection drops every
-        // tool of a legacy route's request, the body carries neither `tools`
-        // nor `tool_choice`; refusing the choice there failed the request
-        // locally where base simply sent it without the field.
+        // Round-9 review (P3, routes): an in-scope `strict_tool_mode` turn can
+        // pass `required` on tool-bearing turns. When the strict projection
+        // drops every tool of a legacy route's request, the body carries
+        // neither `tools` nor `tool_choice`; refusing the choice there failed
+        // the request locally where base simply sent it without the field.
         for model in [
             crate::config::MOONSHOT_KIMI_K2_6_MODEL,
             crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
@@ -11339,10 +11339,10 @@ mod alias_thinking_detection_tests {
         }
 
         // Round-13 coverage: the membership DEFAULT id (`kimi-for-coding`)
-        // is the route `strict_tool_mode`'s auto-`required` hits on every
-        // tool-bearing turn — the exact conflict the CONFIGURATION
-        // disclosure describes — and both membership legacy ids keep the
-        // K2 restriction, refusing exactly like the direct K2 ids.
+        // carries an explicit `required` choice on a tool-bearing turn (strict
+        // mode itself is DeepSeek-route-gated and leaves Moonshot on normal
+        // rules), and both membership legacy ids keep the K2 restriction,
+        // refusing exactly like the direct K2 ids.
         for model in [
             crate::config::DEFAULT_KIMI_CODE_MODEL,
             crate::config::KIMI_CODE_HIGHSPEED_MODEL,

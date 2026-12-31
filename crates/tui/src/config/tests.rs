@@ -13823,6 +13823,124 @@ fn remembered_model_pick_defers_to_the_configured_spelling() {
     );
 }
 
+#[test]
+fn launch_model_for_identity_pins_spelling_scope_and_overrides() {
+    use crate::settings::Settings;
+
+    let config = Config::default();
+    let settings = Settings {
+        provider_models: Some(
+            [("deepseek".to_string(), "deepseek-v4-flash".to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        default_model: Some("deepseek-v4-flash".to_string()),
+        ..Settings::default()
+    };
+    let identity = crate::config::launch_provider_identity(&config, &settings);
+    assert_eq!(identity.provider, ApiProvider::Deepseek);
+    assert_eq!(
+        crate::config::launch_model_for_identity(
+            &config,
+            &settings,
+            &identity,
+            "DeepSeek-V4-Flash"
+        ),
+        "DeepSeek-V4-Flash",
+        "the configured spelling wins a case-only disagreement with provider_models"
+    );
+    assert_eq!(
+        crate::config::launch_model_for_identity(&config, &settings, &identity, "DeepSeek-V4-Pro"),
+        "deepseek-v4-flash",
+        "a genuinely different remembered model still wins over the configured model"
+    );
+
+    // DeepSeek-only `settings.default_model` applies to deepseek-cn too, but
+    // must not leak onto a non-DeepSeek provider that has no provider memory.
+    let cn_config = Config {
+        provider: Some("deepseek-cn".to_string()),
+        ..Default::default()
+    };
+    let cn_settings = Settings {
+        default_model: Some("deepseek-v4-flash".to_string()),
+        ..Default::default()
+    };
+    let cn_identity = crate::config::launch_provider_identity(&cn_config, &cn_settings);
+    assert_eq!(cn_identity.provider, ApiProvider::DeepseekCN);
+    assert_eq!(
+        crate::config::launch_model_for_identity(
+            &cn_config,
+            &cn_settings,
+            &cn_identity,
+            "deepseek-v4-pro"
+        ),
+        "deepseek-v4-flash",
+        "deepseek-cn reads the DeepSeek-centric default_model setting"
+    );
+
+    let openai_config = Config {
+        provider: Some("openai".to_string()),
+        ..Default::default()
+    };
+    let openai_settings = Settings {
+        default_model: Some("deepseek-v4-flash".to_string()),
+        ..Default::default()
+    };
+    let openai_identity = crate::config::launch_provider_identity(&openai_config, &openai_settings);
+    assert_eq!(openai_identity.provider, ApiProvider::Openai);
+    assert_eq!(
+        crate::config::launch_model_for_identity(
+            &openai_config,
+            &openai_settings,
+            &openai_identity,
+            "gpt-5.6"
+        ),
+        "gpt-5.6",
+        "the DeepSeek-centric default_model must not override another provider"
+    );
+
+    // An applied fleet route keeps its configured/operator model outright.
+    let fleet_config = Config {
+        fleet_operator_route_applied: true,
+        ..Default::default()
+    };
+    let fleet_identity = crate::config::launch_provider_identity(&fleet_config, &settings);
+    assert_eq!(
+        crate::config::launch_model_for_identity(
+            &fleet_config,
+            &settings,
+            &fleet_identity,
+            "deepseek-v4-flash"
+        ),
+        "deepseek-v4-flash",
+        "an applied Fleet operator model outranks settings.provider_models"
+    );
+
+    // An explicit one-launch model keeps the configured/env answer too.
+    {
+        let _lock = crate::test_support::lock_test_env();
+        let _model = crate::test_support::EnvVarGuard::set("CODEWHALE_MODEL", "explicit-model");
+        assert_eq!(
+            crate::config::launch_model_for_identity(
+                &config,
+                &settings,
+                &identity,
+                "explicit-model"
+            ),
+            "explicit-model",
+            "an explicit launch model override outranks remembered provider_models"
+        );
+    }
+
+    // An unresolvable saved default_provider leaves the config identity alone.
+    let stale_settings = Settings {
+        default_provider: Some("no-such-provider-xyz".to_string()),
+        ..Default::default()
+    };
+    let fallback_identity = crate::config::launch_provider_identity(&config, &stale_settings);
+    assert_eq!(fallback_identity.provider, ApiProvider::Deepseek);
+}
+
 /// Reproduces the report that started the credential-resolution lane: a home
 /// whose secret store holds a working DeepSeek key, where the provider picker
 /// reads "missing key" while a real turn from the same home resolves that key.

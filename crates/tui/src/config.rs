@@ -1010,7 +1010,7 @@ pub(crate) use codewhale_config::{DEEPSEEK_CANONICAL_BETA_URLS, DEEPSEEK_CANONIC
 /// followed by a path (`/`), so `api.deepseek.com.evil.example`, userinfo
 /// tricks, explicit ports, and lookalike hosts all fail. No whitespace
 /// trimming anywhere in the match: the client's strict-host sets and the
-/// doctor's classifier string-match the URL without trimming, so
+/// canonical URL predicates compare the URL without trimming, so
 /// admitting a padded URL here alone would put the pipeline in scope on a
 /// route the wire does not canonicalize — the flag would leak past the
 /// non-beta strip. A padded URL (leading, trailing, or interior
@@ -1022,9 +1022,9 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
     // A query or fragment is not part of any canonical endpoint the wire
     // surfaces know: the client splices the path suffix directly after the
     // configured URL, so `https://api.deepseek.com/beta?x=1` would request
-    // `.../beta?x=1/v1/chat/completions` and 404 while the gate and the
-    // doctor still reported the pipeline as acting. Such a URL degrades to
-    // out of scope, the same line the whitespace rejection draws.
+    // `.../beta?x=1/v1/chat/completions` and 404 while the gate still
+    // treated the route as in scope. Such a URL degrades to out of scope,
+    // the same line the whitespace rejection draws.
     if base_url.contains('?') || base_url.contains('#') {
         return false;
     }
@@ -3519,7 +3519,7 @@ pub struct Config {
     /// requests to standard `/v1/chat/completions` rather than
     /// `beta/chat/completions`. Stock parent and child catalogs normally fall
     /// back: `tool_search` always carries `strict: false`, wall tools
-    /// (`read`/`bash`/`todo_write`) are eager by default, and `agent` and MCP
+    /// (`read`/`bash`/`todo_write`/`read_media`) are eager by default, and `agent` and MCP
     /// tools declare `strict: false`. Strict `strict: true` projection applies
     /// to active sets narrowed (for example via `allowed_tools`) to exclude
     /// wall, opt-out, and refusing tools. When the active set shapes cleanly,
@@ -3554,11 +3554,15 @@ pub struct Config {
     /// On an in-scope parent turn under `Auto`, `tool_choice` is `required` on
     /// the wire only when strict projection committed AND DeepSeek thinking is
     /// explicitly disabled on the wire (`off`/`disabled`/`none`/`false` tiers);
-    /// `Auto` fallback sends unforced `tool_choice` (`auto`). When thinking is
-    /// enabled or omitted/defaulted on, `required` and named `tool_choice` are
-    /// omitted from the wire while `"none"` still ships (omitted `"auto"` is
-    /// identical to the server default `auto`). Child sub-agents keep `auto`
-    /// when `tool_choice` is sent.
+    /// `Auto` fallback sends unforced `tool_choice` (`auto`). Under
+    /// `tool_schema_policy = "relaxed"` on an in-scope route, strict schema
+    /// preparation is skipped (`Tool.strict = Some(false)`) and parent
+    /// `tool_choice` is forced `required` without the all-strict commit check
+    /// when thinking is disabled on the wire. When thinking is enabled or
+    /// omitted/defaulted on, `required` and named `tool_choice` are omitted
+    /// from the wire while `"none"` still ships (omitted `"auto"` is identical
+    /// to the server default `auto`). Child sub-agents keep `auto` when
+    /// `tool_choice` is sent.
     pub strict_tool_mode: Option<bool>,
     /// Kill switch for the Moonshot relaxed tool lane (round-10 review
     /// disposition): when true, tools declaring `strict: false` lose the
@@ -8677,7 +8681,16 @@ fn first_nonempty_env(names: &[&str]) -> Option<String> {
 /// carries enough information to distinguish a file-owned route from an
 /// environment-selected host.
 fn provider_env_base_url_override(provider: ApiProvider) -> Option<String> {
-    let names: &[&str] = match provider {
+    first_nonempty_env(provider_env_base_url_names(provider))
+}
+
+/// Provider-scoped endpoint override env names, ordered by precedence.
+///
+/// Kept beside `apply_env_overrides` so the read side and the mutation side
+/// use one table. Sealed test environments iterate `ApiProvider::all` through
+/// [`all_provider_env_base_url_names`] to avoid a hand-maintained denylist.
+pub(crate) fn provider_env_base_url_names(provider: ApiProvider) -> &'static [&'static str] {
+    match provider {
         ApiProvider::NvidiaNim => &["NVIDIA_NIM_BASE_URL", "NIM_BASE_URL", "NVIDIA_BASE_URL"],
         ApiProvider::Openai => &["OPENAI_BASE_URL"],
         ApiProvider::Atlascloud => &["ATLASCLOUD_BASE_URL"],
@@ -8737,8 +8750,23 @@ fn provider_env_base_url_override(provider: ApiProvider) -> Option<String> {
         | ApiProvider::Sakana
         | ApiProvider::LongCat
         | ApiProvider::Custom => &[],
-    };
-    first_nonempty_env(names)
+    }
+}
+
+/// Every provider-scoped base-URL env variable name across all provider
+/// variants, de-duplicated in first-seen order. Test-only: sealed test
+/// environments iterate this table instead of a hand-maintained denylist.
+#[cfg(test)]
+pub(crate) fn all_provider_env_base_url_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for provider in ApiProvider::all() {
+        for name in provider_env_base_url_names(*provider) {
+            if !names.contains(name) {
+                names.push(*name);
+            }
+        }
+    }
+    names
 }
 
 /// Resolve an env var, preferring the `CODEWHALE_*` form over the
@@ -13464,6 +13492,81 @@ pub(crate) fn explicit_launch_provider_override() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// The provider identity a fresh session would launch with: the config's
+/// active identity (or its hand-built fallback off the raw root), re-pointed
+/// by a settings `default_provider` saved by the `/model` picker unless a
+/// one-launch CLI/env provider override or an applied fleet operator route
+/// already fixed the surface. The one derivation both the launch path
+/// (`tui/app/init.rs`) and the doctor's launch-surface prediction read, so
+/// the two cannot drift.
+pub(crate) fn launch_provider_identity(
+    config: &Config,
+    settings: &crate::settings::Settings,
+) -> ProviderIdentity {
+    let provider = config.api_provider();
+    let mut identity = config
+        .active_provider_identity(provider)
+        .unwrap_or_else(|_| {
+            let key = config.provider_identity_for(provider);
+            let exact_id = (!(provider == ApiProvider::Custom
+                && config.uses_legacy_literal_custom_route()))
+            .then(|| key.clone());
+            ProviderIdentity {
+                provider,
+                key,
+                exact_id,
+                migrated_legacy_ollama_cloud_route: false,
+            }
+        });
+    if explicit_launch_provider_override().is_none()
+        && !config.fleet_operator_route_applied
+        && let Some(ref provider_str) = settings.default_provider
+        && let Ok(resolved) = config.resolve_provider_identity(provider_str)
+    {
+        identity = resolved;
+    }
+    identity
+}
+
+/// The model a fresh session would launch with, given the config's own
+/// model answer (`configured_model` — the launch resolves it from the
+/// env-applied config document, so an explicit `--model` already rides
+/// inside it). An explicit one-launch override or an applied fleet operator
+/// route keeps that answer outright; otherwise the per-provider `/model`
+/// memory — then the DeepSeek-centric `settings.default_model` — wins over
+/// it, with the configured spelling winning a case-only spelling
+/// disagreement (whether it came from the config file or an env layer;
+/// case-sensitive self-hosted endpoints reject the wrong spelling and the
+/// selection itself is unchanged).
+pub(crate) fn launch_model_for_identity(
+    config: &Config,
+    settings: &crate::settings::Settings,
+    identity: &ProviderIdentity,
+    configured_model: &str,
+) -> String {
+    if explicit_launch_model_override().is_some() || config.fleet_operator_route_applied {
+        configured_model.to_string()
+    } else {
+        settings
+            .provider_models
+            .as_ref()
+            .and_then(|models| models.get(&identity.key))
+            .cloned()
+            .or_else(|| {
+                // default_model is a DeepSeek-centric setting; other providers
+                // get their model from config.toml / env (e.g. OPENAI_MODEL).
+                matches!(
+                    identity.provider,
+                    ApiProvider::Deepseek | ApiProvider::DeepseekCN
+                )
+                .then(|| settings.default_model.clone())
+                .flatten()
+            })
+            .map(|remembered| prefer_configured_model_spelling(configured_model, remembered))
+            .unwrap_or_else(|| configured_model.to_string())
+    }
 }
 
 pub(crate) fn explicit_cli_api_key_override() -> Option<String> {

@@ -189,6 +189,122 @@ pub(crate) fn guarded_environment_provides_state_paths() -> bool {
     .any(|var| guarded_path_is_present(var))
 }
 
+/// A sealed environment for tests whose code path reads persisted settings
+/// while asserting on a config-only fixture: an empty `CODEWHALE_HOME` plus
+/// the ambient launch-override variables removed, all behind the process
+/// env lock. Without the home, a concurrent test persisting a
+/// `default_provider` or `provider_models` into the shared state root could
+/// flip the launch identity these assertions answer from (round 31 — the
+/// launch-scoped doctor reads settings on every surface derivation). The
+/// ambient removal closes the other half: the launch chain reads
+/// `CODEWHALE_PROVIDER`/`CODEWHALE_MODEL` (and their `DEEPSEEK_*` aliases)
+/// and the config-path overrides unconditionally, so an export that leaks
+/// into the process environment re-points the identity no matter how empty
+/// the sealed home is (round 33).
+///
+/// Elements drop in declaration order — temp dir, home guard, ambient
+/// guards, env lock — so every variable is restored while the lock is
+/// still held (the temp directory is deleted first, under that lock,
+/// before `CODEWHALE_HOME` points anywhere else). Bind the tuple to one
+/// variable (`let sealed = ...`): destructuring into separate `let` bindings
+/// drops bindings in reverse order, releasing the env lock before restoring.
+pub(crate) fn sealed_empty_settings_env() -> (
+    tempfile::TempDir,
+    EnvVarGuard,
+    Vec<EnvVarGuard>,
+    TestEnvLock,
+) {
+    let env_lock = lock_test_env();
+    let tmp = tempfile::tempdir().expect("sealed settings tempdir");
+    let codewhale_home = tmp.path().join(".codewhale");
+    std::fs::create_dir_all(&codewhale_home).expect("sealed settings home");
+    let home = EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+    let ambient = remove_ambient_launch_env();
+    (tmp, home, ambient, env_lock)
+}
+
+/// The launch-override variables the launch chain reads unconditionally,
+/// removed for the returned guards' lifetime and restored on drop. Sealed
+/// settings tests need these gone alongside the empty home: ambient
+/// `CODEWHALE_MODEL`/`CODEWHALE_CONFIG_PATH` re-point the launch identity,
+/// generic base-URL overrides (`CODEWHALE_BASE_URL`/`DEEPSEEK_BASE_URL`) and
+/// the DeepSeek Anthropic/legacy aliases re-point the served endpoint, and
+/// every provider-scoped `*_BASE_URL`/`*_MODEL` channel read by
+/// `Config::base_url_for_route_identity` / `apply_env_overrides` is pulled
+/// from the config crate's provider table instead of a hand-maintained
+/// denylist, so a new provider env key is sealed automatically. Profile
+/// overrides and the Xiaomi mode/key pair (which selects a base URL) are
+/// removed too.
+fn remove_ambient_launch_env() -> Vec<EnvVarGuard> {
+    let mut keys: Vec<&'static str> = vec![
+        "CODEWHALE_PROVIDER",
+        "DEEPSEEK_PROVIDER",
+        "CODEWHALE_MODEL",
+        "DEEPSEEK_MODEL",
+        "DEEPSEEK_DEFAULT_TEXT_MODEL",
+        "CODEWHALE_CONFIG_PATH",
+        "DEEPSEEK_CONFIG_PATH",
+        "CODEWHALE_PROFILE",
+        "DEEPSEEK_PROFILE",
+        "CODEWHALE_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_ANTHROPIC_BASE_URL",
+        "DEEPSEEK_CLAUDE_BASE_URL",
+        "OLLAMA_BASE_URL",
+        "XIAOMI_MIMO_MODE",
+        "MIMO_MODE",
+        "XIAOMI_MIMO_TOKEN_PLAN_API_KEY",
+        "MIMO_TOKEN_PLAN_API_KEY",
+        "XIAOMI_MIMO_API_KEY",
+        "XIAOMI_API_KEY",
+        "MIMO_API_KEY",
+        "CODEWHALE_ALLOW_SHELL",
+        "DEEPSEEK_ALLOW_SHELL",
+        // Provider-scoped model overrides applied by `Config::load`.
+        "SGLANG_MODEL",
+        "VLLM_MODEL",
+        "OLLAMA_MODEL",
+        "OLLAMA_CLOUD_MODEL",
+        "OPENAI_MODEL",
+        "XIAOMI_MIMO_MODEL",
+        "MIMO_MODEL",
+        "ATLASCLOUD_MODEL",
+        "WANJIE_ARK_MODEL",
+        "WANJIE_MODEL",
+        "WANJIE_MAAS_MODEL",
+        "OPENROUTER_MODEL",
+        "VOLCENGINE_MODEL",
+        "VOLCENGINE_ARK_MODEL",
+        "NOVITA_MODEL",
+        "FIREWORKS_MODEL",
+        "MOONSHOT_MODEL",
+        "KIMI_MODEL_NAME",
+        "KIMI_MODEL",
+        "SILICONFLOW_MODEL",
+        "ARCEE_MODEL",
+        "HUGGINGFACE_MODEL",
+        "HF_MODEL",
+        "META_MODEL_API_MODEL",
+        "MODEL_API_MODEL",
+        "XAI_MODEL",
+        "MISTRAL_MODEL",
+        "OPENCODE_GO_MODEL",
+        "TELECOMJS_MODEL",
+        "CONCENTRATE_MODEL",
+        "EDENAI_MODEL",
+        "MODELSTUDIO_TOKEN_PLAN_MODEL",
+        "MODELSTUDIO_CODING_PLAN_MODEL",
+        "OPENCODE_ZEN_MODEL",
+        "NVIDIA_NIM_MODEL",
+    ];
+    for name in crate::config::all_provider_env_base_url_names() {
+        if !keys.contains(&name) {
+            keys.push(name);
+        }
+    }
+    keys.into_iter().map(EnvVarGuard::remove).collect()
+}
+
 impl EnvVarGuard {
     pub(crate) fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
         debug_assert!(
@@ -434,6 +550,39 @@ mod tests {
 
         register_guarded_env_key("CODEWHALE_HOME");
         assert!(!sealed, "ambient developer state must remain confined");
+    }
+
+    #[test]
+    fn remove_ambient_launch_env_clears_provider_scoped_base_urls() {
+        let _lock = lock_test_env();
+        let _openai = EnvVarGuard::set("OPENAI_BASE_URL", "https://api.deepseek.com/beta");
+        let _moon = EnvVarGuard::set("MOONSHOT_BASE_URL", "https://api.deepseek.com/beta");
+        let _anthropic = EnvVarGuard::set("DEEPSEEK_ANTHROPIC_BASE_URL", "https://example.test");
+        let _profile = EnvVarGuard::set("CODEWHALE_PROFILE", "leak");
+
+        let removed = remove_ambient_launch_env();
+
+        for key in [
+            "OPENAI_BASE_URL",
+            "MOONSHOT_BASE_URL",
+            "DEEPSEEK_ANTHROPIC_BASE_URL",
+            "CODEWHALE_PROFILE",
+        ] {
+            assert!(
+                std::env::var_os(key).is_none(),
+                "sealed env must remove ambient {key}"
+            );
+        }
+        drop(removed);
+        assert_eq!(
+            std::env::var("OPENAI_BASE_URL").ok().as_deref(),
+            Some("https://api.deepseek.com/beta"),
+            "outer guards must be restored after the seal drops"
+        );
+        assert_eq!(
+            std::env::var("CODEWHALE_PROFILE").ok().as_deref(),
+            Some("leak")
+        );
     }
 
     #[test]

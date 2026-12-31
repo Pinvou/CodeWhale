@@ -174,10 +174,6 @@ impl DeepSeekClient {
             );
         }
 
-        if let Some(tool_choice) = request.tool_choice.as_ref() {
-            body["tool_choice"] = anthropic_tool_choice(tool_choice);
-        }
-
         // Thinking + effort shaping. MiniMax supports adaptive/disabled but
         // not Anthropic's output_config effort field; native Anthropic routes
         // keep the existing effort mapping. Other Messages-compatible
@@ -278,6 +274,39 @@ impl DeepSeekClient {
             && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
         {
             strip_thinking_from_final_tool_turn(messages);
+        }
+        // DeepSeek's Anthropic-API docs reject forced `any`/`tool` choices beside
+        // thinking while `auto` and `none` stay supported. Mirror Chat's
+        // `should_send_tool_choice_for_chat`: omit forced (and `auto`, whose
+        // server default is already `auto`) choices when thinking is on the
+        // wire, but always keep `none` — dropping `none` would turn an explicit
+        // tool prohibition into server-default `auto` (cache warmup with tools
+        // sends `none` with thinking disabled). Thinking-off requests ship the
+        // mapped value; non-DeepSeek Messages lanes are unchanged. The rule is
+        // server-dialect-scoped: first-class `deepseek-anthropic` routes and
+        // any Anthropic-wire route whose endpoint is on an official DeepSeek
+        // host (e.g. a Custom table with `wire = "anthropic"` at
+        // `https://api.deepseek.com/anthropic`) speak the DeepSeek Messages
+        // contract; relays/gateways on other hosts keep their mapped choice.
+        // Written after thinking shaping so the on-wire thinking state is final.
+        if let Some(tool_choice) = request.tool_choice.as_ref() {
+            let mapped = anthropic_tool_choice(tool_choice);
+            let is_none = mapped.get("type").and_then(Value::as_str) == Some("none");
+            let thinking_on_wire = body
+                .get("thinking")
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "disabled");
+            let deepseek_messages_dialect =
+                is_deepseek || crate::config::url_is_official_deepseek_host(&self.base_url);
+            if !(deepseek_messages_dialect && thinking_on_wire) || is_none {
+                body["tool_choice"] = mapped;
+            } else {
+                tracing::debug!(
+                    tool_choice = %mapped,
+                    "thinking on the wire: omitting non-none tool_choice on the DeepSeek Messages dialect; the server default applies"
+                );
+            }
         }
         // Anthropic documents `redacted_thinking.data` as opaque encrypted
         // content to pass back unchanged and says nothing about third-party
@@ -1415,6 +1444,240 @@ mod tests {
         assert!(
             body["tools"][0].get("strict").is_none(),
             "strict:false never reaches the Messages wire: {body}"
+        );
+    }
+
+    fn request_with_declared_tools(model: &str, effort: Option<&str>) -> MessageRequest {
+        let mut request = request_with(model, effort, None, None);
+        request.tools = Some(vec![Tool {
+            tool_type: None,
+            name: "read".to_string(),
+            description: "Read a file".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }]);
+        request
+    }
+
+    #[test]
+    fn deepseek_anthropic_omits_forced_and_auto_tool_choice_while_thinking_on() {
+        // DeepSeek's Anthropic docs reject forced `any`/`tool` choices beside
+        // thinking; `auto` omission is behavior-neutral server-default
+        // mirroring of Chat. Thinking-off requests keep the mapped choice.
+        let client = deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL);
+
+        for choice in [
+            serde_json::json!("required"),
+            serde_json::json!("any"),
+            serde_json::json!("my_tool"),
+            serde_json::json!({"type": "tool", "name": "my_tool"}),
+            serde_json::json!("auto"),
+        ] {
+            for effort in [Some("high"), None] {
+                let mut on = request_with_declared_tools("deepseek-v4-pro", effort);
+                on.tool_choice = Some(choice.clone());
+                let body = client.build_anthropic_body(&on, true);
+                assert_eq!(
+                    body.pointer("/thinking/type").and_then(Value::as_str),
+                    Some("adaptive"),
+                    "the fixture must carry thinking on the wire (effort {effort:?}): {body}"
+                );
+                assert!(
+                    body.get("tool_choice").is_none(),
+                    "thinking on wire must omit {choice} (effort {effort:?}): {body}"
+                );
+            }
+
+            for effort in ["off", "disabled", "none", "false"] {
+                let mut off = request_with_declared_tools("deepseek-v4-pro", Some(effort));
+                off.tool_choice = Some(choice.clone());
+                let off_body = client.build_anthropic_body(&off, true);
+                assert_eq!(
+                    off_body.pointer("/thinking/type").and_then(Value::as_str),
+                    Some("disabled"),
+                    "thinking-off fixture must disable thinking ({effort}): {off_body}"
+                );
+                assert_eq!(
+                    off_body.get("tool_choice"),
+                    Some(&anthropic_tool_choice(&choice)),
+                    "thinking-off ({effort}) keeps mapped {choice}: {off_body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_anthropic_keeps_none_tool_choice_while_thinking_on() {
+        // `none` is supported beside DeepSeek thinking and is an explicit tool
+        // prohibition: omitting it would silently enable tool calls under the
+        // server default `auto` (same rule as Chat's `should_send_tool_choice_for_chat`).
+        let client = deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL);
+
+        for effort in [Some("high"), None] {
+            for choice in [
+                serde_json::json!("none"),
+                serde_json::json!({"type": "none"}),
+            ] {
+                let mut on = request_with_declared_tools("deepseek-v4-pro", effort);
+                on.tool_choice = Some(choice);
+                let body = client.build_anthropic_body(&on, true);
+                assert_eq!(
+                    body.pointer("/thinking/type").and_then(Value::as_str),
+                    Some("adaptive"),
+                    "thinking on wire (effort {effort:?}): {body}"
+                );
+                assert_eq!(
+                    body.get("tool_choice"),
+                    Some(&serde_json::json!({"type": "none"})),
+                    "none must survive beside thinking (effort {effort:?}): {body}"
+                );
+            }
+        }
+
+        // Non-DeepSeek Messages lanes keep the pre-existing pairing untouched.
+        let other_lane = minimax_test_client();
+        for choice in ["required", "none"] {
+            let mut other = request_with_declared_tools("MiniMax-M3", Some("high"));
+            other.tool_choice = Some(serde_json::json!(choice));
+            let body = other_lane.build_anthropic_body(&other, true);
+            assert!(
+                body.get("thinking").is_some(),
+                "MiniMax thinking on wire: {body}"
+            );
+            assert_eq!(
+                body.get("tool_choice"),
+                Some(&anthropic_tool_choice(&serde_json::json!(choice))),
+                "non-DeepSeek lane keeps mapped {choice}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_official_host_messages_route_follows_deepseek_tool_choice_rule() {
+        // A named Custom provider with `wire = "anthropic"` posting to the
+        // official DeepSeek Messages endpoint speaks the DeepSeek dialect even
+        // though `api_provider == Custom`; non-official Anthropic-relay hosts
+        // keep their mapped choice unchanged.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let custom_client = |name: &str, base_url: &str| {
+            let config = crate::config::Config {
+                provider: Some(name.to_string()),
+                providers: Some(crate::config::ProvidersConfig {
+                    custom: [(
+                        name.to_string(),
+                        crate::config::ProviderConfig {
+                            api_key: Some("test-key".to_string()),
+                            base_url: Some(base_url.to_string()),
+                            model: Some("deepseek-v4-pro".to_string()),
+                            wire: Some("anthropic".to_string()),
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            DeepSeekClient::new(&config).expect("custom Messages client constructs")
+        };
+
+        for (label, base_url, expects_deepseek_dialect) in [
+            (
+                "official DeepSeek Messages host",
+                "https://api.deepseek.com/anthropic",
+                true,
+            ),
+            (
+                "non-official Anthropic relay",
+                "https://gateway.example/anthropic",
+                false,
+            ),
+        ] {
+            let client = custom_client("deepseek-messages", base_url);
+            assert_eq!(
+                client.wire_format(),
+                codewhale_config::provider::WireFormat::AnthropicMessages,
+                "{label}: fixture must bind the Messages dialect"
+            );
+
+            let mut request = request_with_declared_tools("deepseek-v4-pro", Some("high"));
+            request.max_tokens = 8192;
+            request.tool_choice = Some(serde_json::json!("required"));
+            let body = client.build_anthropic_body(&request, true);
+            assert_eq!(
+                body.pointer("/thinking/type").and_then(Value::as_str),
+                Some("enabled"),
+                "{label}: custom Messages lane carries thinking on the wire: {body}"
+            );
+            if expects_deepseek_dialect {
+                assert!(
+                    body.get("tool_choice").is_none(),
+                    "{label}: forced choice must be omitted beside thinking: {body}"
+                );
+                for choice in [
+                    serde_json::json!("none"),
+                    serde_json::json!({"type": "none"}),
+                ] {
+                    request.tool_choice = Some(choice);
+                    let body = client.build_anthropic_body(&request, true);
+                    assert_eq!(
+                        body.get("tool_choice"),
+                        Some(&serde_json::json!({"type": "none"})),
+                        "{label}: none must survive beside thinking: {body}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    body.get("tool_choice"),
+                    Some(&serde_json::json!({"type": "any"})),
+                    "{label}: non-official relay keeps mapped forced choice: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_anthropic_cache_warmup_keeps_none_tool_choice_with_thinking_disabled() {
+        // `build_cache_warmup_request` forces `reasoning_effort = "off"` so the
+        // tiny warmup answer cannot spend its budget on hidden reasoning. The
+        // thinking-on `none` guard is pinned separately by
+        // `deepseek_anthropic_keeps_none_tool_choice_while_thinking_on`.
+        let client = deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL);
+        let mut request = request_with_declared_tools("deepseek-v4-pro", None);
+        request.reasoning_effort = None;
+        let warmup = crate::client::build_cache_warmup_request(&request);
+        assert_eq!(
+            warmup.reasoning_effort.as_deref(),
+            Some("off"),
+            "cache warmup builder forces reasoning off"
+        );
+        assert_eq!(
+            warmup.tool_choice,
+            Some(serde_json::json!("none")),
+            "warmup fixture must request no tool calls"
+        );
+        let prepared = client
+            .prepare_outbound_request(warmup, false)
+            .expect("DeepSeek Messages warmup prepares");
+        assert_eq!(
+            prepared.body["thinking"]["type"], "disabled",
+            "warmup must put thinking disabled on the wire: {}",
+            prepared.body
+        );
+        assert_eq!(
+            prepared.body.get("tool_choice"),
+            Some(&serde_json::json!({"type": "none"})),
+            "cache warmup must not enable tools via server-default auto: {}",
+            prepared.body
         );
     }
 

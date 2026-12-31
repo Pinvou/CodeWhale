@@ -1671,8 +1671,16 @@ pub(super) fn api_url_with_suffix(base_url: &str, path: &str, path_suffix: Optio
     // opt-in surface for beta features.  Only paths with an
     // explicit `beta/` prefix should hit the beta surface;
     // everything else (models, chat/completions, health, …)
-    // must go to the standard /v1 surface.
-    if versioned.ends_with("beta") {
+    // must go to the standard /v1 surface. The beta segment is
+    // folded ASCII-case-insensitively, matching the gate's
+    // canonical-beta predicate, so `HTTPS://API.DEEPSEEK.COM/BETA`
+    // falls back to `/v1/chat/completions` instead of a
+    // case-distinct `/BETA/chat/completions` path.
+    let versioned_is_beta = versioned
+        .rsplit('/')
+        .next()
+        .is_some_and(|segment| segment.eq_ignore_ascii_case("beta"));
+    if versioned_is_beta {
         versioned = format!("{}/v1", unversioned_base_url(base_url));
     }
     format!("{}/{}", versioned.trim_end_matches('/'), path)
@@ -11448,6 +11456,49 @@ mod tests {
                 "https://api.deepseek.com/v1/chat/completions"
             );
         }
+    }
+
+    #[test]
+    fn api_url_folds_uppercase_beta_fallback_to_v1() {
+        for (base_url, host) in [
+            ("HTTPS://API.DEEPSEEK.COM/BETA", "HTTPS://API.DEEPSEEK.COM"),
+            ("HTTPS://API.DEEPSEEK.COM/BETA/", "HTTPS://API.DEEPSEEK.COM"),
+            ("https://api.deepseek.com/Beta/", "https://api.deepseek.com"),
+        ] {
+            assert_eq!(
+                api_url(base_url, "chat/completions"),
+                format!("{host}/v1/chat/completions"),
+                "uppercase beta fallback for {base_url}"
+            );
+            assert_eq!(
+                api_url(base_url, "beta/chat/completions"),
+                format!("{host}/beta/chat/completions"),
+                "uppercase beta strict path for {base_url}"
+            );
+        }
+        let strict_body = serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "read", "strict": true}}]
+        });
+        let plain_body = serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "read"}}]
+        });
+        let beta_url = "HTTPS://API.DEEPSEEK.COM/BETA";
+        assert_eq!(
+            chat_completions_url(
+                beta_url,
+                beta_url,
+                ApiProvider::Deepseek,
+                None,
+                &strict_body
+            ),
+            "HTTPS://API.DEEPSEEK.COM/beta/chat/completions",
+            "strict commit routes to the lowercase beta path"
+        );
+        assert_eq!(
+            chat_completions_url(beta_url, beta_url, ApiProvider::Deepseek, None, &plain_body),
+            "HTTPS://API.DEEPSEEK.COM/v1/chat/completions",
+            "non-strict fallback routes to /v1"
+        );
     }
 
     #[test]
