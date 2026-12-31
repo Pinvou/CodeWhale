@@ -777,8 +777,11 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 # # URL is https://api.minimax.io/v1.
 # # Anthropic-compatible Messages dialect on this same table/key (recommended):
 # # uncomment wire = "anthropic" (the default base URL becomes
-# # https://api.minimax.io/anthropic). Do not pair wire with an explicit Chat
-# # base_url (or MINIMAX_BASE_URL): an explicit base URL wins over wire.
+# # https://api.minimax.io/anthropic). An explicit base_url (or
+# # CODEWHALE_BASE_URL) keeps its URL but the route still speaks the wire
+# # protocol — point it only at an Anthropic-compatible gateway.
+# # (MINIMAX_BASE_URL never reaches TUI routes; it only feeds config-crate
+# # receipt resolution.)
 # wire = "anthropic"
 # # China: set base_url = "https://api.minimaxi.com/anthropic" explicitly.
 

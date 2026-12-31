@@ -2425,7 +2425,9 @@ impl DeepSeekClient {
         let table = if self.api_provider == ApiProvider::Custom {
             self.provider_identity.as_str()
         } else {
-            self.api_provider.as_str()
+            // Table-key spelling, matching the config receipt and
+            // runtime-route wire warnings for the same table.
+            kind.provider().provider_config_key()
         };
         let wire = match self.wire_format {
             WireFormat::ChatCompletions => "chat",
@@ -3127,11 +3129,9 @@ pub(crate) fn wire_selected_dual_wire_route_skips_models_probe(
     let Some(kind) = provider.kind() else {
         return false;
     };
-    codewhale_config::provider::provider_kind_accepts_wire_protocol(
-        kind,
-        codewhale_config::provider::WireFormat::AnthropicMessages,
-    ) && crate::route_runtime::route_wire_override_for(config, provider)
-        == Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+    codewhale_config::provider::is_fixed_dual_wire_family(kind)
+        && crate::route_runtime::route_wire_override_for(config, provider)
+            == Some(codewhale_config::provider::WireFormat::AnthropicMessages)
 }
 
 /// Verify a provider API key by hitting the `/models` endpoint

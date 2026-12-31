@@ -132,10 +132,17 @@ fn resolve_endpoint(
         // instead of forwarding a chat body to an endpoint for another wire.
         wire_override: provider_wire_override_for(
             provider_kind,
+            // The label must name the table the wire was actually read from:
+            // this ingress resolves `Custom` against the legacy literal
+            // `[providers.custom]` table only (`for_provider`), so a named
+            // custom table's `wire` is invisible here and the warning must
+            // not borrow the named id. Non-Custom kinds print their config
+            // table key, matching the config receipt and runtime-route
+            // warnings.
             if provider_kind == ProviderKind::Custom {
-                config.named_custom_provider_id().unwrap_or("custom")
+                "custom"
             } else {
-                provider_kind.as_str()
+                provider_kind.provider().provider_config_key()
             },
             provider_cfg.wire.as_deref(),
         ),

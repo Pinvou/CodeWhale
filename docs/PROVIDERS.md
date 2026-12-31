@@ -16,7 +16,7 @@ a plan is `mode`/`base_url` and a dialect is `wire` on the primary provider
 config — three-way (`chat`/`responses`/`anthropic`) for Custom tables and
 `anthropic` only for the Fixed dual-wire families (`minimax`,
 `modelstudio-*`), while DeepSeek selects Messages through the
-`deepseek-anthropic` identity (`crates/config/src/provider_kind.rs:221-226`). Hosted
+`deepseek-anthropic` identity (see `provider_kind_accepts_wire_protocol` and `fixed_dual_wire_default_base_url` in `crates/config/src/provider.rs`). Hosted
 routes, generic OpenAI-compatible endpoints, the OpenAI Codex/ChatGPT route,
 native Anthropic, and local runtimes all run the same terminal harness against
 the selected provider/model/base URL.

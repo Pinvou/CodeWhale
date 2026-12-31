@@ -331,7 +331,11 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             // guard applies to non-Chat live routes, where synthesizing a
             // default would downgrade the protocol; a missing default file on
             // a plain Chat route keeps its historical synthesized-default
-            // behavior.
+            // behavior. The default-path arm keys on the protocol only: a
+            // live Chat route bound to a non-default endpoint (explicit
+            // `base_url` or a named custom table) is not guarded here and
+            // rebinds to the synthesized default — unlike the explicit-path
+            // arm, which guards every route.
             let resolved_config_path =
                 crate::config::resolve_load_config_path(app.config_path.clone());
             let config_file_missing =

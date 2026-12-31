@@ -1862,21 +1862,38 @@ pub fn wire_dialect_prefers_anthropic(wire: Option<&str>) -> bool {
 /// Whether a provider kind honors a parsed per-config wire override protocol.
 ///
 /// `Custom` tables gain the three-way dialect switch, and the Fixed
-/// dual-wire families (MiniMax, Model Studio Token/Coding Plan) have a native
+/// dual-wire families ([`is_fixed_dual_wire_family`]) have a native
 /// Anthropic Messages endpoint alongside their Chat Completions endpoint, so
 /// only [`WireFormat::AnthropicMessages`] is meaningful there. Other built-ins
 /// keep their descriptor policy and ignore stray overrides. Exported across
-/// crates so TUI wire-route consumers reuse this kind gate instead of
-/// duplicating the fixed dual-wire family list.
+/// crates so TUI wire-route consumers share this accepted-protocol policy
+/// rather than re-deriving it per site; consumers that need the family list
+/// itself (capability floors, probe routing) use [`is_fixed_dual_wire_family`].
 #[must_use]
 pub fn provider_kind_accepts_wire_protocol(kind: ProviderKind, protocol: WireFormat) -> bool {
     match kind {
         ProviderKind::Custom => true,
-        ProviderKind::Minimax
-        | ProviderKind::ModelstudioTokenPlan
-        | ProviderKind::ModelstudioCodingPlan => protocol == WireFormat::AnthropicMessages,
+        _ if is_fixed_dual_wire_family(kind) => protocol == WireFormat::AnthropicMessages,
         _ => false,
     }
+}
+
+/// Whether `kind` is one of the Fixed dual-wire vendor families (MiniMax,
+/// Model Studio Token/Coding Plan): the kinds whose primary table serves a
+/// native Anthropic Messages endpoint alongside Chat Completions, so a
+/// per-config `wire = "anthropic"` switches protocol on the same table.
+/// Pure kind classifier; plan `mode` and wire-dialect parsing live in
+/// [`fixed_dual_wire_default_base_url`] and [`wire_dialect_override`].
+/// Wire-honoring kinds additionally include `Custom`, which is covered by
+/// [`provider_kind_accepts_wire_protocol`] instead.
+#[must_use]
+pub fn is_fixed_dual_wire_family(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::Minimax
+            | ProviderKind::ModelstudioTokenPlan
+            | ProviderKind::ModelstudioCodingPlan
+    )
 }
 
 /// Map a provider kind's per-config `wire` dialect to the override the route
@@ -2418,6 +2435,72 @@ mod tests {
         assert_eq!(events.len(), 1, "only the typo warns: {events:?}");
         assert_eq!(events[0].field("table"), Some("minimax"));
         assert_eq!(events[0].field("dialect"), Some("respones"));
+    }
+
+    #[test]
+    fn is_fixed_dual_wire_family_classifies_exactly_the_three_families() {
+        for kind in [
+            ProviderKind::Minimax,
+            ProviderKind::ModelstudioTokenPlan,
+            ProviderKind::ModelstudioCodingPlan,
+        ] {
+            assert!(is_fixed_dual_wire_family(kind), "{kind:?}");
+        }
+        for kind in [
+            ProviderKind::Custom,
+            ProviderKind::Anthropic,
+            ProviderKind::Deepseek,
+            ProviderKind::MinimaxAnthropic,
+            ProviderKind::ModelstudioTokenPlanAnthropic,
+            ProviderKind::ModelstudioCodingPlanAnthropic,
+        ] {
+            assert!(!is_fixed_dual_wire_family(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn deepseek_and_anthropic_wire_keys_are_ignored_by_the_shared_mapping() {
+        // The TUI DeepSeek route deliberately ignores `wire`; only
+        // `resolve_deepseek_base_url` (a separate config base-URL selector)
+        // honors it. The shared mapping must not mint a Messages override for
+        // either DeepSeek identity or for the Anthropic kind, whose wire is
+        // descriptor policy — document the exclusion by pinning it.
+        for (kind, table) in [
+            (ProviderKind::Deepseek, "deepseek"),
+            (ProviderKind::DeepseekAnthropic, "deepseek_anthropic"),
+            (ProviderKind::Anthropic, "anthropic"),
+        ] {
+            assert_eq!(
+                provider_wire_override_for(kind, table, Some("anthropic")),
+                None,
+                "{kind:?}: wire is not a TUI protocol switch for this kind"
+            );
+        }
+    }
+
+    #[test]
+    fn is_minimax_anthropic_base_url_matches_only_the_exact_official_routes() {
+        for url in [
+            "https://api.minimax.io/anthropic",
+            "https://api.minimaxi.com/anthropic",
+            "https://api.minimax.io/anthropic/",
+            "https://api.minimax.io/anthropic//",
+            // Whitespace padding is NOT rejected by this route gate: it trims
+            // like the transport (`is_exact_https_route`). The fail-closed
+            // padding contract lives in officialness instead.
+            " https://api.minimax.io/anthropic",
+        ] {
+            assert!(is_minimax_anthropic_base_url(url), "{url}");
+        }
+        for url in [
+            "https://api.minimax.io/Anthropic",
+            "https://api.minimax.io/v1",
+            "https://api.minimax.io",
+            "http://api.minimax.io/anthropic",
+            "https://api.example.com/anthropic",
+        ] {
+            assert!(!is_minimax_anthropic_base_url(url), "{url}");
+        }
     }
 
     #[test]

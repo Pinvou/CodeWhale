@@ -370,7 +370,7 @@ fn readiness_route_request(
     let wire_table = if kind == codewhale_config::ProviderKind::Custom {
         config.provider.as_deref().unwrap_or("custom")
     } else {
-        kind.as_str()
+        kind.provider().provider_config_key()
     };
     RouteRequest {
         explicit_provider: Some(kind),

@@ -7434,7 +7434,9 @@ fn configured_wire_override(
     let table = if provider == crate::config::ApiProvider::Custom {
         config.provider.as_deref().unwrap_or("custom")
     } else {
-        provider.as_str()
+        // Table-key spelling (e.g. `modelstudio_token_plan`), matching the
+        // config receipt and runtime-route wire warnings.
+        kind.provider().provider_config_key()
     };
     codewhale_config::provider::provider_wire_override_for(
         kind,

@@ -346,7 +346,11 @@ impl RouteResolver {
         // A fixed dual-wire family's Anthropic override names the vendor
         // Messages endpoint; pair it with that endpoint's default base URL
         // when the caller did not supply one (callers that resolved config
-        // pass the mode-aware URL explicitly).
+        // pass the mode-aware URL explicitly). The `mode` argument is `None`
+        // here, so a Model Studio caller that resolves a wire override without
+        // a `base_url_override` would receive the Token-Plan Messages URL
+        // regardless of the table's plan `mode`; every live caller passes a
+        // mode-aware URL — keep that invariant when adding callers.
         let default_wire_base_url = (wire_override == Some(RequestProtocol::AnthropicMessages))
             .then(|| {
                 crate::provider::fixed_dual_wire_default_base_url(

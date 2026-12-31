@@ -4,7 +4,7 @@
 
 本注册表描述已接入当前 Codewhale 代码库的提供商行为。它刻意保持保守：随附条目仅限于代码已知的提供商 ID、配置键、认证路径、base URL、模型解析和能力元数据。
 
-DeepSeek 仍是默认提供商，但 `ProviderKind::ALL` 中的每个条目都是一等公民、可选的提供商路由。`ALL` 是目录/选择器表面——每个厂商一个身份。双线协议方言种类（`*Anthropic`，例如 `deepseek-anthropic`）和 Model Studio 套餐变体保留在枚举中用于 serde 和 `provider_for_kind`，但刻意**不**作为目录行：套餐是主提供商配置（`crates/config/src/provider_kind.rs:221-226`）上的 `mode`/`base_url`，方言则是主提供商表上的 `wire`——Custom 表支持三选一（`chat`/`responses`/`anthropic`），Fixed dual-wire 家族（`minimax`、`modelstudio-*`）仅接受 `anthropic`，而 DeepSeek 通过 `deepseek-anthropic` 身份选择 Messages。托管路由、通用 OpenAI 兼容端点、OpenAI Codex/ChatGPT 路由、原生 Anthropic 以及本地运行时，都在所选提供商/模型/base URL 上运行同一个终端 harness。
+DeepSeek 仍是默认提供商，但 `ProviderKind::ALL` 中的每个条目都是一等公民、可选的提供商路由。`ALL` 是目录/选择器表面——每个厂商一个身份。双线协议方言种类（`*Anthropic`，例如 `deepseek-anthropic`）和 Model Studio 套餐变体保留在枚举中用于 serde 和 `provider_for_kind`，但刻意**不**作为目录行：套餐是主提供商配置（见 `crates/config/src/provider.rs` 中的 `provider_kind_accepts_wire_protocol` 与 `fixed_dual_wire_default_base_url`）上的 `mode`/`base_url`，方言则是主提供商表上的 `wire`——Custom 表支持三选一（`chat`/`responses`/`anthropic`），Fixed dual-wire 家族（`minimax`、`modelstudio-*`）仅接受 `anthropic`，而 DeepSeek 通过 `deepseek-anthropic` 身份选择 Messages。托管路由、通用 OpenAI 兼容端点、OpenAI Codex/ChatGPT 路由、原生 Anthropic 以及本地运行时，都在所选提供商/模型/base URL 上运行同一个终端 harness。
 
 初级设置模板（`crates/config/src/provider_templates.rs`）覆盖 OpenCode Zen、OpenCode Go、SenseNova 和 Agnes。Zen/Go 复用下方的一等路由。SenseNova 在 `https://token.sensenova.cn/v1` 上填入一个具名 OpenAI 兼容表，默认模型为 `deepseek-v4-flash`。Agnes 在本仓库中没有已发布的 URL，因此被编目为未发布，并且不会虚构主机。`/provider` 的 `P` 打开列表；`S` 仍然填入 SenseNova；`T` 探测 `/models` 并只记录可达性（2xx 并不代表模型可用）。
 
@@ -26,7 +26,7 @@ DeepSeek 仍是默认提供商，但 `ProviderKind::ALL` 中的每个条目都�
 `together`, `qianfan`, `openai-codex`, `anthropic`, `openmodel`, `zai`,
 `stepfun`, `minimax`, `deepinfra`, `sakana`, `longcat`, `opencode-go`,
 `opencode-zen`, `meta`, `xai`, `mistral`, `telecomjs`, `modelstudio-token-plan`,
-`google`, `antigravity`, `edenai`, 和 `custom`。
+`google`, `concentrate`, `edenai`, 和 `custom`。
 
 `deepseek-anthropic` 不在上述 42 个规范目录 ID 中（目录身份会将其折叠到 `deepseek`），但它仍是受支持的 provider 选择器和配置表键（`[providers.deepseek_anthropic]`）：请使用 `provider = "deepseek-anthropic"` 选择 DeepSeek 的 Messages 路由，而不是在普通 `deepseek` 上设置 `wire = "anthropic"`（TUI 的 DeepSeek 路由忽略 `wire`）。
 

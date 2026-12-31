@@ -5038,7 +5038,8 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
 /// Non-trimming counterpart to `provider::is_exact_https_route` for
 /// `provider_base_url_is_official`: scheme and authority compare
 /// ASCII-case-insensitively, path compares case-sensitively, trailing slashes
-/// are ignored, and leading/trailing whitespace is rejected outright.
+/// are ignored, and leading/trailing whitespace is rejected outright (the
+/// explicit guard below; the shared matcher would silently trim it).
 fn official_https_route_matches(
     base_url: &str,
     expected_authority: &str,
@@ -5047,16 +5048,7 @@ fn official_https_route_matches(
     if base_url.trim() != base_url {
         return false;
     }
-    let normalized = base_url.trim_end_matches('/');
-    let Some((scheme, authority_and_path)) = normalized.split_once("://") else {
-        return false;
-    };
-    let Some((authority, path)) = authority_and_path.split_once('/') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("https")
-        && authority.eq_ignore_ascii_case(expected_authority)
-        && path == expected_path
+    provider::is_exact_https_route(base_url, expected_authority, expected_path)
 }
 
 fn base_url_is_custom_for_provider(provider: ProviderKind, base_url: &str) -> bool {

@@ -3153,10 +3153,10 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
                         .into_owned(),
                 );
             } else {
-                app.status_message = Some(format!(
-                    "{} connection checked (/models returned 2xx), but the guided setup could not be re-opened.",
-                    provider.as_str()
-                ));
+                app.status_message = Some(
+                    app.tr(MessageId::ProviderKeyNotSavedGuidedSetupUnavailable)
+                        .replace("{provider}", &identity.key),
+                );
             }
             app.needs_redraw = true;
         }
@@ -3185,10 +3185,10 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
                     provider.as_str()
                 ));
             } else {
-                app.status_message = Some(format!(
-                    "{} API key verification failed, but the provider could not be re-opened.",
-                    provider.as_str()
-                ));
+                app.status_message = Some(
+                    app.tr(MessageId::ProviderKeyNotSavedGuidedSetupUnavailable)
+                        .replace("{provider}", &identity.key),
+                );
             }
             app.needs_redraw = true;
         }

@@ -267,6 +267,11 @@ pub(crate) fn output_ceiling_source(provider: ApiProvider, model: &str) -> Outpu
     if provider == ApiProvider::OpenaiCodex {
         return OutputCeilingSource::Unverified(CODEX_OAUTH_MAX_OUTPUT_TOKENS);
     }
+    // This arm is the Anthropic-family classifier, deliberately broader than
+    // the config crate's `is_fixed_dual_wire_family`: both dialect identities
+    // of the dual-wire families (plus Anthropic/Openmodel) share the
+    // conservative output floor for models the static catalogue does not
+    // describe, whatever the wire.
     if matches!(
         provider,
         ApiProvider::Anthropic

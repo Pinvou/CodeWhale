@@ -727,12 +727,7 @@ pub fn provider_capability_with_wire(
         // fallback (which would clamp uncatalogued models to 8,192 output
         // tokens via `route_budget::output_ceiling_source`).
         if override_wire == codewhale_config::provider::WireFormat::AnthropicMessages
-            && matches!(
-                provider,
-                ApiProvider::Minimax
-                    | ApiProvider::ModelstudioTokenPlan
-                    | ApiProvider::ModelstudioCodingPlan
-            )
+            && codewhale_config::provider::is_fixed_dual_wire_family(kind)
         {
             return anthropic_messages_capability(
                 provider,
@@ -779,12 +774,10 @@ pub fn provider_capability_with_wire(
         );
     }
 
-    if matches!(
-        provider,
-        ApiProvider::Minimax
-            | ApiProvider::ModelstudioTokenPlan
-            | ApiProvider::ModelstudioCodingPlan
-    ) {
+    if provider
+        .kind()
+        .is_some_and(codewhale_config::provider::is_fixed_dual_wire_family)
+    {
         // Both wire identities of a Fixed dual-wire vendor family share the
         // same conservative Anthropic-family floors (200K context fallback /
         // 64K output floor) for models the static catalogue does not
