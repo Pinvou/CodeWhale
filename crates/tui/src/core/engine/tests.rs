@@ -35501,6 +35501,85 @@ async fn responses_engine_does_not_compact_when_replay_exhausts_the_budget() {
 }
 
 #[tokio::test]
+async fn responses_engine_does_not_pay_again_for_replay_after_pressure_compaction() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    const REPLAY_MARKER: &str = "Retained reply carrying replay.";
+    const INPUT_BUDGET: u32 = 65_536;
+    // The partial reply increases the retry's input while the retained
+    // replay reservation is unchanged. A stream retry is still this step.
+    for resume in [false, true] {
+        let workspace = tempdir().unwrap();
+        let model = Arc::new(MockLlmClient::new(vec![
+            canned::simple_text_turn("The conversation discussed an older fixture."),
+            canned::simple_text_turn(&"Partial reply. ".repeat(1500)),
+        ]));
+        let client = Arc::new(VerifiedResponsesFixture {
+            model: model.clone(),
+            first_stream_error: std::sync::Mutex::new(resume.then(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset by peer",
+                )
+                .into()
+            })),
+            extra_mixed_replay_tokens: INPUT_BUDGET as usize - if resume { 4096 } else { 1 },
+            replay_marker: Some(REPLAY_MARKER),
+            buffered_tool: None,
+            stall_after_buffered_tool: false,
+        });
+        let mut config = deterministic_engine_config(workspace.path());
+        config.terminal_chrome_enabled = true;
+        config.active_route_limits = Some(codewhale_config::route::RouteLimits {
+            context_tokens: Some(200_000),
+            input_tokens: Some(u64::from(INPUT_BUDGET)),
+            output_tokens: Some(8_000),
+        });
+        let (mut engine, handle) =
+            Engine::new_with_model_client(config, &Config::default(), client);
+        let message = |role, text: &str| Message {
+            role,
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+                cache_control: None,
+            }],
+        };
+        engine.session.replace_messages(vec![
+            message(Role::User, "An older request."),
+            message(Role::Assistant, "An older answer."),
+            message(Role::User, "A later request."),
+            message(Role::Assistant, "A later answer."),
+            message(Role::User, "Continue with the latest request."),
+            message(Role::Assistant, REPLAY_MARKER),
+        ]);
+        engine.session.latest_parent_input_tokens = Some(1_000_000);
+
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(4), surface, None, None)
+            .await;
+
+        assert_eq!(status, TurnOutcomeStatus::Failed);
+        assert!(error.is_some_and(|message| message.contains("including Responses replay")));
+        assert_eq!(
+            model.call_count(),
+            1 + usize::from(resume),
+            "only one summary plus the initial stream, if it fit"
+        );
+        let mut events = handle.rx_event.write().await;
+        assert_eq!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| matches!(event, Event::CompactionCompleted { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn responses_engine_reprepares_when_compaction_drops_the_replay_reservation() {
     use crate::llm_client::mock::{MockLlmClient, canned};
 

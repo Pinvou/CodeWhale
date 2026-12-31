@@ -221,8 +221,8 @@ table below. The wire protocol values above are derived from
 `openmodel` override to `AnthropicMessages`; and `opencode-zen` resolves the
 protocol from the selected model's curated offering.
 
-Every route that speaks the Responses wire requires a terminal event. A
-Responses stream that closes without a terminal event fails the request.
+Every Responses route requires a terminal signal. A bare SSE `[DONE]`
+can finish a text-only stream. It cannot confirm a verified tool batch.
 On routes that verify native tool continuation, an incomplete or failed
 tool batch is refused without dispatching tools or retrying the refused
 request. The engine retains visible text and reported usage for diagnostics.
@@ -302,9 +302,11 @@ when preparing a request that omits tool chains or orphaned reasoning. Run
 `codewhale doctor` to find the runtime log directory.
 On Responses routes that request encrypted reasoning, native tools require an
 authenticated HTTPS replay scope and any required reasoning must verify before
-dispatch. A model that returns no verifiable reasoning when the request asks
-for it cannot use native tools on these routes. Plain text replies can still
-complete. The session stores a keyed proof for each captured
+dispatch. Explicit zero reasoning usage can override a requested effort
+when the model is not known to reason and no reasoning item was received.
+The replay check uses finalized reasoning items and completed parts. It
+does not compare provisional reasoning deltas to the final summary.
+Plain text replies can still complete. The session stores a keyed proof for each captured
 reasoning item. For supported mixed batches, the proof also carries the
 original provider output so the assistant message and native calls can replay
 in order. Public `/share` transcripts omit the mixed replay payload. See

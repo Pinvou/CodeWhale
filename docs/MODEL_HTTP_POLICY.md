@@ -99,7 +99,7 @@ mixed batches that require opaque reasoning contribute their visible text if
 the proof cannot be verified, with the unreplayable tool chain omitted.
 Completed ordinary assistant text and native calls remain replayable when the
 route and response require no opaque reasoning. These routes refuse
-native tools on plain HTTP or when the host policy supplies no replay scope.
+native tools on plain HTTP or when an installed host policy supplies no replay scope.
 Hosts can check the effective endpoint and the policy's
 `responses_replay_scope` implementation. A local scope setup failure or a
 redirect fallback can also prevent tool continuation. The TUI runtime log

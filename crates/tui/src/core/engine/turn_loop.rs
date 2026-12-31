@@ -1626,6 +1626,7 @@ impl Engine {
         let mut context_recovery_attempts = 0u8;
         let mut legacy_replay_notice_sent = false;
         let mut last_replay_recovery: Option<(usize, bool)> = None;
+        let mut pressure_summary_attempted = false;
         let mut image_rejection_recovered = false;
         let mut tool_policy = tool_policy;
         let mut mode = tool_policy.mode;
@@ -2044,6 +2045,12 @@ impl Engine {
                     continue;
                 };
 
+                // Replay is measured after pressure compaction. Don't buy a
+                // second summary for the same step. A local prune is free.
+                pressure_summary_attempted |= !matches!(
+                    &compaction_result,
+                    Ok(result) if result.summary_origins.is_none()
+                );
                 match compaction_result {
                     Ok(mut result) => {
                         // Only update if we got valid messages (never corrupt state)
@@ -2584,6 +2591,7 @@ impl Engine {
                 let with_replay = current_input.saturating_add(extra_replay_tokens);
                 if with_replay > input_budget {
                     if estimated_input <= input_budget
+                        && !pressure_summary_attempted
                         && context_recovery_attempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
                         && last_replay_recovery
                             .is_none_or(|(before, recovered)| recovered && with_replay < before)
@@ -3166,6 +3174,7 @@ impl Engine {
             // All later continuations (including a reasoning-only response
             // or tool follow-up) are new calls, even with an identical body.
             model_operation = None;
+            pressure_summary_attempted = false;
             if turn_end_child_coordination_responses_remaining > 0 {
                 turn_end_child_coordination_responses_remaining =
                     turn_end_child_coordination_responses_remaining.saturating_sub(1);
