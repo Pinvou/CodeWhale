@@ -15,7 +15,7 @@ use codewhale_lane::control::{
     Availability, ControlContext, ControlDomain, ControlFailure, ControlFailureKind,
     ControlOperation, ControlReceipt, ControlSurface, DEFAULT_RUN_LIST_LIMIT, Known, RunListPage,
     RunRouteDto, RunSummaryDto, RunUsageDto, UnknownReason, parse_target, redact_path,
-    sanitize_line,
+    sanitize_line, sanitized_exact_known_string, sanitized_known_string,
 };
 use codewhale_protocol::fleet::{
     FleetArtifactKind, FleetReceipt, FleetRun, FleetRunId, FleetRunStatus, FleetWorkerEventPayload,
@@ -360,13 +360,19 @@ pub fn fleet_run_summary(run: &FleetRun, receipt: Option<&FleetReceipt>) -> RunS
         status: run_status_label(&run.status).to_string(),
         // The Fleet ledger fences lifecycle per task, not per run.
         lifecycle_seq: Known::not_applicable(),
-        runtime: Known::from_option(label(run, "runtime")),
-        workflow: Known::from_option(label(run, "workflow")),
-        fleet: Known::from_option(
-            label(run, "fleet").or_else(|| (!run.name.trim().is_empty()).then(|| run.name.clone())),
+        runtime: sanitized_exact_known_string(label(run, "runtime").as_deref()),
+        workflow: sanitized_exact_known_string(label(run, "workflow").as_deref()),
+        fleet: sanitized_exact_known_string(
+            label(run, "fleet")
+                .or_else(|| (!run.name.trim().is_empty()).then(|| run.name.clone()))
+                .as_deref(),
         ),
-        issue: Known::from_option(label(run, "issue")),
-        goal: Known::from_option(label(run, "goal").or_else(|| label(run, "objective"))),
+        issue: sanitized_exact_known_string(label(run, "issue").as_deref()),
+        goal: sanitized_known_string(
+            label(run, "goal")
+                .or_else(|| label(run, "objective"))
+                .as_deref(),
+        ),
         started_at: Known::Known(run.created_at.clone()),
         stopped_at: Known::from_option(run.completed_at.clone()),
         // Fleet runs are workspace-scoped; there is no per-run worktree, and
@@ -999,6 +1005,43 @@ mod tests {
                 .contains_key("run-does-not-exist"),
             "a caller-supplied id must never become a durable ledger key"
         );
+    }
+
+    #[test]
+    fn fleet_run_summary_redacts_goal_label_secrets() {
+        let mut run = run("run-secret-goal");
+        run.labels.insert(
+            "goal".to_string(),
+            ["rotate ", "ghp_", "0123456789abcdefABCDEFGH"].concat(),
+        );
+        let summary = fleet_run_summary(&run, None);
+        assert_eq!(summary.goal, Known::Known("rotate [redacted]".to_string()));
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("0123456789abcdefABCDEFGH"), "{json}");
+        assert!(
+            summary
+                .render_detail()
+                .contains("goal:      rotate [redacted]")
+        );
+    }
+
+    #[test]
+    fn fleet_run_summary_label_mode_preserves_prose_and_names() {
+        let mut run = run("run-label-prose");
+        run.name = "Basic Auth Setup".to_string();
+        run.labels.insert("runtime".to_string(), "tmux".to_string());
+        run.labels
+            .insert("goal".to_string(), "rotate bearer tokens".to_string());
+        run.labels
+            .insert("workflow".to_string(), "sk-learn".to_string());
+        let summary = fleet_run_summary(&run, None);
+        assert_eq!(summary.fleet, Known::Known("Basic Auth Setup".to_string()));
+        assert_eq!(summary.runtime, Known::Known("tmux".to_string()));
+        assert_eq!(
+            summary.goal,
+            Known::Known("rotate bearer tokens".to_string())
+        );
+        assert_eq!(summary.workflow, Known::Known("sk-learn".to_string()));
     }
 
     /// #4022: newest-first ordering is computed on parsed instants, so a run
