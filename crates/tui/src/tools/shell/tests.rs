@@ -7276,9 +7276,9 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat Certificate:CurrentUser",
             "cat WSMan:localhost",
             "cat Registry::HKEY_LOCAL_MACHINE",
-            // `Temp:` is a default PSDrive (Windows PowerShell 5.1: $env:TEMP,
-            // PowerShell 7: /tmp); it resolves outside the workspace like the
-            // hive drives and must refuse alongside them.
+            // `Temp:` is a default PSDrive in PowerShell 7+ (root from
+            // `GetTempPath()`, TMPDIR-dependent on Unix); it resolves outside
+            // the workspace like the hive drives and must refuse alongside them.
             "cat Temp:settings.json",
             "ls Temp:*",
             "cat env://PATH",
@@ -7299,6 +7299,21 @@ fn readonly_shell_lane_powershell_provider_paths() {
             // suffix stops the walk and the bare `-a:` shape stays admitted
             // (the old recursion judged `""` and admitted too).
             "cat -a:-b:env:PATH",
+            // Splatted provider variable: `@env:PATH` resolves through the
+            // Environment provider just like `$env:PATH`.
+            "cat @env:PATH | head",
+            "cat @env:PROBE2",
+            "cat @Variable:foo | head",
+            // Standalone-dot quote splice: PowerShell parses `.` + quoted
+            // token, while the gate's lexer must judge the quoted operand.
+            "cat -E .'env:PATH'; pwd",
+            "cat -E .\"env:PATH\"; pwd",
+            "cat -E .'FileSystem::/etc/passwd'; pwd",
+            "ls -h .'FileSystem::/etc'; pwd",
+            // ScanLabel quote-state shift: `:a"b"` keeps the first quote
+            // literal, so the second opens the string and the `;` stays live.
+            "pwd :a\"b\" #x\" ; cat env:PROBE2",
+            "pwd :a'b' #x' ; cat env:PROBE2",
             // `# don't` is a PowerShell line comment (its apostrophe is inert
             // after `#`) and PowerShell binds `-Path` to the quoted value
             // `env:PATH`; the PowerShell lexer tokenizes it as `-Path:` plus
@@ -7332,8 +7347,10 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat \"env`:PATH\" | wc -c",
             "cat env`:PATH | wc -c",
             "cat -Path:env`:PATH | wc -c",
-            // Unclosed quote at EOF still passes its inner text as the argument
-            // (`env:PATH` after the opening quote).
+            // Unclosed quote at EOF is a PowerShell parse error
+            // (`TerminatorExpectedAtEndOfString`); refusing it here is
+            // conservative and keeps the inner provider text from slipping
+            // past the wall.
             "cat \"env:PATH | wc -c",
             "cat TEMP:settings.json",
             "cat HKCR:Software",
@@ -7364,8 +7381,9 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "ls \u{2018}env:\u{2019}PATH",
             "ls \u{201D}env:PATH\u{201C}",
             "ls \u{201A}env:PATH\u{201B}",
-            // U+201E/U+201F are members of PowerShell's quote-delimiter set
-            // the smart-quote wall carries but the earlier rows never named.
+            // U+201E is a PowerShell double-quote delimiter; U+201F is not
+            // (PowerShell's double-quote set ends at U+201E), but the wall
+            // carries the file-tools set conservatively.
             "ls \u{201E}env:PATH\u{201D}",
             "ls \u{201F}env:PATH\u{201D}",
         ] {
@@ -7373,6 +7391,26 @@ fn readonly_shell_lane_powershell_provider_paths() {
             assert!(
                 reason.is_some_and(|reason| reason.contains("smart quote")),
                 "{kind:?} must refuse smart-quoted path {command:?}: {reason:?}"
+            );
+        }
+        // Pin every smart-quote code point individually: the paired rows above
+        // each contain two delimiters, so dropping one from the wall would
+        // otherwise stay green.
+        for quote in [
+            '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{201C}', '\u{201D}', '\u{201E}',
+            '\u{201F}',
+        ] {
+            let command = format!("ls {quote}env:PATH");
+            assert!(
+                contains_powershell_smart_quote(&command),
+                "{kind:?} smart-quote wall must cover U+{:04X}",
+                quote as u32
+            );
+            let reason = readonly_compound_refused_by_shell_kind(kind, &command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("smart quote")),
+                "{kind:?} must refuse single smart quote U+{:04X}: {reason:?}",
+                quote as u32
             );
         }
         // Backslash-bearing provider heads: on the compound lane the
@@ -7450,13 +7488,51 @@ fn readonly_shell_lane_powershell_provider_paths() {
         }
         // Depth safety of the iterated `-parameter:` walk: a bounded hostile
         // chain must complete (no recursion) and still refuse via its
-        // innermost suffix.
+        // innermost suffix. The tokenizer splits `-a:` chains into separate
+        // tokens at the colon, so assert the predicate directly too; this is
+        // what actually exercises the loop and its depth bound.
         let deep = format!("cat {}env:PATH | wc -c", "-a:".repeat(8_000));
         let reason = readonly_compound_refused_by_shell_kind(kind, &deep);
         assert!(
             reason.is_some_and(|reason| reason.contains("provider-qualified")),
             "{kind:?} must refuse a deep -parameter: chain without recursing: {reason:?}"
         );
+        let deep_token = format!("{}env:PATH", "-a:".repeat(8_000));
+        assert!(
+            readonly_token_is_powershell_provider_path(&deep_token),
+            "{kind:?} provider predicate must walk a deep -parameter: chain iteratively"
+        );
+        // Quote-splice wall: token-start quote adjacency and a standalone dot
+        // before a quote split arguments under PowerShell while `shlex`
+        // concatenates them; provider paths are caught by the provider wall
+        // above, these non-provider forms must hit the quote-splice wall.
+        for command in [
+            "cat \"a\"#env:PATH | head",
+            "cat \"a\"b | head",
+            "cat 'a'b | head",
+            "cat \"a\"* | head",
+            "cat -E .'secret'; pwd",
+            "cat -Path:\"utf8\"foo | head",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("closing quote")),
+                "{kind:?} must refuse quote-splice {command:?}: {reason:?}"
+            );
+        }
+        // Quote-spliced stop-parsing spellings decode to `--%` under the
+        // PowerShell lexer; the stop-parsing wall must catch them and report
+        // its own reason.
+        for command in [
+            "cat -- --\"%\" %HOME%/.bashrc | head -n 2",
+            "cat -- --'%' %HOME%/.bashrc | head -n 2",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("--%")),
+                "{kind:?} must refuse quote-spliced stop-parsing {command:?}: {reason:?}"
+            );
+        }
         for command in [
             // P2: quoted strings containing provider-looking substrings and
             // `#` line comments are not provider-path operands to PowerShell;
@@ -7466,9 +7542,11 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "gh pr list --search \"is:open env:PATH\" | head",
             "cat README.md | head # env:PATH",
             "pwd; ls README.md # note env:PATH",
-            "cat \"a\"#env:PATH | head",
             "cat foo#env:PATH | head",
-            // Genuinely reachable compound admissions for ordinary colons.
+            // Wall-level admission controls for ordinary colons, URLs and
+            // drive paths. Some rows never take the compound lane (or are
+            // refused upstream); the reachable subset is asserted against the
+            // classifier below.
             "cut -d: -f1 foo.txt | head",
             "gh pr list --search repo:owner/name | head",
             "cat C:/ws/ok.txt",
@@ -7493,6 +7571,25 @@ fn readonly_shell_lane_powershell_provider_paths() {
             assert!(
                 readonly_compound_refused_by_shell_kind(kind, command).is_none(),
                 "{kind:?} must keep ordinary colon operand {command:?} admitted"
+            );
+        }
+        for command in [
+            "git log --grep \"see env:PATH\" | head",
+            "gh pr list --search \"is:open env:PATH\" | head",
+            "cat README.md | head # env:PATH",
+            "cut -d: -f1 foo.txt | head",
+            "git show HEAD:README.md | head",
+            "gh pr list --search is:open | head",
+            "cat https://example.com/x | head",
+            "cat café.txt | wc -c",
+        ] {
+            assert!(
+                crate::command_safety::is_agent_readonly_shell_command(command),
+                "{kind:?} admission control {command:?} must be classifier-admitted"
+            );
+            assert!(
+                readonly_compound_refused_by_shell_kind(kind, command).is_none(),
+                "{kind:?} admission control {command:?} must pass the wall"
             );
         }
         assert!(
@@ -7521,11 +7618,27 @@ fn readonly_shell_lane_powershell_provider_paths() {
                 "{kind:?} provider wall must keep ordinary token {token:?} admitted"
             );
         }
+        for token in [
+            "@env:PATH",
+            "@Variable:foo",
+            "$env:PATH",
+            "-a:-b:env:PATH",
+            "-Path:\"-a:env:PATH\"",
+        ] {
+            assert!(
+                readonly_token_is_powershell_provider_path(token),
+                "{kind:?} provider predicate must refuse {token:?}"
+            );
+        }
+        assert!(
+            !readonly_token_is_powershell_provider_path("-a:"),
+            "{kind:?} a trailing empty -parameter: suffix must stop the walk and admit"
+        );
     }
-    // Direct predicate pin for per-layer quote re-trim (round-2): a quoted
-    // suffix survives entry-only trim (`-Path:'env:PATH'` -> candidate
-    // `'env:PATH'`, whose leading quote hides provider `env`), so removing
-    // per-layer `trim_start_matches` flips this assertion to false.
+    // Direct predicate pins for per-layer quote re-trim: both plain and nested
+    // quoted suffixes lose their outer quote on the next layer. The
+    // `"-a:env:PATH"` inner form genuinely distinguishes per-layer trim from
+    // entry/post-loop trim (without per-layer trim the provider is `-a`).
     assert!(
         readonly_token_is_powershell_provider_path("-Path:'env:PATH'"),
         "parameter loop must re-trim quoted suffix on every layer"
@@ -7533,6 +7646,14 @@ fn readonly_shell_lane_powershell_provider_paths() {
     assert!(
         readonly_token_is_powershell_provider_path("-Path:\"'env:PATH'\""),
         "parameter loop must re-trim nested double and single quotes"
+    );
+    assert!(
+        readonly_token_is_powershell_provider_path("-Path:\"-a:env:PATH\""),
+        "per-layer trim must reach the inner -a: layer and judge env:PATH"
+    );
+    assert!(
+        readonly_token_is_powershell_provider_path("-a:-b:env:PATH"),
+        "parameter loop must iterate through multiple layers to the innermost suffix"
     );
 
     // `Custom` `$SHELL` resolving to a pwsh binary also resolves PowerShell
@@ -7546,6 +7667,9 @@ fn readonly_shell_lane_powershell_provider_paths() {
         "ls env:PATH",
         "cat -E \"utf8\"env:PATH; pwd",
         "ls \"*\"-Path:Temp:; pwd",
+        "cat @env:PATH | head",
+        "cat -E .'env:PATH'; pwd",
+        "pwd :a\"b\" #x\" ; cat env:PROBE2",
     ] {
         assert!(
             readonly_compound_refused_by_shell_kind(&custom_pwsh, command)
@@ -7553,6 +7677,11 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "Custom pwsh must refuse provider path {command:?}"
         );
     }
+    assert!(
+        readonly_compound_refused_by_shell_kind(&custom_pwsh, "cat \"a\"b | head")
+            .is_some_and(|reason| reason.contains("closing quote")),
+        "Custom pwsh must refuse quote-splice operands"
+    );
     for command in [
         "git log --grep \"see env:PATH\" | head",
         "cat README.md | head # env:PATH",
