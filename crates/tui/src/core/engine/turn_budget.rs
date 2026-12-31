@@ -308,7 +308,7 @@ mod tests {
             let parent = TurnWallClock::start(Duration::from_secs(30));
             let result = std::panic::AssertUnwindSafe(with_turn_provider_waits(async {
                 let child = TurnWallClock::start(Duration::from_secs(30));
-                let mut recovering = Box::pin(wait(Duration::from_secs(40)));
+                let mut recovering = std::pin::pin!(wait(Duration::from_secs(40)));
                 assert!(futures_util::poll!(recovering.as_mut()).is_pending());
                 tokio::time::advance(Duration::from_secs(10)).await;
                 assert_eq!(child.spent(), Duration::ZERO);
