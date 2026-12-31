@@ -225,8 +225,17 @@ Every route that speaks the Responses wire requires a terminal event. A
 Responses stream that closes without a terminal event fails the request.
 On routes that verify native tool continuation, an incomplete or failed
 tool batch is refused without dispatching tools or retrying the refused
-request. The visible text and any reported usage are retained for diagnostics.
-File-backed tool images are saved with the tool result. Old images whose
+request. The engine retains visible text and reported usage for diagnostics.
+ACP clients can see streamed text before a refusal. If the first round fails
+without completing a tool batch, ACP rolls back the pending user message.
+Receipts from completed tool batches survive a later provider failure.
+A child task keeps the visible prefix in its full transcript. The parent
+receives the failure without the partial answer or a continuation checkpoint.
+
+File-backed tool images are saved with the tool result. When sending those
+images to Responses, Anthropic or Chat Completions, the client preserves
+their order and omits local artifact paths from the generated image labels.
+This does not redact paths included separately in tool text. Old images whose
 attachment source cannot be determined are omitted from replay, with a notice
 to reattach them if needed.
 

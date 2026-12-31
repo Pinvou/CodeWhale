@@ -3464,11 +3464,19 @@ mod tests {
     fn tool_result_image_stays_inside_the_native_tool_result_block() {
         let content = anthropic_tool_result_content(
             "screenshot captured",
-            Some(&[json!({
-                "type": "image",
-                "mime_type": "image/png",
-                "data": "QUJD",
-            })]),
+            Some(&[
+                json!({
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data": "QUJD",
+                }),
+                json!({
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data": "REVG",
+                    "artifact_path": "/fixture/local-only.png",
+                }),
+            ]),
         );
         let blocks = content.as_array().expect("rich tool_result content");
 
@@ -3480,6 +3488,8 @@ mod tests {
         assert_eq!(blocks[1]["source"]["type"], "base64");
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
         assert_eq!(blocks[1]["source"]["data"], "QUJD");
+        assert_eq!(blocks[2]["source"]["data"], "REVG");
+        assert!(!content.to_string().contains("local-only.png"));
     }
 
     #[test]

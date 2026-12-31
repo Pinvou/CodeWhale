@@ -2237,11 +2237,19 @@ fn tool_result_image_becomes_native_function_output_content() {
                 tool_use_id: "call_image_1".to_string(),
                 content: "screenshot captured".to_string(),
                 is_error: Some(false),
-                content_blocks: Some(vec![serde_json::json!({
-                    "type": "image",
-                    "mime_type": "image/png",
-                    "data": "QUJD",
-                })]),
+                content_blocks: Some(vec![
+                    serde_json::json!({
+                        "type": "image",
+                        "mime_type": "image/png",
+                        "data": "QUJD",
+                    }),
+                    serde_json::json!({
+                        "type": "image",
+                        "mime_type": "image/png",
+                        "data": "REVG",
+                        "artifact_path": "/fixture/local-only.png",
+                    }),
+                ]),
             }],
         },
     ];
@@ -2267,6 +2275,12 @@ fn tool_result_image_becomes_native_function_output_content() {
     );
     assert_eq!(content[1]["type"], "input_image");
     assert_eq!(content[1]["image_url"], "data:image/png;base64,QUJD");
+    assert_eq!(content[2]["image_url"], "data:image/png;base64,REVG");
+    assert!(
+        !serde_json::to_string(&items)
+            .unwrap()
+            .contains("local-only.png")
+    );
 }
 
 /// A `system`-role history message — the shape a compaction summary, a branch

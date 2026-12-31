@@ -58,6 +58,13 @@ reasoning capture and replay. The proof must cover the route's effective
 credentials and tenant, including host overrides. Return `None` when the
 context is unknown or can change during the client's lifetime.
 
+When upgrading an existing policy, the default implementation returns
+`None`. On Responses routes that verify native tool continuation, text
+replies remain available but native tools require a scope. Implement
+`responses_replay_scope` for each such HTTPS route, rebuild the client when
+its account or credentials change, and verify both a normal tool turn and
+refusal with the scope absent.
+
 Both HTTPS transports must authenticate the intended endpoint and use this
 context. A changed proof takes effect when constructing a new client. An
 existing client keeps the context it was built with.

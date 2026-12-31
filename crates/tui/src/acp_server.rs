@@ -5059,6 +5059,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_first_round_refusal_streams_text_without_committing_a_partial_turn() {
+        let (_dir, registry) = workspace_registry();
+        let events = [
+            Ok(text_delta("Visible before refusal.")),
+            Err(crate::client::responses::tool_continuation_unverified()),
+        ];
+        let scripted = ScriptedStreams::new(vec![Box::pin(futures_util::stream::iter(events))]);
+        let mut reader = lines_from("");
+        let mut out = Vec::new();
+        let error = run_agentic_prompt_turn(
+            AcpTurnContext {
+                config: &Config::default(),
+                model: "test-model",
+                session_id: "sess_1",
+                tool_registry: &registry,
+                response_id_policy: JsonRpcResponseIdPolicy::Preserve,
+            },
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Check this".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            &mut reader,
+            &mut out,
+            |_msgs| scripted.next(),
+        )
+        .await
+        .expect_err("first round refuses the tool");
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Visible before refusal.")
+        );
+        assert!(error.partial_messages.is_none());
+        assert_eq!(
+            error
+                .source
+                .downcast_ref::<crate::error_taxonomy::ErrorEnvelope>()
+                .unwrap()
+                .code,
+            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+        );
+    }
+
+    #[tokio::test]
     async fn agentic_turn_preserves_tool_receipts_when_later_provider_round_fails() {
         let (dir, registry) = workspace_registry();
         std::fs::write(dir.path().join("receipt.txt"), "observed").unwrap();
