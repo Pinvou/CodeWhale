@@ -825,6 +825,7 @@ pub(crate) async fn apply_model_picker_choice(
                     );
                     app.set_active_route_resolution(
                         route_base_url.clone(),
+                        Some(resolution.candidate.protocol()),
                         resolution.candidate.limits(),
                         resolution.context_window.source,
                     );
@@ -842,6 +843,7 @@ pub(crate) async fn apply_model_picker_choice(
         );
         app.active_route_limits = app.context_window_override_limits();
         app.active_route_base_url = route_base_url.clone();
+        app.active_route_protocol = None;
         app.active_context_window_source = if app.active_context_window_override.is_some() {
             crate::route_runtime::ContextWindowSource::Configured
         } else {
@@ -1076,6 +1078,7 @@ pub(crate) async fn apply_provider_fallback_switch(
     app.set_active_context_window_override(config.context_window_for_provider_config(target));
     app.set_active_route_resolution(
         new_base_url.clone(),
+        Some(resolved_route.candidate.protocol()),
         resolved_route.candidate.limits(),
         context_window_source,
     );
@@ -2949,6 +2952,20 @@ pub(crate) async fn apply_provider_picker_test_connection_with_verifier(
     } else {
         Some(provider.as_str().to_string())
     };
+    let api_key = match scoped_config.deepseek_api_key_read_only() {
+        Ok(key) if !key.trim().is_empty() => key,
+        _ => {
+            app.push_status_toast(
+                app.tr(MessageId::ProviderTestConnectionNeedKey)
+                    .replace("{provider}", &identity.key),
+                StatusToastLevel::Warning,
+                Some(8_000),
+            );
+            reopen_provider_picker_list(app, engine_handle, config, selected_id, catalog_view)
+                .await;
+            return;
+        }
+    };
     // Honest-skip gate: providers without a /models endpoint AND
     // wire-selected dual-wire routes (which speak Messages only) are not
     // probed. The skip branch records nothing and reports the skip
@@ -2973,20 +2990,6 @@ pub(crate) async fn apply_provider_picker_test_connection_with_verifier(
         reopen_provider_picker_list(app, engine_handle, config, selected_id, catalog_view).await;
         return;
     }
-    let api_key = match scoped_config.deepseek_api_key_read_only() {
-        Ok(key) if !key.trim().is_empty() => key,
-        _ => {
-            app.push_status_toast(
-                app.tr(MessageId::ProviderTestConnectionNeedKey)
-                    .replace("{provider}", &identity.key),
-                StatusToastLevel::Warning,
-                Some(8_000),
-            );
-            reopen_provider_picker_list(app, engine_handle, config, selected_id, catalog_view)
-                .await;
-            return;
-        }
-    };
     let base_url = scoped_config.deepseek_base_url();
     let model = scoped_config.default_model();
     match verifier.verify(provider, &api_key, &base_url).await {
@@ -3104,6 +3107,11 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
         {
             app.view_stack.push(picker);
             app.status_message = Some(app.tr(MessageId::ProviderKeyAcceptedPickModel).into_owned());
+        } else {
+            app.status_message = Some(format!(
+                "{} key accepted (connection is verified on the first request), but the guided setup could not be re-opened.",
+                provider.as_str()
+            ));
         }
         app.needs_redraw = true;
         return;

@@ -660,6 +660,32 @@ pub enum RequestPayloadMode {
     AnthropicMessages,
 }
 
+fn anthropic_messages_capability(
+    provider: ApiProvider,
+    resolved_model: &str,
+    request_payload_mode: RequestPayloadMode,
+) -> ProviderCapability {
+    ProviderCapability {
+        provider,
+        resolved_model: resolved_model.to_string(),
+        // 200K is the conservative Anthropic floor; 4.6+ models resolve
+        // their 1M windows from models.rs rows (#3014).
+        context_window: crate::models::context_window_for_model(resolved_model).unwrap_or(200_000),
+        // 64K is the documented Anthropic Messages floor. For a model the
+        // catalogue describes this carries its documented ceiling; for an
+        // unknown one it is an *assumed* floor, and
+        // `route_budget::output_ceiling_source` labels it unverified so no
+        // receipt renders it as "documented" (#5440).
+        max_output: Some(
+            crate::models::max_output_tokens_for_model(resolved_model).unwrap_or(64_000),
+        ),
+        thinking_supported: crate::models::model_supports_reasoning(resolved_model),
+        cache_telemetry_supported: matches!(provider, ApiProvider::Anthropic),
+        request_payload_mode,
+        alias_deprecation: None,
+    }
+}
+
 /// Resolve the provider capability for a given [`ApiProvider`] and resolved
 /// model string.
 ///
@@ -692,6 +718,25 @@ pub fn provider_capability_with_wire(
         && let Some(override_wire) =
             codewhale_config::provider::provider_wire_override_for(kind, provider.as_str(), wire)
     {
+        // Fixed dual-wire families on the Messages wire are the vendor's
+        // Anthropic-compatible endpoint: use the same conservative Anthropic
+        // floors as the legacy `*Anthropic` identities instead of the Custom
+        // fallback (which would clamp uncatalogued models to 8,192 output
+        // tokens via `route_budget::output_ceiling_source`).
+        if override_wire == codewhale_config::provider::WireFormat::AnthropicMessages
+            && matches!(
+                provider,
+                ApiProvider::Minimax
+                    | ApiProvider::ModelstudioTokenPlan
+                    | ApiProvider::ModelstudioCodingPlan
+            )
+        {
+            return anthropic_messages_capability(
+                provider,
+                resolved_model,
+                RequestPayloadMode::AnthropicMessages,
+            );
+        }
         return ProviderCapability {
             provider,
             resolved_model: resolved_model.to_string(),
@@ -701,6 +746,9 @@ pub fn provider_capability_with_wire(
             thinking_supported: crate::models::model_supports_reasoning(resolved_model),
             cache_telemetry_supported: false,
             request_payload_mode: match override_wire {
+                // `wire_dialect_override` currently maps `chat`/`openai` to
+                // None (descriptor default); keep the arm exhaustive if a
+                // future parse returns an explicit Chat override.
                 codewhale_config::provider::WireFormat::ChatCompletions => {
                     RequestPayloadMode::ChatCompletions
                 }
@@ -715,28 +763,27 @@ pub fn provider_capability_with_wire(
 
     if matches!(
         provider,
-        ApiProvider::Anthropic | ApiProvider::MinimaxAnthropic | ApiProvider::Openmodel
+        ApiProvider::Anthropic
+            | ApiProvider::MinimaxAnthropic
+            | ApiProvider::Openmodel
+            | ApiProvider::ModelstudioTokenPlanAnthropic
+            | ApiProvider::ModelstudioCodingPlanAnthropic
     ) {
-        return ProviderCapability {
+        return anthropic_messages_capability(
             provider,
-            resolved_model: resolved_model.to_string(),
-            // 200K is the conservative Anthropic floor; 4.6+ models resolve
-            // their 1M windows from models.rs rows (#3014).
-            context_window: crate::models::context_window_for_model(resolved_model)
-                .unwrap_or(200_000),
-            // 64K is the documented Anthropic Messages floor. For a model
-            // the catalogue describes this carries its documented ceiling;
-            // for an unknown one it is an *assumed* floor, and
-            // `route_budget::output_ceiling_source` labels it unverified so
-            // no receipt renders it as "documented" (#5440).
-            max_output: Some(
-                crate::models::max_output_tokens_for_model(resolved_model).unwrap_or(64_000),
-            ),
-            thinking_supported: crate::models::model_supports_reasoning(resolved_model),
-            cache_telemetry_supported: matches!(provider, ApiProvider::Anthropic),
-            request_payload_mode: RequestPayloadMode::AnthropicMessages,
-            alias_deprecation: None,
-        };
+            resolved_model,
+            RequestPayloadMode::AnthropicMessages,
+        );
+    }
+
+    if provider == ApiProvider::Minimax {
+        // The Chat identity of the same vendor shares the MiniMax model
+        // family's conservative Anthropic floors; only the wire differs.
+        return anthropic_messages_capability(
+            provider,
+            resolved_model,
+            RequestPayloadMode::ChatCompletions,
+        );
     }
 
     if matches!(provider, ApiProvider::OpenaiCodex) {

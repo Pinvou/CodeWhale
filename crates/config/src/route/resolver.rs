@@ -333,11 +333,24 @@ impl RouteResolver {
                 model: selected.wire_model_id.as_str().to_string(),
                 endpoint_key: selected.endpoint_key.clone(),
             })?;
+        // A fixed dual-wire family's Anthropic override names the vendor
+        // Messages endpoint; pair it with that endpoint's default base URL
+        // when the caller did not supply one (callers that resolved config
+        // pass the mode-aware URL explicitly).
+        let default_wire_base_url = (wire_override == Some(RequestProtocol::AnthropicMessages))
+            .then(|| {
+                crate::provider::fixed_dual_wire_default_base_url(
+                    provider_kind,
+                    None,
+                    Some("anthropic"),
+                )
+            })
+            .flatten();
         let endpoint = ResolvedEndpoint {
-            base_url: req
-                .base_url_override
-                .clone()
-                .unwrap_or_else(|| descriptor.default_base_url().to_string()),
+            base_url: req.base_url_override.clone().unwrap_or_else(|| {
+                default_wire_base_url
+                    .map_or_else(|| descriptor.default_base_url().to_string(), str::to_string)
+            }),
             endpoint_key: selected.endpoint_key,
             protocol,
         };

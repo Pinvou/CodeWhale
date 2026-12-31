@@ -4679,22 +4679,13 @@ fn resolve_deepseek_base_url(
     }
 }
 
-/// Dual-wire vendors: dialect is config (`wire`), not a separate ProviderKind.
-/// The `anthropic` alias tail is the canonical parse in
-/// [`provider::wire_dialect_prefers_anthropic`] — the built-in dialect space
-/// only ever branches openai/anthropic, so it shares that alias list rather
-/// than keeping a second one that can drift.
+/// DeepSeek config-crate base-URL selector: the legacy
+/// `deepseek-anthropic` identity or `wire = "anthropic"` selects the vendor
+/// `/anthropic` base URL. TUI route/dispatch still ignores `wire` for
+/// DeepSeek; other dual-wire kinds resolve through the shared
+/// [`provider::fixed_dual_wire_default_base_url`] mapping.
 fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
-    if matches!(
-        kind,
-        ProviderKind::DeepseekAnthropic
-            | ProviderKind::MinimaxAnthropic
-            | ProviderKind::ModelstudioTokenPlanAnthropic
-            | ProviderKind::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
-    provider::wire_dialect_prefers_anthropic(wire)
+    kind == ProviderKind::DeepseekAnthropic || provider::wire_dialect_prefers_anthropic(wire)
 }
 
 fn xiaomi_mimo_base_url_for_mode(mode: &str) -> Option<&'static str> {
@@ -4961,11 +4952,15 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
         // case-sensitive like the exact route gates (`/V1` is a neighboring
         // spelling, not the documented route).
         ProviderKind::Minimax => {
-            // Bare hosts and `/v1` are the Chat route; `wire = "anthropic"`
-            // makes `/anthropic` a first-party Messages endpoint sharing
-            // MiniMax credentials and model namespace. `minimax_official_route_parts`
-            // matches `base_url` without `.trim()` so padded URLs and
-            // `/<case-variant>` stay fail-closed.
+            // Bare hosts and `/v1` are the Chat route; `/anthropic` is the
+            // vendor's Messages endpoint on the same official hosts, sharing
+            // MiniMax credentials and model namespace. Officialness is scoped
+            // to the URL family (it has no `wire` input), so `/anthropic` is
+            // accepted even when a table omits `wire = "anthropic"` and the
+            // route therefore still speaks Chat; route protocol selection
+            // remains wire-driven. `minimax_official_route_parts` matches
+            // `base_url` without `.trim()` so padded URLs and `/<case-variant>`
+            // stay fail-closed.
             minimax_official_route_parts(base_url).is_some_and(|(authority, path)| {
                 matches!(path, None | Some("v1") | Some("anthropic"))
                     && provider::MINIMAX_OFFICIAL_AUTHORITIES
@@ -5001,11 +4996,17 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
             "https://api.edenai.run/v3" | "https://api.eu.edenai.run/v3"
         ),
         ProviderKind::Concentrate => normalized == DEFAULT_CONCENTRATE_BASE_URL,
-        // Both Model Studio plan kinds can select either plan's Chat or
-        // Anthropic URL via `mode`/`wire` (all share one credential slot), so
-        // the family officialness set must include all four first-party URLs
-        // to avoid dropping even literal config keys on cross-plan `mode`.
-        ProviderKind::ModelstudioTokenPlan | ProviderKind::ModelstudioCodingPlan => {
+        // All four Model Studio plan/dialect kinds can select either plan's
+        // Chat or Anthropic URL via `mode`/`wire` (all share one credential
+        // slot), so the family officialness set must include all four
+        // first-party URLs to avoid dropping even literal config keys on
+        // cross-plan `mode`. Like the MiniMax arm this is URL-family scoped
+        // and does not depend on `wire`; padded or path-case variants stay
+        // fail-closed.
+        ProviderKind::ModelstudioTokenPlan
+        | ProviderKind::ModelstudioTokenPlanAnthropic
+        | ProviderKind::ModelstudioCodingPlan
+        | ProviderKind::ModelstudioCodingPlanAnthropic => {
             official_https_route_matches(
                 base_url,
                 "token-plan.ap-southeast-1.maas.aliyuncs.com",

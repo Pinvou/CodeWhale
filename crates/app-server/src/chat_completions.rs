@@ -1809,6 +1809,58 @@ model = "custom-claude"
         );
     }
 
+    /// A Fixed dual-wire table with `wire = "anthropic"` resolves to the
+    /// vendor Messages endpoint and must be rejected fail-closed by the
+    /// Chat-Completions-only router before any upstream I/O.
+    #[tokio::test]
+    async fn fixed_dual_wire_anthropic_table_is_rejected_fail_closed() {
+        install_crypto_provider();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_path = tmp.path().join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+provider = "minimax"
+
+[providers.minimax]
+wire = "anthropic"
+api_key = "minimax-anthropic-key"
+model = "MiniMax-M3"
+"#,
+        )
+        .expect("write config");
+        let state = build_state(Some(config_path), None).expect("state");
+        let app = app_router(state, &[]);
+
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("error body");
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json error body");
+        assert_eq!(payload["error"]["code"], "provider_wire_format_unsupported");
+        assert_eq!(payload["error"]["type"], "unsupported_provider");
+        assert!(
+            payload["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("AnthropicMessages")),
+            "the error names the offending dialect: {payload}"
+        );
+    }
+
     #[test]
     fn upstream_url_defaults_to_v1_chat_completions() {
         let endpoint = ResolvedModelEndpoint {

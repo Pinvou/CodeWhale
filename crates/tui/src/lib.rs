@@ -7209,8 +7209,8 @@ fn provider_capability_report(config: &Config) -> serde_json::Value {
     let resolved_model = route
         .as_ref()
         .map_or(configured_model.as_str(), |route| route.model.as_str());
-    // Wire-aware so a custom provider's `wire = "responses" | "anthropic"`
-    // reports the payload mode the client will actually speak instead of the
+    // Wire-aware so Custom and Fixed dual-wire `wire = "anthropic"` routes
+    // report the payload mode the client will actually speak instead of the
     // static Chat default.
     let cap = crate::config::provider_capability_with_wire(
         provider,
@@ -7259,11 +7259,10 @@ fn provider_capability_report(config: &Config) -> serde_json::Value {
         .map_or(cap.cache_telemetry_supported, |profile| {
             profile.prompt_caching.is_supported()
         });
-    let request_payload_mode = route_profile
-        .as_ref()
-        .map_or(cap.request_payload_mode, |profile| {
-            profile.request_payload_mode
-        });
+    // `route_profile` inherits the static descriptor payload mode, which is
+    // Chat for the Fixed dual-wire families; the wire-aware `cap` is the
+    // authoritative payload mode for the resolved config.
+    let request_payload_mode = cap.request_payload_mode;
     let alias_deprecation = config.active_deepseek_alias_deprecation();
 
     json!({
@@ -7291,20 +7290,21 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
     let route_error = route_result
         .is_err()
         .then_some("route_resolution_failed_details_omitted");
-    let context_window = route_result
-        .ok()
+    let route = route_result.ok();
+    let resolved_protocol = route.as_ref().map(|route| route.candidate.protocol());
+    let context_window = route
         .map(|route| {
-        json!({
-            "tokens": route.context_window.tokens,
-            "source": route.context_window.source.label(),
+            json!({
+                "tokens": route.context_window.tokens,
+                "source": route.context_window.source.label(),
+            })
         })
-    })
-    .unwrap_or_else(|| {
-        json!({
-            "tokens": crate::config::provider_capability(provider, &target.model).context_window,
-            "source": crate::route_runtime::ContextWindowSource::Fallback.label(),
-        })
-    });
+        .unwrap_or_else(|| {
+            json!({
+                "tokens": crate::config::provider_capability(provider, &target.model).context_window,
+                "source": crate::route_runtime::ContextWindowSource::Fallback.label(),
+            })
+        });
 
     let route_identity =
         crate::config::moonshot_k3_route_display_name(&target.base_url, &target.model);
@@ -7316,7 +7316,7 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
         "provider_config_table": doctor_provider_config_table(config, provider),
         "model": target.model,
         "route_identity": route_identity,
-        "wire_protocol": doctor_wire_protocol(provider),
+        "wire_protocol": doctor_wire_protocol(provider, resolved_protocol),
         "base_url": {
             "redacted": redacted_base_url,
             "class": doctor_base_url_class(provider, &target.base_url),
@@ -7355,7 +7355,17 @@ fn doctor_provider_source(config: &Config) -> &'static str {
     }
 }
 
-fn doctor_wire_protocol(provider: crate::config::ApiProvider) -> &'static str {
+fn doctor_wire_protocol(
+    provider: crate::config::ApiProvider,
+    resolved: Option<codewhale_config::provider::WireFormat>,
+) -> &'static str {
+    if let Some(format) = resolved {
+        return match format {
+            codewhale_config::provider::WireFormat::ChatCompletions => "chat_completions",
+            codewhale_config::provider::WireFormat::Responses => "responses",
+            codewhale_config::provider::WireFormat::AnthropicMessages => "anthropic_messages",
+        };
+    }
     let policy = provider
         .metadata()
         .map(|metadata| metadata.wire_policy())
@@ -7383,6 +7393,9 @@ fn doctor_base_url_class(provider: crate::config::ApiProvider, base_url: &str) -
             .default_base_url()
             .trim_end_matches('/')
             .to_ascii_lowercase()
+        || provider
+            .kind()
+            .is_some_and(|kind| codewhale_config::provider_base_url_is_official(kind, base_url))
     {
         "default"
     } else {
@@ -7392,10 +7405,18 @@ fn doctor_base_url_class(provider: crate::config::ApiProvider, base_url: &str) -
 
 fn doctor_auth_scheme(config: &Config) -> &'static str {
     let provider = config.api_provider();
+    let payload_mode = crate::config::provider_capability_with_wire(
+        provider,
+        &config.default_model(),
+        config.provider_wire_dialect(provider),
+    )
+    .request_payload_mode;
     if crate::config::auth_mode_disables_api_key(config.auth_mode_for_provider(provider).as_deref())
     {
         "none"
-    } else if provider == crate::config::ApiProvider::Anthropic {
+    } else if payload_mode == crate::config::RequestPayloadMode::AnthropicMessages
+        && provider != crate::config::ApiProvider::Openmodel
+    {
         "x-api-key"
     } else if provider == crate::config::ApiProvider::XiaomiMimo
         && doctor_xiaomi_mimo_base_url_uses_token_plan(&config.deepseek_base_url())
@@ -14184,6 +14205,35 @@ mod doctor_endpoint_tests {
         assert_eq!(status.provider, "openai");
         assert!(status.message.contains("cannot be disabled"));
         assert!(status.message.contains("SSL_CERT_FILE"));
+    }
+
+    #[test]
+    fn doctor_reports_wire_selected_fixed_dual_wire_route() {
+        let _lock = crate::test_support::lock_test_env();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let mut providers = crate::config::ProvidersConfig::default();
+        providers.minimax.wire = Some("anthropic".to_string());
+        providers.minimax.api_key = Some("minimax-doctor-key".to_string());
+        providers.minimax.model = Some("MiniMax-M2.7-highspeed".to_string());
+        let config = Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(providers),
+            ..Default::default()
+        };
+
+        let capability = provider_capability_report(&config);
+        assert_eq!(capability["request_payload_mode"], "AnthropicMessages");
+        assert_eq!(capability["max_output"], 204_800);
+
+        let route = doctor_route_report(&config);
+        let serialized = route.to_string();
+        assert_eq!(route["provider"], "minimax");
+        assert_eq!(route["wire_protocol"], "anthropic_messages");
+        assert_eq!(route["base_url"]["class"], "default");
+        assert_eq!(route["auth"]["scheme"], "x-api-key");
+        assert!(!serialized.contains("minimax-doctor-key"));
     }
 
     #[test]

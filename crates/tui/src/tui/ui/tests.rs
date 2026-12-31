@@ -3902,29 +3902,15 @@ model = "MiniMax-M3"
         crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
         "restored wire-selected route must expose the vendor Anthropic endpoint"
     );
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::AnthropicMessages),
+        "session restore must install the wire-true protocol from the config's wire key"
+    );
     assert!(
         app.active_route_limits.is_some(),
         "the restored route installs its resolved limits"
     );
-    // `App` stores base URL + limits rather than protocol, so also pin the
-    // wire-true candidate (`protocol` + `endpoint_key`) that session restore's
-    // base URL and wire override pair mints — not just the base URL, which
-    // already resolved to `/anthropic` at base with a Chat protocol.
-    let candidate = crate::route_runtime::resolve_route_candidate_with_context_metadata(
-        app.api_provider,
-        Some(&app.model),
-        Some("MiniMax-M3"),
-        Some(anthropic.deepseek_base_url()),
-        None,
-        None,
-        crate::route_runtime::route_wire_override_for(&anthropic, app.api_provider),
-    )
-    .expect("restored wire candidate resolves");
-    assert_eq!(
-        candidate.candidate.protocol(),
-        codewhale_config::provider::WireFormat::AnthropicMessages
-    );
-    assert_eq!(candidate.candidate.endpoint().endpoint_key, "messages");
 
     let chat: Config = toml::from_str(
         r#"
@@ -3940,6 +3926,11 @@ model = "MiniMax-M3"
         app.active_route_base_url,
         crate::config::DEFAULT_MINIMAX_BASE_URL,
         "an unchosen wire key keeps the Chat endpoint"
+    );
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::ChatCompletions),
+        "an unchosen wire key restores the Chat protocol"
     );
 }
 

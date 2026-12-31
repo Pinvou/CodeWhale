@@ -717,7 +717,12 @@ pub(crate) async fn switch_provider(
     app.set_model_selection(new_model.clone());
     app.apply_provider_switch_reasoning_effort(target, &new_base_url, model_override.as_deref());
     app.set_active_context_window_override(config.context_window_for_provider_config(target));
-    app.set_active_route_resolution(new_base_url.clone(), route_limits, context_window_source);
+    app.set_active_route_resolution(
+        new_base_url.clone(),
+        None,
+        route_limits,
+        context_window_source,
+    );
     if model_override.is_some() {
         app.provider_models
             .insert(target_identity.clone(), new_model.clone());

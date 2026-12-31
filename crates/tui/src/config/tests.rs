@@ -11826,6 +11826,48 @@ fn provider_capability_with_wire_mirrors_fixed_dual_wire_overrides() {
     );
     let custom = provider_capability_with_wire(ApiProvider::Custom, "gpt-6-sol", Some("responses"));
     assert_eq!(custom.request_payload_mode, RequestPayloadMode::Responses);
+
+    // Wire-selected Minimax carries the same Anthropic-family floors as the
+    // legacy `minimax-anthropic` identity; documented catalog rows stay
+    // authoritative, while uncatalogued/legacy-listed models fall back to the
+    // 64K Messages floor instead of the Custom fallback (None / 8K clamp).
+    let legacy = provider_capability(ApiProvider::MinimaxAnthropic, MINIMAX_M2_7_HIGHSPEED_MODEL);
+    assert_eq!(legacy.max_output, Some(64_000));
+    let high_speed = provider_capability_with_wire(
+        ApiProvider::Minimax,
+        MINIMAX_M2_7_HIGHSPEED_MODEL,
+        Some("anthropic"),
+    );
+    assert_eq!(high_speed.context_window, 204_800);
+    assert_eq!(high_speed.max_output, Some(64_000));
+    assert_eq!(
+        high_speed.request_payload_mode,
+        RequestPayloadMode::AnthropicMessages
+    );
+    let unknown = provider_capability_with_wire(
+        ApiProvider::Minimax,
+        "minimax-experimental-unknown",
+        Some("anthropic"),
+    );
+    assert_eq!(unknown.context_window, 200_000);
+    assert_eq!(unknown.max_output, Some(64_000));
+    let modelstudio = provider_capability_with_wire(
+        ApiProvider::ModelstudioTokenPlan,
+        "qwen-unknown",
+        Some("anthropic"),
+    );
+    assert_eq!(modelstudio.max_output, Some(64_000));
+    assert_eq!(
+        modelstudio.request_payload_mode,
+        RequestPayloadMode::AnthropicMessages
+    );
+    let legacy_modelstudio =
+        provider_capability(ApiProvider::ModelstudioTokenPlanAnthropic, "qwen-unknown");
+    assert_eq!(
+        legacy_modelstudio.request_payload_mode,
+        RequestPayloadMode::AnthropicMessages
+    );
+    assert_eq!(legacy_modelstudio.max_output, Some(64_000));
 }
 
 #[test]

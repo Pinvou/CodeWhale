@@ -3115,6 +3115,15 @@ pub(crate) fn wire_selected_dual_wire_route_skips_models_probe(
     if provider == ApiProvider::Custom {
         return false;
     }
+    // Legacy `*Anthropic` identities are Messages-only by descriptor policy too.
+    if matches!(
+        provider,
+        ApiProvider::MinimaxAnthropic
+            | ApiProvider::ModelstudioTokenPlanAnthropic
+            | ApiProvider::ModelstudioCodingPlanAnthropic
+    ) {
+        return true;
+    }
     let Some(kind) = provider.kind() else {
         return false;
     };
@@ -16475,6 +16484,61 @@ api_key = "minimax-anthropic-key"
         );
         let body: Value = serde_json::from_slice(&requests[0].body).expect("Messages JSON body");
         assert_eq!(body["model"], "MiniMax-M3");
+    }
+
+    #[tokio::test]
+    async fn fixed_dual_wire_modelstudio_route_turn_client_posts_to_the_messages_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/apps/anthropic/v1/messages"))
+            .and(header("x-api-key", "modelstudio-anthropic-key"))
+            .and(header("anthropic-version", "2023-06-01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_modelstudio",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok from modelstudio stub"}],
+                "model": "qwen3.8-max",
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env_lock = crate::test_support::lock_test_env();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+provider = "modelstudio-token-plan"
+[providers.modelstudio_token_plan]
+wire = "anthropic"
+base_url = "{}/apps/anthropic"
+api_key = "modelstudio-anthropic-key"
+"#,
+            server.uri()
+        ))
+        .expect("modelstudio wire table parses");
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::ModelstudioTokenPlan,
+            Some("qwen3.8-max"),
+        )
+        .expect("modelstudio anthropic route resolves");
+        assert_eq!(route.candidate.protocol(), WireFormat::AnthropicMessages);
+        assert_eq!(route.candidate.endpoint().endpoint_key, "messages");
+        let client = DeepSeekClient::from_candidate(&route.config, &route.candidate)
+            .expect("modelstudio per-turn client builds");
+        assert_eq!(client.wire_format, WireFormat::AnthropicMessages);
+        client
+            .create_message(minimal_zen_request("qwen3.8-max"))
+            .await
+            .expect("modelstudio Messages request should succeed");
+        let requests = server.received_requests().await.expect("recorded request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/apps/anthropic/v1/messages");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("Messages JSON body");
+        assert_eq!(body["model"], "qwen3.8-max");
     }
 
     /// A `wire = "anthropic"` Custom table must reach a real

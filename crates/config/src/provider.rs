@@ -1983,30 +1983,18 @@ pub fn fixed_dual_wire_default_base_url(
     }
 }
 
-/// Whether `base_url` is one of the Model Studio Anthropic Messages endpoints.
-///
-/// The Anthropic dialect does not share the Chat/Responses endpoint's
-/// response-only capability claims (such as the Token Plan search tool), even
-/// though both endpoints are official members of the same credential family.
-#[must_use]
-pub fn is_modelstudio_anthropic_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
-    normalized == MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL
-        || normalized == MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
-}
-
 /// Whether a base URL is one of MiniMax's first-party Anthropic-compatible
-/// Messages endpoints — the kind-free analog of
-/// [`is_modelstudio_anthropic_base_url`]. Route predicates that accept both
-/// the legacy `minimax-anthropic` identity and the wire-selected
-/// `minimax` + `wire = "anthropic"` route combine this with their own kind
-/// gate; the two-host pair is defined exactly here so a new regional host
-/// edits one list (round-2: three consumer sites hand-rolled the pair and
-/// could silently miss a host the shared helper learned).
+/// Messages endpoints — the kind-free analog of the Model Studio Anthropic
+/// predicates. Route predicates that accept both the legacy
+/// `minimax-anthropic` identity and the wire-selected `minimax` +
+/// `wire = "anthropic"` route combine this with their own kind gate. The
+/// authority list is shared with [`MINIMAX_OFFICIAL_AUTHORITIES`] so a new
+/// regional host edits one list.
 #[must_use]
 pub fn is_minimax_anthropic_base_url(base_url: &str) -> bool {
-    is_exact_https_route(base_url, "api.minimax.io", "anthropic")
-        || is_exact_https_route(base_url, "api.minimaxi.com", "anthropic")
+    MINIMAX_OFFICIAL_AUTHORITIES
+        .iter()
+        .any(|authority| is_exact_https_route(base_url, authority, "anthropic"))
 }
 
 /// Whether a per-config `wire` dialect string names the OpenAI Responses

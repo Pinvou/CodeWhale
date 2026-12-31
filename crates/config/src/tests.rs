@@ -1243,6 +1243,10 @@ struct EnvGuard {
     minimax_anthropic_base_url: Option<OsString>,
     minimax_model: Option<OsString>,
     modelstudio_api_key: Option<OsString>,
+    modelstudio_token_plan_base_url: Option<OsString>,
+    modelstudio_coding_plan_base_url: Option<OsString>,
+    modelstudio_token_plan_model: Option<OsString>,
+    modelstudio_coding_plan_model: Option<OsString>,
     dashscope_api_key: Option<OsString>,
     sakana_api_key: Option<OsString>,
     fugu_api_key: Option<OsString>,
@@ -1419,6 +1423,10 @@ impl EnvGuard {
             minimax_anthropic_base_url: env::var_os("MINIMAX_ANTHROPIC_BASE_URL"),
             minimax_model: env::var_os("MINIMAX_MODEL"),
             modelstudio_api_key: env::var_os("MODELSTUDIO_API_KEY"),
+            modelstudio_token_plan_base_url: env::var_os("MODELSTUDIO_TOKEN_PLAN_BASE_URL"),
+            modelstudio_coding_plan_base_url: env::var_os("MODELSTUDIO_CODING_PLAN_BASE_URL"),
+            modelstudio_token_plan_model: env::var_os("MODELSTUDIO_TOKEN_PLAN_MODEL"),
+            modelstudio_coding_plan_model: env::var_os("MODELSTUDIO_CODING_PLAN_MODEL"),
             dashscope_api_key: env::var_os("DASHSCOPE_API_KEY"),
             sakana_api_key: env::var_os("SAKANA_API_KEY"),
             fugu_api_key: env::var_os("FUGU_API_KEY"),
@@ -1559,6 +1567,10 @@ impl EnvGuard {
             env::remove_var("MINIMAX_ANTHROPIC_BASE_URL");
             env::remove_var("MINIMAX_MODEL");
             env::remove_var("MODELSTUDIO_API_KEY");
+            env::remove_var("MODELSTUDIO_TOKEN_PLAN_BASE_URL");
+            env::remove_var("MODELSTUDIO_CODING_PLAN_BASE_URL");
+            env::remove_var("MODELSTUDIO_TOKEN_PLAN_MODEL");
+            env::remove_var("MODELSTUDIO_CODING_PLAN_MODEL");
             env::remove_var("DASHSCOPE_API_KEY");
             env::remove_var("SAKANA_API_KEY");
             env::remove_var("FUGU_API_KEY");
@@ -1740,6 +1752,22 @@ impl Drop for EnvGuard {
             );
             Self::restore_var("MINIMAX_MODEL", self.minimax_model.take());
             Self::restore_var("MODELSTUDIO_API_KEY", self.modelstudio_api_key.take());
+            Self::restore_var(
+                "MODELSTUDIO_TOKEN_PLAN_BASE_URL",
+                self.modelstudio_token_plan_base_url.take(),
+            );
+            Self::restore_var(
+                "MODELSTUDIO_CODING_PLAN_BASE_URL",
+                self.modelstudio_coding_plan_base_url.take(),
+            );
+            Self::restore_var(
+                "MODELSTUDIO_TOKEN_PLAN_MODEL",
+                self.modelstudio_token_plan_model.take(),
+            );
+            Self::restore_var(
+                "MODELSTUDIO_CODING_PLAN_MODEL",
+                self.modelstudio_coding_plan_model.take(),
+            );
             Self::restore_var("DASHSCOPE_API_KEY", self.dashscope_api_key.take());
             Self::restore_var("SAKANA_API_KEY", self.sakana_api_key.take());
             Self::restore_var("FUGU_API_KEY", self.fugu_api_key.take());
@@ -6644,7 +6672,9 @@ fn modelstudio_cross_plan_urls_share_officialness_and_keep_keys() {
     let _env = EnvGuard::without_deepseek_runtime_overrides();
     for kind in [
         ProviderKind::ModelstudioTokenPlan,
+        ProviderKind::ModelstudioTokenPlanAnthropic,
         ProviderKind::ModelstudioCodingPlan,
+        ProviderKind::ModelstudioCodingPlanAnthropic,
     ] {
         for official in [
             DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
@@ -6714,6 +6744,30 @@ model = "qwen3.8-max"
         resolved_keyring.api_key.as_deref(),
         Some("modelstudio-store-key"),
         "cross-plan official URL must read the shared Model Studio secret slot"
+    );
+
+    // Legacy `-anthropic` identities resolve the same cross-plan URL and must
+    // keep first-party credentials/model namespace too.
+    let legacy: ConfigToml = toml::from_str(
+        r#"
+provider = "modelstudio-token-plan-anthropic"
+
+[providers.modelstudio_token_plan_anthropic]
+mode = "coding-plan"
+api_key = "legacy-cross-plan-key"
+model = "qwen3.8-max"
+"#,
+    )
+    .expect("legacy cross-plan modelstudio config parses");
+    let resolved_legacy =
+        legacy.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(
+        resolved_legacy.base_url,
+        MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
+    );
+    assert_eq!(
+        resolved_legacy.api_key.as_deref(),
+        Some("legacy-cross-plan-key")
     );
 }
 

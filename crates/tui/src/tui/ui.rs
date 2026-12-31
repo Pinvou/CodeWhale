@@ -1655,6 +1655,63 @@ api_key = "sk-saved"
             "test-connection skip toast must be accurate for a Messages route: {:?}",
             app.status_toasts
         );
+        let route = crate::provider_readiness::route_identity_for_model(
+            &config,
+            ApiProvider::Minimax,
+            "MiniMax-M3",
+        );
+        assert_eq!(
+            crate::provider_readiness::resolve_with_identity(
+                &route,
+                crate::provider_readiness::CredentialState::Saved,
+                true,
+                &app.provider_health,
+            ),
+            crate::provider_readiness::ResolvedProviderReadiness::SavedUnchecked,
+            "skipped test-connection probe must not record readiness evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connection_wire_selected_route_without_key_reports_need_key() {
+        let _config_env = ConfigPathEnvGuard::new();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let mut app = create_test_app();
+        let mut engine = mock_engine_handle();
+        let mut config: Config = toml::from_str(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+base_url = "https://api.minimax.io/anthropic"
+model = "MiniMax-M3"
+"#,
+        )
+        .expect("minimax wire config parses");
+        let verifier = MockProviderKeyVerifier::new(Ok(()));
+        let identity = picker_provider_identity(&config, ApiProvider::Minimax, None)
+            .expect("Minimax identity");
+
+        apply_provider_picker_test_connection_with_verifier(
+            &mut app,
+            &mut engine.handle,
+            &mut config,
+            identity,
+            false,
+            &verifier,
+        )
+        .await;
+
+        assert!(verifier.calls().is_empty());
+        assert!(
+            app.status_toasts
+                .iter()
+                .any(|toast| toast.text.contains("No API key")),
+            "missing key must be reported before the Messages probe skip: {:?}",
+            app.status_toasts
+        );
     }
 
     #[tokio::test]

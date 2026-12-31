@@ -46,6 +46,11 @@ pub(crate) struct ProviderRouteIdentity {
     provider: ApiProvider,
     provider_id: String,
     endpoint: String,
+    /// Resolved per-config wire override (or None for descriptor policy).
+    /// Keep it in the cache key so a mid-session wire toggle with an explicit
+    /// `base_url` (same endpoint URL, different protocol) cannot reuse the
+    /// other wire's observed health.
+    wire: Option<codewhale_config::provider::WireFormat>,
     model: String,
     auth_class: ProviderAuthClass,
 }
@@ -82,6 +87,7 @@ pub(crate) fn route_identity_for_model(
         provider,
         provider_id: provider_id.to_string(),
         endpoint,
+        wire: crate::route_runtime::route_wire_override_for(config, provider),
         model: model.trim().to_string(),
         auth_class: auth_class_for_provider(config, provider),
     }
@@ -380,9 +386,9 @@ fn readiness_route_request(
         limit_overrides: Vec::new(),
 
         // Validate the same wire the per-turn route would mint: read the
-        // dialect of the same table `provider_config_for` resolves above (the
-        // ambient selection, which also supplies the base URL), so preflight
-        // cannot disagree with the client this readiness describes.
+        // dialect of the table `provider_config_for` resolves above, matching
+        // the wire-aware `base_url_for_route` endpoint passed here, so
+        // preflight cannot disagree with the client this readiness describes.
         // Identity-pinned tables are validated by the route layer's
         // identity-scoped resolution instead. Outcome-identical today
         // (validation is protocol-independent), pinned against future drift.
@@ -852,6 +858,10 @@ api_key = "readiness-key"
     #[test]
     fn readiness_threads_modelstudio_wire_anthropic_to_the_vendor_endpoint() {
         let _lock = crate::test_support::lock_test_env();
+        let _token_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_TOKEN_PLAN_BASE_URL");
+        let _coding_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_CODING_PLAN_BASE_URL");
         for (body, expected_url) in [
             (
                 r#"
@@ -1141,13 +1151,16 @@ api_key = "readiness-key"
     fn readiness_identity_flips_with_a_mid_session_wire_toggle() {
         // Round-2 pin for the identity fix: a probe success recorded under
         // the chat endpoint must NOT satisfy the wire-selected endpoint after
-        // a mid-session `wire = "anthropic"` toggle — the identity endpoint
-        // derivation is wire-aware (the same derivation the probe dials), so
-        // the toggle misses the recorded check and the row falls back to
-        // attemptable SavedUnchecked instead of serving stale cross-wire
-        // evidence.
+        // a mid-session `wire = "anthropic"` toggle. The provider is
+        // non-active here so this exercises `route_identity_for_model`'s
+        // `base_url_for_route` non-active branch (the production hunk), not
+        // the already wire-aware active `deepseek_base_url` branch.
+        let _lock = crate::test_support::lock_test_env();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
         let mut config = crate::config::Config {
-            provider: Some("minimax".to_string()),
+            provider: Some("deepseek".to_string()),
             providers: Some(crate::config::ProvidersConfig {
                 minimax: crate::config::ProviderConfig {
                     api_key: Some("k".to_string()),
@@ -1157,6 +1170,7 @@ api_key = "readiness-key"
             }),
             ..Default::default()
         };
+        assert_ne!(config.api_provider(), ApiProvider::Minimax);
         let mut checks = ProviderReadinessSnapshot::default();
         checks.record_models_probe_success(&config, ApiProvider::Minimax, "MiniMax-M3");
         assert_eq!(
@@ -1171,6 +1185,39 @@ api_key = "readiness-key"
             resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
             ResolvedProviderReadiness::SavedUnchecked,
             "a mid-session wire toggle must not serve chat-endpoint evidence"
+        );
+    }
+
+    #[test]
+    fn readiness_identity_flips_with_explicit_base_url_wire_toggle() {
+        // Same endpoint URL, different wire: endpoint-only cache identity would
+        // let chat-wire evidence satisfy the Messages route.
+        let _lock = crate::test_support::lock_test_env();
+        let mut config = crate::config::Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                minimax: crate::config::ProviderConfig {
+                    api_key: Some("k".to_string()),
+                    base_url: Some("https://gateway.example/v1".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut checks = ProviderReadinessSnapshot::default();
+        checks.record_models_probe_success(&config, ApiProvider::Minimax, "MiniMax-M3");
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
+            ResolvedProviderReadiness::ConnectionCheckedModelUnchecked
+        );
+        if let Some(providers) = config.providers.as_mut() {
+            providers.minimax.wire = Some("anthropic".to_string());
+        }
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
+            ResolvedProviderReadiness::SavedUnchecked,
+            "wire is part of the route identity even when base_url is unchanged"
         );
     }
 

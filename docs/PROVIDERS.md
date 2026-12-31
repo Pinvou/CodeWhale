@@ -12,8 +12,11 @@ is a first-class selectable provider route. `ALL` is the catalog/picker
 surface — one identity per vendor. Dual-wire dialect kinds (`*Anthropic`, e.g.
 `deepseek-anthropic`) and the Model Studio plan variants stay on the enum for
 serde and `provider_for_kind` but are deliberately **not** catalog rows:
-a plan is `mode`/`base_url` and a dialect is `wire = openai|anthropic` on the
-primary provider config (`crates/config/src/provider_kind.rs:221-226`). Hosted
+a plan is `mode`/`base_url` and a dialect is `wire` on the primary provider
+config — three-way (`chat`/`responses`/`anthropic`) for Custom tables and
+`anthropic` only for the Fixed dual-wire families (`minimax`,
+`modelstudio-*`), while DeepSeek selects Messages through the
+`deepseek-anthropic` identity (`crates/config/src/provider_kind.rs:221-226`). Hosted
 routes, generic OpenAI-compatible endpoints, the OpenAI Codex/ChatGPT route,
 native Anthropic, and local runtimes all run the same terminal harness against
 the selected provider/model/base URL.
@@ -221,7 +224,10 @@ Default base URLs and models for each route are listed in the shipped provider
 table below. The wire protocol values above are derived from
 `crates/config/src/provider.rs`: `ChatCompletions` is the default,
 `openai-codex` overrides to `Responses`; `deepseek-anthropic`, `anthropic`, and
-`openmodel` override to `AnthropicMessages`; and `opencode-zen` resolves the
+`openmodel` override to `AnthropicMessages`; the Fixed dual-wire families
+(`minimax`, `modelstudio-token-plan`, `modelstudio-coding-plan`) and Custom
+tables can select `AnthropicMessages` with per-config `wire = "anthropic"`
+(Custom also accepts `responses`/`chat`); and `opencode-zen` resolves the
 protocol from the selected model's curated offering.
 
 Every route that speaks the Responses wire requires a terminal event. A

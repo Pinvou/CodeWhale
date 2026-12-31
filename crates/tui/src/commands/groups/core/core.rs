@@ -315,12 +315,12 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
         let route_resolution = if strict_direct_custom_endpoint {
             None
         } else {
-            // `/model` normally resolves against the active provider's
-            // catalog-default endpoint so it retains the existing local
-            // provider/model validation. The endpoint-sensitive Moonshot
-            // model selections and per-config `wire`-overridden routes must
-            // resolve against their committed endpoint and wire so the
-            // candidate's base URL/protocol do not flip back to Chat defaults.
+            // `/model` must resolve against the endpoint and wire a turn
+            // would bind, not the descriptor's Chat default: wire-selected
+            // routes, `mode`-selected Model Studio plans, explicit `base_url`
+            // overrides, and DeepSeek/custom roots all live in the loaded
+            // config. Moonshot keeps the committed live endpoint for its
+            // membership/direct plan selection.
             let loaded_config =
                 crate::config::Config::load(app.config_path.clone(), app.config_profile.as_deref())
                     .ok()
@@ -331,15 +331,17 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             let wire_override = loaded_config.as_ref().and_then(|config| {
                 crate::route_runtime::route_wire_override_for(config, app.api_provider)
             });
-            let route_base_url = if wire_override.is_some() {
-                loaded_config.as_ref().and_then(|config| {
-                    let base_url = config.base_url_for_route(app.api_provider);
-                    (!base_url.trim().is_empty()).then_some(base_url)
-                })
+            let route_base_url = if app.api_provider == ApiProvider::Moonshot {
+                let base_url = app.active_route_base_url.trim();
+                (!base_url.is_empty()).then(|| app.active_route_base_url.clone())
+            } else if let Some(config) = loaded_config.as_ref() {
+                let base_url = config.base_url_for_route(app.api_provider);
+                (!base_url.trim().is_empty()).then_some(base_url)
             } else {
-                (app.api_provider == ApiProvider::Moonshot)
+                // Config reload failed: preserve the live route endpoint
+                // rather than silently downgrading to the descriptor default.
+                (!app.active_route_base_url.trim().is_empty())
                     .then(|| app.active_route_base_url.clone())
-                    .filter(|base_url| !base_url.trim().is_empty())
             };
             match crate::route_runtime::resolve_route_candidate_with_context_metadata(
                 app.api_provider,
@@ -360,6 +362,7 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
         if let Some(resolution) = route_resolution {
             app.set_active_route_resolution(
                 resolution.candidate.endpoint().base_url.clone(),
+                Some(resolution.candidate.protocol()),
                 resolution.candidate.limits(),
                 resolution.context_window.source,
             );
@@ -1172,6 +1175,12 @@ mod tests {
         let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
         let _minimax_anthropic_base =
             crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let _codewhale_base = crate::test_support::EnvVarGuard::remove("CODEWHALE_BASE_URL");
+        let _deepseek_base = crate::test_support::EnvVarGuard::remove("DEEPSEEK_BASE_URL");
+        let _modelstudio_token_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_TOKEN_PLAN_BASE_URL");
+        let _modelstudio_coding_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_CODING_PLAN_BASE_URL");
         let config_path = std::env::var_os("DEEPSEEK_CONFIG_PATH")
             .map(PathBuf::from)
             .expect("settings guard config path");
@@ -1213,6 +1222,90 @@ model = "MiniMax-M3"
         assert_eq!(
             replay.candidate.endpoint().base_url,
             crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+        );
+        assert_eq!(
+            app.active_route_protocol,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+        );
+    }
+
+    #[test]
+    fn model_command_preserves_mode_selected_and_explicit_endpoints() {
+        let _settings = SettingsPathGuard::new();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let _codewhale_base = crate::test_support::EnvVarGuard::remove("CODEWHALE_BASE_URL");
+        let _deepseek_base = crate::test_support::EnvVarGuard::remove("DEEPSEEK_BASE_URL");
+        let _modelstudio_token_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_TOKEN_PLAN_BASE_URL");
+        let _modelstudio_coding_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_CODING_PLAN_BASE_URL");
+        let config_path = std::env::var_os("DEEPSEEK_CONFIG_PATH")
+            .map(PathBuf::from)
+            .expect("settings guard config path");
+
+        // Model Studio cross-plan mode without `wire`.
+        std::fs::write(
+            &config_path,
+            r#"
+provider = "modelstudio-token-plan"
+
+[providers.modelstudio_token_plan]
+mode = "coding-plan"
+api_key = "slash-model-mode-key"
+model = "qwen3.8-max"
+"#,
+        )
+        .expect("write modelstudio mode config");
+        let mut app = create_test_app();
+        app.config_path = Some(config_path.clone());
+        app.set_provider_identity(ApiProvider::ModelstudioTokenPlan, "modelstudio_token_plan");
+        app.model = "qwen3.8-max".to_string();
+        app.auto_model = false;
+        app.active_route_base_url =
+            crate::config::DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL.to_string();
+        let result = model(&mut app, Some("qwen3.7-plus"));
+        assert!(!result.is_error, "/model should resolve: {result:?}");
+        assert_eq!(
+            app.active_route_base_url,
+            crate::config::DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+            "/model must preserve a mode-selected Coding Plan endpoint without wire"
+        );
+
+        // Explicit fixed-family base_url without `wire` (wire_override is None).
+        std::fs::write(
+            &config_path,
+            r#"
+provider = "minimax"
+
+[providers.minimax]
+base_url = "https://minimax-gateway.example/v1"
+api_key = "slash-model-explicit-key"
+model = "MiniMax-M3"
+"#,
+        )
+        .expect("write minimax explicit base_url config");
+        app.set_provider_identity(ApiProvider::Minimax, "minimax");
+        app.model = "MiniMax-M3".to_string();
+        app.active_route_base_url = "https://minimax-gateway.example/v1".to_string();
+        let result = model(&mut app, Some("MiniMax-M2.7"));
+        assert!(!result.is_error, "/model should resolve: {result:?}");
+        assert_eq!(
+            app.active_route_base_url, "https://minimax-gateway.example/v1",
+            "/model must preserve an explicit base_url even without wire override"
+        );
+
+        // Config reload failure preserves the live active endpoint instead of
+        // downgrading to the descriptor Chat default.
+        std::fs::write(&config_path, "this is not valid toml = =").expect("write malformed config");
+        app.active_route_base_url = crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string();
+        let result = model(&mut app, Some("MiniMax-M2.7-highspeed"));
+        assert!(!result.is_error, "/model should resolve: {result:?}");
+        assert_eq!(
+            app.active_route_base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+            "a config reload failure must keep the live wire-selected endpoint"
         );
     }
 

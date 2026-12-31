@@ -769,17 +769,18 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 # # base_url = "https://api.stepfun.ai/step_plan/v1"
 # model = "step-3.7-flash"                       # or STEPFUN_MODEL / STEP_MODEL
 
-# MiniMax direct OpenAI-compatible endpoint (https://platform.minimax.io)
+# MiniMax direct endpoint (https://platform.minimax.io)
 [providers.minimax]
 # api_key = "YOUR_MINIMAX_API_KEY"
-# base_url = "https://api.minimax.io/v1"
 # model = "MiniMax-M3"                          # or MiniMax-M2.7, MiniMax-M2.7-highspeed
+# # OpenAI-compatible Chat dialect (default): leave wire unset and use the Chat base URL.
+# # base_url = "https://api.minimax.io/v1"
 # # Anthropic-compatible Messages dialect on this same table/key (recommended):
-# # setting wire = "anthropic" switches the default base_url to
-# # https://api.minimax.io/anthropic and speaks /v1/messages with x-api-key.
+# # uncomment wire = "anthropic" and either leave base_url unset (default becomes
+# # https://api.minimax.io/anthropic) or set the Anthropic base_url explicitly.
+# # An explicit Chat base_url wins over wire, so do not pair it with wire = "anthropic".
 # wire = "anthropic"
-# # For China, also override base_url (an explicit base_url alone does NOT switch
-# # the protocol; wire = "anthropic" is required for Messages):
+# # China:
 # # base_url = "https://api.minimaxi.com/anthropic"
 
 # Self-hosted SGLang OpenAI-compatible server
@@ -928,14 +929,15 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 #                  MODELSTUDIO_TOKEN_PLAN_BASE_URL, MODELSTUDIO_TOKEN_PLAN_MODEL
 [providers.modelstudio_token_plan]
 # api_key = "YOUR_MODELSTUDIO_API_KEY"
-# base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 # model = "qwen3.8-max"
+# # OpenAI-compatible Chat dialect (default):
+# # base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 # # Anthropic-compatible dialect (same key, /apps/anthropic path):
-# # set wire = "anthropic" on this table; the default base_url becomes
-# # https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic.
+# # uncomment wire = "anthropic" and use the Anthropic base_url below (or omit
+# # base_url to get the same default). Do not keep the Chat base_url alongside wire.
 # wire = "anthropic"
-# # (The modelstudio-token-plan-anthropic provider identity also selects Messages;
-# # setting only an /apps/anthropic base_url without wire keeps Chat protocol.)
+# # base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
+# # (The modelstudio-token-plan-anthropic provider identity also selects Messages.)
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Alibaba Cloud Model Studio — Coding Plan
@@ -950,14 +952,15 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 #                  MODELSTUDIO_CODING_PLAN_BASE_URL, MODELSTUDIO_CODING_PLAN_MODEL
 [providers.modelstudio_coding_plan]
 # api_key = "YOUR_MODELSTUDIO_API_KEY"
-# base_url = "https://coding-intl.dashscope.aliyuncs.com/v1"
 # model = "qwen3.8-max"
+# # OpenAI-compatible Chat dialect (default):
+# # base_url = "https://coding-intl.dashscope.aliyuncs.com/v1"
 # # Anthropic-compatible dialect (same key, /apps/anthropic path):
-# # set wire = "anthropic" on this table; the default base_url becomes
-# # https://coding-intl.dashscope.aliyuncs.com/apps/anthropic.
+# # uncomment wire = "anthropic" and use the Anthropic base_url below (or omit
+# # base_url to get the same default). Do not keep the Chat base_url alongside wire.
 # wire = "anthropic"
-# # (The modelstudio-coding-plan-anthropic provider identity also selects Messages;
-# # setting only an /apps/anthropic base_url without wire keeps Chat protocol.)
+# # base_url = "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"
+# # (The modelstudio-coding-plan-anthropic provider identity also selects Messages.)
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Together AI Provider (https://www.together.ai/)

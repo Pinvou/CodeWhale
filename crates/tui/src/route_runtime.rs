@@ -2208,6 +2208,26 @@ mod custom_wire_override_tests {
                 ApiProvider::Minimax
             )
         );
+        // Legacy Messages-only identities skip the Chat-shaped probe too.
+        for provider in [
+            ApiProvider::MinimaxAnthropic,
+            ApiProvider::ModelstudioTokenPlanAnthropic,
+            ApiProvider::ModelstudioCodingPlanAnthropic,
+        ] {
+            assert!(
+                crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                    &crate::config::Config::default(),
+                    provider
+                ),
+                "{provider:?}: legacy Messages identity must skip the /models probe"
+            );
+        }
+        assert!(
+            !crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                &crate::config::Config::default(),
+                ApiProvider::Custom
+            )
+        );
     }
 
     #[test]

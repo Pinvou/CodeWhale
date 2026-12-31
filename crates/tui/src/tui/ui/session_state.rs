@@ -1246,6 +1246,7 @@ pub(crate) fn restore_loaded_session_provider(
     app.set_active_context_window_override(config.context_window_for_provider_config(provider));
     app.active_route_limits = app.context_window_override_limits();
     app.active_route_base_url = config.deepseek_base_url();
+    app.active_route_protocol = None;
     app.active_context_window_source = if app.active_context_window_override.is_some() {
         crate::route_runtime::ContextWindowSource::Configured
     } else {
@@ -1259,6 +1260,7 @@ pub(crate) fn resolve_loaded_session_route(app: &mut App, config: &Config) {
     if app.auto_model {
         app.active_route_limits = app.context_window_override_limits();
         app.active_route_base_url = config.deepseek_base_url();
+        app.active_route_protocol = None;
         app.active_context_window_source = if context_override.is_some() {
             crate::route_runtime::ContextWindowSource::Configured
         } else {
@@ -1285,6 +1287,7 @@ pub(crate) fn resolve_loaded_session_route(app: &mut App, config: &Config) {
         Ok(resolution) => {
             app.set_active_route_resolution(
                 resolution.candidate.endpoint().base_url.clone(),
+                Some(resolution.candidate.protocol()),
                 resolution.candidate.limits(),
                 resolution.context_window.source,
             );
@@ -1292,6 +1295,7 @@ pub(crate) fn resolve_loaded_session_route(app: &mut App, config: &Config) {
         Err(_) => {
             app.active_route_limits = app.context_window_override_limits();
             app.active_route_base_url = config.deepseek_base_url();
+            app.active_route_protocol = None;
             app.active_context_window_source = if context_override.is_some() {
                 crate::route_runtime::ContextWindowSource::Configured
             } else {

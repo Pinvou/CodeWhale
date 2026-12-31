@@ -1719,6 +1719,24 @@ fn qwen_native_search_is_exact_to_token_plan_responses_routes() {
             "{base_url} must not inherit Token Plan Responses search"
         );
     }
+
+    // The Anthropic wire override also clears the Chat-only search capability
+    // even when the base URL stays the exact Token Plan Chat endpoint.
+    let anthropic_wire = resolver
+        .resolve(&RouteRequest {
+            explicit_provider: Some(ProviderKind::ModelstudioTokenPlan),
+            model_selector: Some(LogicalModelRef::from("qwen3.8-max")),
+            saved_provider_model: None,
+            base_url_override: Some(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string()),
+            limit_overrides: Vec::new(),
+            wire_override: Some(RequestProtocol::AnthropicMessages),
+        })
+        .expect("wire-selected Token Plan route resolves");
+    assert_eq!(
+        anthropic_wire.capabilities().server_side_web_search,
+        CapabilityState::Unknown,
+        "Anthropic Messages must not inherit Token Plan Chat search"
+    );
 }
 
 #[test]
@@ -2056,6 +2074,45 @@ fn fixed_dual_wire_families_ignore_non_anthropic_overrides() {
             );
             assert_eq!(resolved.endpoint().base_url, base_url);
         }
+    }
+}
+
+/// An Anthropic override without an explicit base URL resolves to the
+/// family's vendor Messages default rather than pairing Messages with the
+/// descriptor's Chat URL.
+#[test]
+fn fixed_dual_wire_anthropic_override_without_base_url_uses_vendor_messages_default() {
+    let resolver = RouteResolver::new();
+    for (provider, model, expected_url) in [
+        (
+            ProviderKind::Minimax,
+            "MiniMax-M3",
+            crate::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ),
+    ] {
+        let resolved = resolver
+            .resolve(&RouteRequest {
+                explicit_provider: Some(provider),
+                model_selector: Some(LogicalModelRef::from(model)),
+                saved_provider_model: None,
+                base_url_override: None,
+                limit_overrides: Vec::new(),
+                wire_override: Some(RequestProtocol::AnthropicMessages),
+            })
+            .expect("fixed dual-wire Anthropic route resolves");
+        assert_eq!(resolved.protocol(), RequestProtocol::AnthropicMessages);
+        assert_eq!(resolved.endpoint().endpoint_key, "messages");
+        assert_eq!(resolved.endpoint().base_url, expected_url, "{provider:?}");
     }
 }
 

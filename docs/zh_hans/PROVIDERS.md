@@ -28,7 +28,7 @@ DeepSeek 仍是默认提供商，但 `ProviderKind::ALL` 中的每个条目都�
 `opencode-zen`, `meta`, `xai`, `mistral`, `telecomjs`, `modelstudio-token-plan`,
 `google`, `antigravity`, `edenai`, 和 `custom`。
 
-`deepseek-anthropic` *不在*此列表中——它是 `deepseek` 的线协议方言，通过 `wire = "anthropic"` 访问，而不是一个可单独选择的路由。
+`deepseek-anthropic` *不在*此列表中——它是 DeepSeek 的 Anthropic Messages 兼容路由此身份，而不是一个可单独选择的路由；TUI 的 DeepSeek 路由忽略 `wire`，请使用 `provider = "deepseek-anthropic"`（Custom 表用 `wire = "responses"|"anthropic"|"chat"`，Fixed dual-wire 家族 `minimax`/`modelstudio-*` 用 `wire = "anthropic"`）。
 
 可以使用以下任一界面选择提供商：
 
