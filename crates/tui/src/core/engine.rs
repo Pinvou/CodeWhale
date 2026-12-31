@@ -2325,10 +2325,14 @@ impl Engine {
     }
 
     /// Denied read paths for sandboxed shell children: the configured/host
-    /// denylist, plus the protected transcript archive subtree when the host
-    /// projection carries one. The archive is reserved for the host — the
-    /// readonly shell lane touches the same workspace files the tool walks
-    /// refuse, and the OS mask is its only transcript-aware gate.
+    /// denylist, plus the protected transcript archive subtree (and state
+    /// ledger) when the host projection carries one. The archive is reserved
+    /// for the host — the readonly shell lane touches the same workspace files
+    /// the tool walks refuse, and the OS mask is its only transcript-aware
+    /// gate. Enforcement requires an active OS wrapper: macOS Seatbelt or
+    /// Linux bubblewrap with `prefer_bwrap` enabled; default Linux
+    /// (`prefer_bwrap=false`), Windows, full-access policies, and external
+    /// sandbox backends do not apply this mask to shell children.
     fn shell_denied_read_paths(config: &EngineConfig) -> Vec<std::path::PathBuf> {
         let mut denied = config
             .host
@@ -2546,6 +2550,20 @@ impl Engine {
         // `read_file`/`read`/`read_media` tools read in-process, so the same
         // deny-list is installed process-wide for them to consult (S1).
         crate::sandbox::read_guard::set_active(config.read_denylist.clone());
+        // Materialize the protected transcript archive before any shell/PTY/
+        // background child can spawn: bubblewrap only masks an existing
+        // directory, so a lazily-created archive would leave early shells
+        // unmasked and make a live PTY's cached launch command change once
+        // the archive materializes behind it. Best effort: an I/O failure
+        // must not abort engine construction.
+        if let Some(transcripts) = config
+            .host
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.as_deref())
+        {
+            let _ = transcripts.ensure_archive_directory();
+        }
         let shell_manager = config
             .runtime_services
             .shell_manager
@@ -10327,6 +10345,52 @@ mod working_set_boundary_install_tests {
             Engine::shell_denied_read_paths(&config),
             config.read_denylist.subtree_paths(),
             "a projection-less host keeps the historical fallback byte-identical"
+        );
+    }
+
+    #[test]
+    fn engine_new_eagerly_creates_the_transcript_archive_and_masks_it_in_the_shell() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let archive = state_root.join(".codewhale/state/subagent-transcripts");
+        let state_file = state_root.join(".codewhale/state/subagents.v1.json");
+        assert!(
+            !archive.exists(),
+            "fixture must start without an archive directory"
+        );
+
+        let mut config = EngineConfig {
+            workspace: state_root.clone(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        assert!(
+            archive.is_dir(),
+            "Engine::new must eagerly create the protected transcript archive"
+        );
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let archive_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive);
+        let state_file_canonical = crate::sandbox::read_guard::canonicalize_for_check(&state_file);
+        assert!(
+            mask.contains(&archive) || mask.contains(&archive_canonical),
+            "the constructor-installed shell mask must include the archive, got {mask:?}"
+        );
+        assert!(
+            mask.contains(&state_file) || mask.contains(&state_file_canonical),
+            "the constructor-installed shell mask must include the state ledger, got {mask:?}"
         );
     }
 

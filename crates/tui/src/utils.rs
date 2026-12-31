@@ -112,22 +112,19 @@ pub fn is_key_file(path: &Path) -> bool {
     )
 }
 
-/// Whether `path` lies under the well-known sub-agent transcript state
-/// directory (`<state_root>/.codewhale/state/subagent-transcripts`).
+/// Whether `path` names protected sub-agent state beneath a state root: the
+/// transcript archive subtree (`<state_root>/.codewhale/state/subagent-transcripts`)
+/// or the persisted state file (`<state_root>/.codewhale/state/subagents.v1.json`).
 ///
 /// Callers without access to the host's transcript projection (the `/init`
-/// prompt builder) use this static boundary: the directory location is fixed
-/// by the sub-agent runtime, so excluding the subtree here honors the same
-/// discovery boundary the projection enforces on the tool walks. Matching is
-/// exact-case and lexical over root-joined walk entry paths.
+/// prompt builder) use this static boundary: these locations are fixed by the
+/// sub-agent runtime, so excluding them here honors the same discovery
+/// boundary the projection enforces on the tool walks. Matching is lexical over
+/// path components (exact case on Linux, case-insensitive on macOS/Windows) and
+/// delegates to the sub-agent runtime's own classifier so both sides agree.
 #[must_use]
 pub fn is_state_transcript_path(path: &Path) -> bool {
-    let components: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
-    components.windows(3).any(|window| {
-        window[0] == std::ffi::OsStr::new(".codewhale")
-            && window[1] == std::ffi::OsStr::new("state")
-            && window[2] == std::ffi::OsStr::new("subagent-transcripts")
-    })
+    crate::tools::subagent::is_protected_subagent_state_path(path)
 }
 
 /// Generate a high-level summary of the project based on key files.
@@ -1955,19 +1952,101 @@ mod project_mapping_tests {
 
 #[cfg(test)]
 mod state_transcript_path_tests {
+    use std::path::Path;
+
     #[test]
     fn matches_overlapping_dot_codewhale_components_without_skipping() {
-        assert!(super::is_state_transcript_path(std::path::Path::new(
+        assert!(super::is_state_transcript_path(Path::new(
             "/ws/.codewhale/.codewhale/state/subagent-transcripts/x.jsonl"
         )));
-        assert!(super::is_state_transcript_path(std::path::Path::new(
+        assert!(super::is_state_transcript_path(Path::new(
             "/ws/.codewhale/state/subagent-transcripts"
         )));
-        assert!(!super::is_state_transcript_path(std::path::Path::new(
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/.codewhale/state/subagents.v1.json"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagents.v1.json"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
             "/ws/.codewhale/state/subagent-transcripts-old/x.jsonl"
         )));
-        assert!(!super::is_state_transcript_path(std::path::Path::new(
+        assert!(!super::is_state_transcript_path(Path::new(
             "/ws/.codewhale/.codewhale/states/subagent-transcripts/x.jsonl"
         )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/other.json"
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn matching_is_exact_case_on_linux() {
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.Codewhale/state/subagent-transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/State/subagent-transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/Subagent-Transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/SubAgents.v1.json"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagent-transcripts/x.jsonl"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagents.v1.json"
+        )));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn matching_is_case_insensitive_on_macos_and_windows() {
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.CODEWHALE/State/Subagent-Transcripts/x.jsonl"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.CodeWhale/STATE/SubAgents.v1.JSON"
+        )));
+    }
+
+    #[test]
+    fn agrees_with_protected_transcripts_scope() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let archive_dir = root.path().join(".codewhale/state/subagent-transcripts");
+        let archive_file = archive_dir.join("abc123.jsonl");
+        let state_file = root.path().join(".codewhale/state/subagents.v1.json");
+        let state_dir = root.path().join(".codewhale/state");
+        let sibling = root.path().join(".codewhale/state/other.json");
+        let ordinary = root.path().join("src/main.rs");
+        let scope = crate::tools::subagent::ProtectedTranscripts::new(
+            root.path().to_path_buf(),
+            "host-session".into(),
+        );
+
+        for (path, expected) in [
+            (archive_file.as_path(), true),
+            (archive_dir.as_path(), true),
+            (state_file.as_path(), true),
+            (state_dir.as_path(), false),
+            (sibling.as_path(), false),
+            (ordinary.as_path(), false),
+        ] {
+            assert_eq!(
+                super::is_state_transcript_path(path),
+                expected,
+                "static classifier mismatch for {}",
+                path.display()
+            );
+            assert_eq!(
+                scope.protects(path),
+                expected,
+                "ProtectedTranscripts scope mismatch for {}",
+                path.display()
+            );
+        }
     }
 }

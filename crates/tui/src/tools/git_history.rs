@@ -423,6 +423,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
     let workspace = canonical_or_workspace(&context.workspace);
     let mut working_dir = workspace.clone();
     let mut pathspec = None;
+    let mut single_file_scope = false;
 
     if let Some(raw) = path {
         let resolved = context.resolve_path(raw)?;
@@ -436,6 +437,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
             working_dir = resolved;
             pathspec = Some(PathBuf::from("."));
         } else {
+            single_file_scope = metadata.is_file();
             let parent = resolved.parent().ok_or_else(|| {
                 ToolError::invalid_input(format!("Path has no parent directory: {raw}"))
             })?;
@@ -444,13 +446,20 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
         }
     }
 
-    // Scoped `log`/`show`/`blame` runs rooted inside the protected
-    // transcript subtree are refused for parity with the status resolver:
-    // they do not list untracked entries today, but the gating belongs at
-    // the resolver so a future pathspec cannot walk the archive. As with the
-    // status resolver, the reach predicate canonicalizes both sides so a
-    // symlinked/non-normalized state root still fires.
-    if let Some(transcripts) = context.protected_subagent_transcripts()
+    // Directory-scoped `log`/`show` runs rooted at or below the protected
+    // transcript subtree are refused for parity with the status resolver: the
+    // gating belongs at the resolver so a future pathspec cannot walk the
+    // archive. As with the status resolver, the reach predicate canonicalizes
+    // (and lexically normalizes) both sides so a symlinked/non-normalized
+    // state root still fires. A single ordinary file inside the state
+    // directory (for example a tracked `.codewhale/state/constitution.json`)
+    // stays admitted: its narrow pathspec names only that file, and protected
+    // files are already refused by `context.resolve_path` before this line.
+    // `git blame` does not go through this resolver at all — it resolves the
+    // file path directly through `context.resolve_path`, which likewise
+    // refuses protected archive and state-file paths.
+    if !single_file_scope
+        && let Some(transcripts) = context.protected_subagent_transcripts()
         && transcripts.scoped_status_reveals_transcripts(&working_dir)
     {
         return Err(ToolError::permission_denied(
@@ -728,6 +737,7 @@ mod tests {
         let state = root.join(".codewhale/state/subagent-transcripts");
         fs::create_dir_all(&state).expect("mkdir");
         fs::write(state.join("abc123.jsonl"), "{}").expect("write");
+        fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write");
         if git_available() {
             init_git_repo(root);
         }
@@ -768,9 +778,65 @@ mod tests {
         resolve_git_context(&context, Some(".codewhale"))
             .expect("`.codewhale`-scoped history stays admitted");
 
+        // A single ordinary tracked state file narrows the pathspec to that
+        // file, so it stays admitted even though its parent is the state
+        // directory.
+        resolve_git_context(&context, Some(".codewhale/state/constitution.json"))
+            .expect("a scoped ordinary state file stays admitted for history");
+
         let bare = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
         resolve_git_context(&bare, Some(".codewhale/state"))
             .expect("a projection-less context keeps the historical behavior");
+    }
+
+    #[tokio::test]
+    async fn git_blame_refuses_protected_transcript_archive_and_state_file() {
+        use crate::compaction::ModelHistoryProjection;
+
+        let workspace = tempdir().expect("tempdir");
+        let root = workspace.path();
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir");
+        fs::write(archive.join("abc123.jsonl"), "{}").expect("write transcript");
+        fs::write(root.join(".codewhale/state/subagents.v1.json"), "{}").expect("write state");
+
+        let state_root = root.to_path_buf();
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(state_root, context.state_namespace.clone()),
+        );
+
+        for path in [
+            ".codewhale/state/subagent-transcripts/abc123.jsonl",
+            ".codewhale/state/subagents.v1.json",
+        ] {
+            let err = GitBlameTool
+                .execute(json!({ "path": path }), &context)
+                .await
+                .expect_err("blame on a protected file must refuse");
+            assert!(
+                err.to_string().contains("reserved for the host"),
+                "blame on {path} must refuse: {err:?}"
+            );
+        }
+
+        if !git_available() {
+            return;
+        }
+        // A sibling ordinary state file stays blamed normally.
+        let ordinary = root.join(".codewhale/state/constitution.json");
+        fs::write(&ordinary, "line one\n").expect("write ordinary");
+        init_git_repo(root);
+        commit_all(root, "init");
+        let result = GitBlameTool
+            .execute(
+                json!({ "path": ".codewhale/state/constitution.json" }),
+                &context,
+            )
+            .await
+            .expect("ordinary state file blame executes");
+        assert!(result.success, "{}", result.content);
     }
 
     #[tokio::test]

@@ -614,7 +614,7 @@ fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
 // ---------------------------------------------------------------------------
 
 /// Expand a leading `~` to the user's home directory.
-fn expand_home_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn expand_home_prefix(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };
@@ -687,6 +687,12 @@ fn absolutize_raw(path: &Path) -> PathBuf {
     }
 }
 
+/// Lexically normalize a path for callers that need the literal spelling
+/// (folding `.`/`..` without touching the disk) for their own path checks.
+pub(crate) fn normalize_lexically_for_check(path: &Path) -> PathBuf {
+    normalize_lexically(path)
+}
+
 /// Resolve a path once for sharing across multiple deny-list checks.
 pub(crate) fn canonicalize_for_check(path: &Path) -> PathBuf {
     canonicalize_best_effort(path)
@@ -745,6 +751,45 @@ fn fold_component(component: &std::ffi::OsStr) -> OsString {
         Some(text) => OsString::from(fold_case_str(text)),
         None => component.to_os_string(),
     }
+}
+
+/// Case-fold a path fragment using the same platform rule as path matching.
+pub(crate) fn fold_case_for_check(text: &str) -> String {
+    fold_case_str(text)
+}
+
+/// Same component-wise, platform-case-folded containment rule as the
+/// deny-list, exposed for callers that mirror the protection boundary.
+pub(crate) fn path_is_within_for_check(candidate: &Path, root: &Path) -> bool {
+    path_is_within(candidate, root)
+}
+
+/// Strip `root` from `child` component-wise under the same case folding as
+/// [`path_is_within`], returning the raw trailing components (original case,
+/// including non-UTF8 ones) or `None` when `child` is not within `root`.
+pub(crate) fn path_strip_prefix_folded(child: &Path, root: &Path) -> Option<Vec<OsString>> {
+    let root_components: Vec<OsString> = root
+        .components()
+        .map(|component| fold_component(component.as_os_str()))
+        .collect();
+    let child_raw: Vec<&std::ffi::OsStr> = child
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    if root_components.len() > child_raw.len() {
+        return None;
+    }
+    for (root_component, child_component) in root_components.iter().zip(child_raw.iter().copied()) {
+        if root_component != &fold_component(child_component) {
+            return None;
+        }
+    }
+    Some(
+        child_raw[root_components.len()..]
+            .iter()
+            .map(|component| component.to_os_string())
+            .collect(),
+    )
 }
 
 /// True when `candidate` is `root` itself or lives beneath it.

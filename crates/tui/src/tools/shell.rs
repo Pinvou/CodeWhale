@@ -2745,6 +2745,12 @@ impl ShellManager {
         self.sandbox_manager.set_denied_read_subpaths(paths);
     }
 
+    /// Test-only view of the shell sandbox's resolved read deny-list.
+    #[cfg(test)]
+    pub(crate) fn denied_read_subpaths_for_test(&self) -> &[std::path::PathBuf] {
+        self.sandbox_manager.denied_read_subpaths_for_test()
+    }
+
     #[cfg(all(unix, not(target_env = "ohos")))]
     pub(crate) fn prepare_persistent_terminal(&self, spec: &CommandSpec) -> ExecEnv {
         self.sandbox_manager.prepare(spec)

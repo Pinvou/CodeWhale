@@ -254,6 +254,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
     let workspace = canonical_or_workspace(&context.workspace);
     let mut working_dir = workspace.clone();
     let mut pathspec = None;
+    let mut single_file_scope = false;
 
     if let Some(raw) = path {
         let resolved = context.resolve_path(raw)?;
@@ -268,6 +269,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
             pathspec = Some(PathBuf::from("."));
         } else {
             // For file paths, run from the parent and scope to the file name.
+            single_file_scope = metadata.is_file();
             let parent = resolved.parent().ok_or_else(|| {
                 ToolError::invalid_input(format!("Path has no parent directory: {raw}"))
             })?;
@@ -276,19 +278,22 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
         }
     }
 
-    // A scoped `git status` at or below the state directory - including the
-    // protected transcript archive itself - would surface the protected
-    // subtree by name through the collapsed untracked entry (`??
+    // A directory-scoped `git status` at or below the state directory -
+    // including the protected transcript archive itself - would surface the
+    // protected subtree by name through the collapsed untracked entry (`??
     // subagent-transcripts/`) or list entries inside the archive: the same
     // discovery class the walks hide. Scoped walks above that level (workspace
     // root, `.codewhale`) stay admitted; their status output is filtered to
     // drop entries at or within the archive subtree (a tracked sibling under
     // `.codewhale/state/` can make a root-scoped status print the archive
-    // directory name even though gitignore cannot hide tracked files). Note
-    // the predicate is a REACH check, not `protects(working_dir)`: every input
-    // inside the archive is already refused by `resolve_candidate_path`
-    // before this line, so an inside-only check could never fire.
-    if let Some(transcripts) = context.protected_subagent_transcripts()
+    // directory name even though gitignore cannot hide tracked files). A
+    // single ordinary file inside the state directory (for example a tracked
+    // `.codewhale/state/constitution.json`) is admitted: its pathspec names
+    // only that file, and protected files are already refused by
+    // `resolve_candidate_path` before this line. Note the predicate is a
+    // REACH check on the working directory, not `protects(working_dir)`.
+    if !single_file_scope
+        && let Some(transcripts) = context.protected_subagent_transcripts()
         && transcripts.scoped_status_reveals_transcripts(&working_dir)
     {
         return Err(ToolError::permission_denied(
@@ -367,9 +372,14 @@ pub(super) async fn filter_protected_status_output(
 /// empirically), so an admitted ancestor `rev:path` (e.g.
 /// `HEAD:.codewhale/state`) would print the protected archive's directory
 /// name. Path sides at or below the state directory are therefore refused for
-/// both the repo-root and cwd joins, while `HEAD:` (empty path) and
+/// a `rev:path` argument (the `git show` caller passes `Some(rev)`) for both
+/// the repo-root and cwd joins, while `HEAD:` (empty path) and
 /// `HEAD:.codewhale` stay admitted — their non-recursive listings show only
-/// the generic `.codewhale/`/`state/` names.
+/// the generic `.codewhale/`/`state/` names. Unlike the scoped-path resolvers,
+/// `rev:path` keeps this conservative at/below-state-dir refusal even for an
+/// ordinary tracked state file: the guard only sees a raw path string, not a
+/// resolved file scope, and a recursive tree listing below the state
+/// directory would expose the archive name.
 pub(super) async fn guard_git_output_paths(
     context: &ToolContext,
     working_dir: &Path,
@@ -387,21 +397,32 @@ pub(super) async fn guard_git_output_paths(
     if transcripts.protects_with_resolved(&repo_root, &repo_canonical) {
         return Err(transcript_permission_error());
     }
-    if let Some(rev) = rev
-        && let Some(path_part) = rev_colon_path(rev)
-        && !path_part.is_empty()
-    {
-        let root_relative = repo_root.join(path_part.trim_start_matches('/'));
-        let cwd_relative = working_dir.join(path_part);
-        if transcripts.protects(&root_relative)
-            || transcripts.protects(&cwd_relative)
-            || transcripts.scoped_status_reveals_transcripts(&root_relative)
-            || transcripts.scoped_status_reveals_transcripts(&cwd_relative)
-        {
-            return Err(transcript_permission_error());
+    if let Some(rev) = rev {
+        match rev_colon_path(rev) {
+            RevColonPath::Path(path_part) if !path_part.is_empty() => {
+                let root_relative = repo_root.join(path_part.trim_start_matches('/'));
+                let cwd_relative = working_dir.join(path_part);
+                if transcripts.protects(&root_relative)
+                    || transcripts.protects(&cwd_relative)
+                    || transcripts.scoped_status_reveals_transcripts(&root_relative)
+                    || transcripts.scoped_status_reveals_transcripts(&cwd_relative)
+                {
+                    return Err(transcript_permission_error());
+                }
+            }
+            RevColonPath::Path(_) | RevColonPath::NoPath => {}
+            RevColonPath::Ambiguous => {
+                return Err(ToolError::invalid_input(
+                    "Git revision brace or escape syntax is ambiguous; refusing to resolve `<rev>:<path>`.",
+                ));
+            }
         }
     }
-    let prefixes = transcripts.archive_prefixes_relative_to(&repo_root);
+    let Some(prefixes) = transcripts.archive_prefixes_relative_to(&repo_root) else {
+        return Err(ToolError::execution_failed(
+            "git diff/show could not be filtered: protected path mapping failed",
+        ));
+    };
     if prefixes.is_empty() && !transcripts.archive_is_outside_repo(&repo_root) {
         return Err(ToolError::execution_failed(
             "git diff/show could not be filtered: protected path mapping failed",
@@ -423,20 +444,59 @@ pub(super) async fn guard_git_output_paths(
         .collect())
 }
 
+/// Classification of a git revision that may carry a `:<path>` suffix.
+#[derive(Debug, PartialEq, Eq)]
+enum RevColonPath<'a> {
+    /// The revision names no tree path (`HEAD`, `HEAD~1`, `:/regex`, or a
+    /// closed brace expression with no trailing path).
+    NoPath,
+    /// The revision names a tree path; the slice is the path side.
+    Path(&'a str),
+    /// Brace/escape syntax could not be parsed unambiguously; callers must
+    /// fail closed rather than guess whether a protected path is named.
+    Ambiguous,
+}
+
 /// Extract the path side of `<rev>:<path>` / `:<path>` / `:<stage>:<path>`.
 /// `:/regex` searches commit messages rather than naming a tree path.
-fn rev_colon_path(rev: &str) -> Option<&str> {
+///
+/// A revision may embed `@{...}` or `^{...}` groups whose contents can contain
+/// colons (e.g. `HEAD^{/fix:}:path` or a reflog date
+/// `HEAD@{2024-01-01T12:00:00}:path`), so the rev/path separator is the first
+/// colon at brace depth 0, not the first colon overall. Nested braces are
+/// tracked; quotes and backslash escapes before the separator, an unbalanced
+/// brace, or a stray closing brace fail closed as [`RevColonPath::Ambiguous`].
+fn rev_colon_path(rev: &str) -> RevColonPath<'_> {
     if let Some(rest) = rev.strip_prefix(':') {
         if rest.starts_with('/') {
-            return None;
+            return RevColonPath::NoPath;
         }
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && matches!(bytes[0], b'0'..=b'3') && bytes[1] == b':' {
-            return Some(&rest[2..]);
+            return RevColonPath::Path(&rest[2..]);
         }
-        return Some(rest);
+        return RevColonPath::Path(rest);
     }
-    rev.split_once(':').map(|(_, path)| path)
+    let mut depth: usize = 0;
+    for (idx, ch) in rev.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 {
+                    return RevColonPath::Ambiguous;
+                }
+                depth -= 1;
+            }
+            '\\' | '"' | '\'' => return RevColonPath::Ambiguous,
+            ':' if depth == 0 => return RevColonPath::Path(&rev[idx + 1..]),
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        RevColonPath::NoPath
+    } else {
+        RevColonPath::Ambiguous
+    }
 }
 
 fn transcript_permission_error() -> ToolError {
@@ -495,6 +555,15 @@ pub(super) async fn run_git_command(
     // which would take `.git/index.lock` out from under the user's own git
     // work (#5617). Genuine writes are unaffected either way.
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    // Drop inherited pathspec-paranoia env vars: they disable the
+    // `:(top,exclude,literal)` pathspec magic our protected-archive exclusions
+    // rely on (GIT_LITERAL_PATHSPECS makes git treat the whole pathspec
+    // literally, GIT_GLOB/NOGLOB/ICASE alter matching), so an operator shell
+    // exporting one would silently reopen archive patches.
+    cmd.env_remove("GIT_LITERAL_PATHSPECS");
+    cmd.env_remove("GIT_GLOB_PATHSPECS");
+    cmd.env_remove("GIT_NOGLOB_PATHSPECS");
+    cmd.env_remove("GIT_ICASE_PATHSPECS");
     // `Command::output()` runs the child with a null stdin; keep that
     // semantics so git never reads (or waits on) our own stdin.
     cmd.stdin(Stdio::null());
@@ -555,18 +624,15 @@ mod tests {
     async fn git_status_scoped_into_the_state_directory_refuses() {
         use crate::compaction::ModelHistoryProjection;
 
+        if !git_available() {
+            return;
+        }
         let workspace = tempdir().expect("tempdir");
         let root = workspace.path();
         let state = root.join(".codewhale/state/subagent-transcripts");
         fs::create_dir_all(&state).expect("mkdir");
         fs::write(state.join("abc123.jsonl"), "{}").expect("write");
-        // A repo root, so an admitted scoped status would print the collapsed
-        // untracked entry naming the archive.
-        let _ = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .output()
-            .expect("git init");
+        fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write");
 
         let state_root = root.to_path_buf();
         let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
@@ -596,6 +662,12 @@ mod tests {
             err.to_string().contains("reserved for the host"),
             "a file inside the archive must refuse: {err:?}"
         );
+
+        // A single ordinary tracked state file narrows the pathspec to that
+        // file, so it stays admitted even though its parent is the state
+        // directory.
+        resolve_git_context(&context, Some(".codewhale/state/constitution.json"))
+            .expect("a scoped ordinary state file stays admitted");
 
         // Above the state directory only the generic runtime directory names
         // are visible; those scopes stay admitted.
@@ -761,13 +833,71 @@ mod tests {
 
     #[test]
     fn rev_colon_path_extracts_blob_and_stage_paths_and_skips_message_search() {
-        assert_eq!(rev_colon_path("HEAD:foo/bar"), Some("foo/bar"));
-        assert_eq!(rev_colon_path("HEAD:./foo"), Some("./foo"));
-        assert_eq!(rev_colon_path(":foo/bar"), Some("foo/bar"));
-        assert_eq!(rev_colon_path(":0:foo/bar"), Some("foo/bar"));
-        assert_eq!(rev_colon_path(":2:.codewhale/x"), Some(".codewhale/x"));
-        assert_eq!(rev_colon_path(":/search msg"), None);
-        assert_eq!(rev_colon_path("HEAD~1"), None);
+        assert_eq!(
+            rev_colon_path("HEAD:foo/bar"),
+            RevColonPath::Path("foo/bar")
+        );
+        assert_eq!(rev_colon_path("HEAD:./foo"), RevColonPath::Path("./foo"));
+        assert_eq!(rev_colon_path(":foo/bar"), RevColonPath::Path("foo/bar"));
+        assert_eq!(rev_colon_path(":0:foo/bar"), RevColonPath::Path("foo/bar"));
+        assert_eq!(
+            rev_colon_path(":2:.codewhale/x"),
+            RevColonPath::Path(".codewhale/x")
+        );
+        assert_eq!(rev_colon_path(":/search msg"), RevColonPath::NoPath);
+        assert_eq!(rev_colon_path("HEAD~1"), RevColonPath::NoPath);
+        assert_eq!(rev_colon_path("HEAD:"), RevColonPath::Path(""));
+    }
+
+    #[test]
+    fn rev_colon_path_skips_colons_inside_closed_brace_groups() {
+        assert_eq!(
+            rev_colon_path("HEAD^{/fix:}"),
+            RevColonPath::NoPath,
+            "message-search brace group with a colon is not a path separator"
+        );
+        assert_eq!(
+            rev_colon_path("HEAD^{/fix:}:.codewhale/state"),
+            RevColonPath::Path(".codewhale/state")
+        );
+        assert_eq!(
+            rev_colon_path("HEAD@{2024-01-01T12:00:00}"),
+            RevColonPath::NoPath
+        );
+        assert_eq!(
+            rev_colon_path("HEAD@{2024-01-01T12:00:00}:src/lib.rs"),
+            RevColonPath::Path("src/lib.rs")
+        );
+        assert_eq!(
+            rev_colon_path("HEAD^{/a{b}:c}:.codewhale/state"),
+            RevColonPath::Path(".codewhale/state"),
+            "nested closed braces are tracked by depth"
+        );
+        assert_eq!(
+            rev_colon_path("HEAD^{/a}{/b}:p"),
+            RevColonPath::Path("p"),
+            "sequential closed brace groups return to depth 0"
+        );
+    }
+
+    #[test]
+    fn rev_colon_path_fails_closed_on_ambiguous_brace_or_escape_syntax() {
+        assert_eq!(
+            rev_colon_path("HEAD^{/fix:.codewhale/state"),
+            RevColonPath::Ambiguous,
+            "an unclosed brace group could hide the rev/path separator"
+        );
+        assert_eq!(rev_colon_path("HEAD}"), RevColonPath::Ambiguous);
+        assert_eq!(
+            rev_colon_path("HEAD^{/fix\\}:.codewhale/state"),
+            RevColonPath::Ambiguous,
+            "escapes are rejected conservatively"
+        );
+        assert_eq!(
+            rev_colon_path("HEAD\"{/fix:}\".codewhale/state"),
+            RevColonPath::Ambiguous,
+            "quotes are rejected conservatively"
+        );
     }
 
     #[test]
@@ -797,6 +927,26 @@ mod tests {
             src.contains("cmd.stdin(Stdio::null());"),
             "run_git_command must keep the null stdin of the sync output() path"
         );
+    }
+
+    /// Pathspec-paranoia env vars inherited from the operator's shell disable
+    /// the `:(top,exclude,literal)` pathspec magic that keeps protected archive
+    /// blobs out of `git diff`/`git show`; the runner must scrub all four.
+    #[test]
+    fn git_async_runner_scrubs_pathspec_paranoia_env_vars() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tools/git.rs"));
+        for var in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            let pin = format!("cmd.env_remove(\"{var}\");");
+            assert!(
+                src.contains(&pin),
+                "run_git_command must scrub {var} ({pin} missing)"
+            );
+        }
     }
 
     fn git_available() -> bool {

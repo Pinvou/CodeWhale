@@ -198,8 +198,11 @@ fn gather_project_context(workspace: &Path) -> String {
     ctx.push_str(&tree);
     ctx.push_str("\n```\n\n");
 
-    // Structured project context pack (from existing utility).
-    if let Some(pack) = project_context::generate_project_context_pack(workspace) {
+    // Structured project context pack, filtered through the same transcript
+    // boundary as the summary and tree walks.
+    if let Some(pack) =
+        project_context::generate_project_context_pack_filtered(workspace, transcript_free)
+    {
         ctx.push_str("## Detailed Project Context\n\n```json\n");
         ctx.push_str(&pack);
         ctx.push_str("\n```\n\n");
@@ -933,9 +936,23 @@ mod tests {
             "[package]\nname = \"test-crate\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let state = tmpdir.path().join(".codewhale/state/subagent-transcripts");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("abc123.jsonl"), "{}").unwrap();
+        std::fs::write(tmpdir.path().join("README.md"), "Ordinary readme body").unwrap();
+        std::fs::create_dir_all(tmpdir.path().join(".codewhale/state")).unwrap();
+        std::fs::write(
+            tmpdir.path().join(".codewhale/state/subagents.v1.json"),
+            "state-file-secret",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmpdir.path().join(".codewhale/state/subagent-transcripts"))
+            .unwrap();
+        std::fs::write(
+            tmpdir
+                .path()
+                .join(".codewhale/state/subagent-transcripts")
+                .join("abc123.jsonl"),
+            "transcript-secret",
+        )
+        .unwrap();
         let result = init(tmpdir.path());
         let Some(AppAction::SendMessage(prompt)) = result.action else {
             panic!("expected SendMessage action");
@@ -945,8 +962,93 @@ mod tests {
             "ordinary project context must survive: {prompt:?}"
         );
         assert!(
+            prompt.contains("FILE: Cargo.toml"),
+            "ordinary tree entries must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Ordinary readme body"),
+            "ordinary pack content must survive: {prompt:?}"
+        );
+        assert!(
             !prompt.contains("subagent-transcripts"),
             "the protected transcript subtree must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("abc123"),
+            "the protected transcript hash must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("transcript-secret"),
+            "protected transcript contents must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("subagents.v1.json"),
+            "the persisted subagent state file must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("state-file-secret"),
+            "persisted subagent state contents must not reach the /init prompt"
+        );
+    }
+
+    #[test]
+    fn init_prompt_excludes_protected_transcripts_when_workspace_is_below_state_root() {
+        let tmpdir = TempDir::new().unwrap();
+        let workspace = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let hash = "a".repeat(64);
+        let archive = workspace.join("subagent-transcripts");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join(format!("{hash}.jsonl")), "transcript-secret").unwrap();
+        std::fs::write(workspace.join("subagents.v1.json"), "state-file-secret").unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"below-state\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("README.md"), "Readme below state root").unwrap();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+
+        let result = init(&workspace);
+        let Some(AppAction::SendMessage(prompt)) = result.action else {
+            panic!("expected SendMessage action");
+        };
+        assert!(
+            prompt.contains("below-state"),
+            "ordinary project summary must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("FILE: Cargo.toml"),
+            "ordinary tree entries must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Readme below state root"),
+            "ordinary pack content must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("src/lib.rs"),
+            "ordinary source files must survive: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains("subagent-transcripts"),
+            "the protected archive directory must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains(&hash),
+            "the protected transcript hash must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("transcript-secret"),
+            "protected transcript contents must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("subagents.v1.json"),
+            "the persisted subagent state file must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("state-file-secret"),
+            "persisted subagent state contents must not reach the /init prompt"
         );
     }
 

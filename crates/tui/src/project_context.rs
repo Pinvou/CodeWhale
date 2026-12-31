@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 pub(crate) use self::constitution::{RepoLawAction, load_repo_law_rules};
 use self::constitution::{load_repo_constitution_block, repo_constitution_candidate_paths};
 use self::pack::generate_bounded_project_overview;
-pub use self::pack::generate_project_context_pack;
+pub use self::pack::{generate_project_context_pack, generate_project_context_pack_filtered};
 pub use self::types::ProjectContext;
 use self::types::ProjectContextError;
 pub(crate) use self::types::project_instructions_source_label;

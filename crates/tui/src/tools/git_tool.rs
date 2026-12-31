@@ -422,6 +422,12 @@ mod tests {
             "HEAD:.codewhale/state/subagent-transcripts",
             "HEAD:.codewhale/state",
             "HEAD:./.codewhale/state",
+            // Colon-bearing brace groups before the rev/path separator must
+            // not hide the protected path side from the guard.
+            "HEAD^{/fix:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD@{2024-01-01T12:00:00}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD^{/fix:}:.codewhale/state",
+            "HEAD@{2024-01-01T12:00:00}:.codewhale/state",
         ] {
             let err = git
                 .execute(json!({"action": "show", "rev": rev}), &context)
@@ -432,6 +438,23 @@ mod tests {
                 "rev {rev}: {err}"
             );
         }
+
+        // Unparseable brace syntax fails closed instead of guessing whether
+        // the revision names a protected path.
+        let err = git
+            .execute(
+                json!({
+                    "action": "show",
+                    "rev": "HEAD^{/fix:.codewhale/state/subagent-transcripts/aaa111.jsonl"
+                }),
+                &context,
+            )
+            .await
+            .expect_err("ambiguous brace rev must fail closed");
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "ambiguous rev must fail closed: {err}"
+        );
 
         // Ancestor tree listings stay admitted: git tree listings ignore
         // pathspec exclusions entirely, but a non-recursive listing of the
@@ -471,6 +494,269 @@ mod tests {
             .expect("ordinary blob show executes");
         assert!(blob.success, "{}", blob.content);
         assert!(blob.content.contains("pub fn one()"), "{}", blob.content);
+    }
+
+    #[tokio::test]
+    async fn git_show_rev_path_dotdot_cannot_bypass_absent_worktree_state_dir() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(
+            archive.join("aaa111.jsonl"),
+            "TRANSCRIPT_SECRET_COMMITTED\n",
+        )
+        .expect("write transcript");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").expect("write lib");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+
+        let context = protected_context(root);
+        // Remove the worktree state directory: the archive exists only in the
+        // committed tree, so filesystem metadata cannot anchor the path check.
+        fs::remove_dir_all(root.join(".codewhale")).expect("remove worktree state");
+
+        let git = GitTool::new("Git");
+        for rev in [
+            "HEAD:./nope/../.codewhale/state",
+            "HEAD:.codewhale/state",
+            "HEAD:./.codewhale/state",
+        ] {
+            let err = git
+                .execute(json!({"action": "show", "rev": rev}), &context)
+                .await
+                .expect_err("rev:path into the state dir must be refused");
+            assert!(
+                err.to_string().contains("reserved for the host"),
+                "rev {rev}: {err}"
+            );
+        }
+
+        for rev in ["HEAD:", "HEAD:.codewhale"] {
+            let shown = git
+                .execute(json!({"action": "show", "rev": rev}), &context)
+                .await
+                .expect("ancestor listing executes");
+            assert!(shown.success, "{rev}: {}", shown.content);
+            assert!(
+                !shown.content.contains("subagent-transcripts"),
+                "{rev}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("aaa111"),
+                "{rev}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("TRANSCRIPT_SECRET"),
+                "{rev}: {}",
+                shown.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_state_file_is_hidden_from_status_and_diff_show_patches() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+
+        let state = root.join(".codewhale/state");
+        fs::create_dir_all(&state).expect("mkdir state");
+        fs::write(state.join("subagents.v1.json"), "STATE_SECRET_V1\n").expect("write state file");
+        fs::write(state.join("constitution.json"), "ORDINARY_V1\n").expect("write ordinary");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").expect("write lib");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(state.join("subagents.v1.json"), "STATE_SECRET_V2\n").expect("modify state file");
+        fs::write(state.join("constitution.json"), "ORDINARY_V2\n").expect("modify ordinary");
+
+        let git = GitTool::new("Git");
+        let context = protected_context(root);
+
+        let status = git
+            .execute(json!({"action": "status"}), &context)
+            .await
+            .expect("status executes");
+        assert!(status.success, "{}", status.content);
+        assert!(
+            !status.content.contains("subagents.v1.json"),
+            "{}",
+            status.content
+        );
+        assert!(
+            !status.content.contains("STATE_SECRET"),
+            "{}",
+            status.content
+        );
+        assert!(
+            status.content.contains("constitution.json"),
+            "{}",
+            status.content
+        );
+
+        let diff = git
+            .execute(json!({"action": "diff"}), &context)
+            .await
+            .expect("diff executes");
+        assert!(diff.success, "{}", diff.content);
+        assert!(
+            !diff.content.contains("subagents.v1.json"),
+            "{}",
+            diff.content
+        );
+        assert!(!diff.content.contains("STATE_SECRET"), "{}", diff.content);
+        assert!(diff.content.contains("ORDINARY_V2"), "{}", diff.content);
+
+        let show = git
+            .execute(json!({"action": "show", "rev": "HEAD"}), &context)
+            .await
+            .expect("show executes");
+        assert!(show.success, "{}", show.content);
+        assert!(
+            !show.content.contains("subagents.v1.json"),
+            "{}",
+            show.content
+        );
+        assert!(!show.content.contains("STATE_SECRET"), "{}", show.content);
+        assert!(
+            show.content.contains("constitution.json"),
+            "{}",
+            show.content
+        );
+
+        // Without the projection the fixtures do leak, proving the assertions.
+        let bare = ToolContext::new(root.to_path_buf());
+        let bare_diff = git
+            .execute(json!({"action": "diff"}), &bare)
+            .await
+            .expect("bare diff executes");
+        assert!(
+            bare_diff.content.contains("STATE_SECRET_V2"),
+            "{}",
+            bare_diff.content
+        );
+        let bare_status = git
+            .execute(json!({"action": "status"}), &bare)
+            .await
+            .expect("bare status executes");
+        assert!(
+            bare_status.content.contains("subagents.v1.json"),
+            "{}",
+            bare_status.content
+        );
+
+        // Untracked protected state file: dropped from status and from an
+        // intent-to-add diff patch, while an ordinary untracked sibling stays.
+        let untracked_tmp = tempdir().expect("tempdir");
+        let untracked_root = untracked_tmp.path();
+        run_git_ok(untracked_root, &["init", "-q"]);
+        run_git_ok(untracked_root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(
+            untracked_root,
+            &["config", "user.email", "test@example.com"],
+        );
+        run_git_ok(untracked_root, &["config", "user.name", "Test User"]);
+        let untracked_state = untracked_root.join(".codewhale/state");
+        fs::create_dir_all(&untracked_state).expect("mkdir state");
+        fs::write(untracked_state.join("constitution.json"), "ORDINARY\n").expect("write ordinary");
+        run_git_ok(untracked_root, &["add", "."]);
+        run_git_ok(untracked_root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(
+            untracked_state.join("subagents.v1.json"),
+            "STATE_SECRET_UNTRACKED\n",
+        )
+        .expect("write untracked state file");
+        fs::write(
+            untracked_state.join("ordinary-extra.txt"),
+            "ordinary extra\n",
+        )
+        .expect("write ordinary untracked");
+
+        let untracked_context = protected_context(untracked_root);
+        let untracked_status = git
+            .execute(json!({"action": "status"}), &untracked_context)
+            .await
+            .expect("status executes");
+        assert!(untracked_status.success, "{}", untracked_status.content);
+        assert!(
+            !untracked_status.content.contains("subagents.v1.json"),
+            "{}",
+            untracked_status.content
+        );
+        assert!(
+            !untracked_status.content.contains("STATE_SECRET"),
+            "{}",
+            untracked_status.content
+        );
+        assert!(
+            untracked_status.content.contains("ordinary-extra.txt"),
+            "{}",
+            untracked_status.content
+        );
+
+        run_git_ok(
+            untracked_root,
+            &[
+                "add",
+                "-N",
+                ".codewhale/state/subagents.v1.json",
+                ".codewhale/state/ordinary-extra.txt",
+            ],
+        );
+        let untracked_diff = git
+            .execute(json!({"action": "diff"}), &untracked_context)
+            .await
+            .expect("diff executes");
+        assert!(untracked_diff.success, "{}", untracked_diff.content);
+        assert!(
+            !untracked_diff.content.contains("subagents.v1.json"),
+            "{}",
+            untracked_diff.content
+        );
+        assert!(
+            !untracked_diff.content.contains("STATE_SECRET_UNTRACKED"),
+            "{}",
+            untracked_diff.content
+        );
+        assert!(
+            untracked_diff.content.contains("ordinary-extra.txt"),
+            "{}",
+            untracked_diff.content
+        );
+        let untracked_bare_diff = git
+            .execute(
+                json!({"action": "diff"}),
+                &ToolContext::new(untracked_root.to_path_buf()),
+            )
+            .await
+            .expect("bare diff executes");
+        assert!(
+            untracked_bare_diff
+                .content
+                .contains("STATE_SECRET_UNTRACKED"),
+            "{}",
+            untracked_bare_diff.content
+        );
     }
 
     #[cfg(unix)]

@@ -1203,10 +1203,10 @@ impl WorkingSet {
             }
 
             let abs = workspace.join(&entry.path);
-            // The discovery boundary decides which entries exist here; the
-            // sandbox read guard independently denies built-in sensitive
-            // files and subtrees (`.env`, `~/.aws/...`) from materialization,
-            // exactly as it does for tool reads.
+            // Entries arrive here already filtered by the discovery boundary
+            // in `summary_block`; the sandbox read guard independently denies
+            // built-in sensitive files and subtrees (`.env`, `~/.aws/...`) at
+            // materialization, exactly as it does for tool reads.
             if crate::sandbox::read_guard::active().check(&abs).is_err() {
                 continue;
             }

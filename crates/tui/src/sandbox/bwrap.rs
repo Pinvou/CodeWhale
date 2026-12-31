@@ -175,13 +175,23 @@ pub fn build_bwrap_command(
 
     // Opt-in read deny-list (S1, #5568), applied after every bind so nothing
     // re-exposes a denied path: an existing directory is masked with an empty
-    // tmpfs, an existing file with a bind of /dev/null. Non-existent paths
-    // are skipped — there is nothing to deny.
+    // tmpfs, an existing file with a bind of /dev/null. Each path is
+    // canonicalized before emission because bwrap resolves mounts by the real
+    // path: a `--tmpfs` through a symlinked state root fails with "Can't
+    // mkdir parents ..." and a literal mount would leave the real target
+    // exposed. Non-existent paths are skipped — there is nothing to deny — and
+    // canonical duplicates collapse so literal + canonical spellings (a
+    // symlinked state root) emit one mount instead of a broken duplicate.
+    let mut emitted_denied = BTreeSet::new();
     for denied in denied_read_subpaths {
-        let Ok(meta) = std::fs::metadata(denied) else {
+        let canonical = std::fs::canonicalize(denied).unwrap_or_else(|_| denied.clone());
+        let Ok(meta) = std::fs::metadata(&canonical) else {
             continue;
         };
-        let denied_str = denied.to_string_lossy().into_owned();
+        if !emitted_denied.insert(canonical.clone()) {
+            continue;
+        }
+        let denied_str = canonical.to_string_lossy().into_owned();
         if meta.is_dir() {
             cmd.push("--tmpfs".to_string());
             cmd.push(denied_str);
@@ -458,6 +468,68 @@ mod tests {
         assert!(
             narrow_pos > writable_pos,
             "extra ro roots must apply after writable binds so they can narrow them"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn denied_paths_emit_the_canonical_target_and_not_the_symlink_spelling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real-state");
+        std::fs::create_dir_all(&target).expect("target directory");
+        let link = dir.path().join("state-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let cmd = build_bwrap_command(
+            dir.path(),
+            "true",
+            &[],
+            &[],
+            false,
+            &crate::sandbox::BwrapMountExtensions::default(),
+            std::slice::from_ref(&link),
+        );
+
+        let canonical = target.canonicalize().expect("canonical target");
+        let canonical_str = canonical.to_string_lossy();
+        assert!(
+            cmd.windows(2)
+                .any(|args| args[0] == "--tmpfs" && args[1] == canonical_str),
+            "the canonical target must be masked, got {cmd:?}"
+        );
+        assert!(
+            !cmd.iter()
+                .any(|arg| arg.as_str() == link.to_string_lossy().as_ref()),
+            "the symlink spelling must not be emitted, got {cmd:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn duplicate_literal_and_canonical_denied_paths_emit_one_mount() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("archive directory");
+        let canonical = archive.canonicalize().expect("canonical archive");
+
+        let cmd = build_bwrap_command(
+            dir.path(),
+            "true",
+            &[],
+            &[],
+            false,
+            &crate::sandbox::BwrapMountExtensions::default(),
+            &[archive.clone(), canonical.clone()],
+        );
+
+        let canonical_str = canonical.to_string_lossy();
+        let mounts = cmd
+            .windows(2)
+            .filter(|args| args[0] == "--tmpfs" && args[1] == canonical_str)
+            .count();
+        assert_eq!(
+            mounts, 1,
+            "literal + canonical spellings must collapse to one mount, got {cmd:?}"
         );
     }
 

@@ -29456,11 +29456,58 @@ fn read_guard_paths_cover_the_archive_subtree_deduplicated() {
     std::fs::create_dir_all(root.path().join(".codewhale/state/subagent-transcripts"))
         .expect("mkdir");
     let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    // `ProtectedTranscripts::new` normalizes the state root, which resolves a
+    // symlinked tempdir root on macOS (`/var` -> `/private/var`).
+    let root_canonical = crate::sandbox::read_guard::canonicalize_for_check(root.path());
+    let mut expected = Vec::new();
+    for path in [
+        root_canonical.join(".codewhale/state/subagent-transcripts"),
+        root_canonical.join(".codewhale/state/subagents.v1.json"),
+    ] {
+        let canonical = crate::sandbox::read_guard::canonicalize_for_check(&path);
+        if !expected.contains(&path) {
+            expected.push(path);
+        }
+        if !expected.contains(&canonical) {
+            expected.push(canonical);
+        }
+    }
     assert_eq!(
         scope.read_guard_paths(),
-        vec![root.path().join(".codewhale/state/subagent-transcripts")],
-        "without symlinks the literal and canonical spellings collapse into one entry"
+        expected,
+        "without symlinks the literal and canonical spellings collapse, covering archive and state file"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_guard_paths_keep_literal_and_canonical_spellings_of_symlinked_state() {
+    let root = tempdir().expect("state root");
+    let real_state = tempdir().expect("real state");
+    std::fs::create_dir_all(root.path().join(".codewhale")).expect("mkdir");
+    std::os::unix::fs::symlink(real_state.path(), root.path().join(".codewhale/state"))
+        .expect("symlink .codewhale/state");
+    std::fs::create_dir_all(real_state.path().join("subagent-transcripts")).expect("mkdir");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+
+    let root_canonical = crate::sandbox::read_guard::canonicalize_for_check(root.path());
+    let literal_archive = root_canonical.join(".codewhale/state/subagent-transcripts");
+    let literal_state_file = root_canonical.join(".codewhale/state/subagents.v1.json");
+    let canonical_archive = crate::sandbox::read_guard::canonicalize_for_check(&literal_archive);
+    let canonical_state_file =
+        crate::sandbox::read_guard::canonicalize_for_check(&literal_state_file);
+    let paths = scope.read_guard_paths();
+    for expected in [
+        literal_archive,
+        literal_state_file,
+        canonical_archive,
+        canonical_state_file,
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "missing spelling {expected:?} in {paths:?}"
+        );
+    }
 }
 
 #[test]
@@ -29479,6 +29526,7 @@ fn protected_status_filter_drops_archive_paths_and_preserves_ordinary_entries() 
         "R  a -> b -> .codewhale/state/subagent-transcripts/h.jsonl\n",
         "?? \".codewhale/state/subagent-transcripts/with space.jsonl\"\n",
         "?? \".codewhale/state/subagent-transcripts/\\303\\251.jsonl\"\n",
+        "?? .codewhale/state/subagents.v1.json\n",
         "R  old.txt -> other.txt\n",
         "?? .codewhale/state/ordinary.txt\n",
         "?? ordinary-dir/\n",
@@ -29496,6 +29544,10 @@ fn protected_status_filter_drops_archive_paths_and_preserves_ordinary_entries() 
     assert!(filtered.contains("?? ordinary-dir/"), "{filtered}");
     assert!(!filtered.contains("subagent-transcripts"), "{filtered}");
     assert!(!filtered.contains("abc123"), "{filtered}");
+    assert!(
+        !filtered.contains("subagents.v1.json"),
+        "the persisted state file is protected exactly: {filtered}"
+    );
     assert!(
         !filtered.contains("h.jsonl"),
         "rename with a literal ` -> ` in the old name still drops the protected side: {filtered}"
@@ -29551,4 +29603,261 @@ fn protected_status_filter_fails_closed_on_misaligned_root_and_passes_outside_ar
         scope.filter_git_status_output(raw, other_repo.path()),
         Some(raw.to_string())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_status_filter_resolves_symlinked_archive_leaf() {
+    // A symlink at the final `subagent-transcripts` leaf must be resolved so
+    // status output naming the target directory is dropped.
+    let repo = tempdir().expect("repo");
+    let state = repo.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let target = repo.path().join("data");
+    std::fs::create_dir_all(&target).expect("mkdir");
+    std::os::unix::fs::symlink("../../data", state.join("subagent-transcripts"))
+        .expect("symlink archive leaf");
+    let scope = ProtectedTranscripts::new(repo.path().to_path_buf(), "host-session".into());
+
+    let output = "## main\n?? data/abc.jsonl\n?? notes.txt\n";
+    let filtered = scope
+        .filter_git_status_output(output, repo.path())
+        .expect("archive prefixes resolve");
+    assert!(
+        !filtered.contains("data/abc.jsonl"),
+        "target of a symlinked archive leaf is protected: {filtered}"
+    );
+    assert!(filtered.contains("?? notes.txt"), "{filtered}");
+    assert!(!scope.archive_is_outside_repo(repo.path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_status_filter_resolves_symlinked_archive_leaf_below_subdirectory() {
+    let repo = tempdir().expect("repo");
+    let workspace = repo.path().join("workspace");
+    let state = workspace.join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let target = workspace.join("data");
+    std::fs::create_dir_all(&target).expect("mkdir");
+    std::os::unix::fs::symlink("../../data", state.join("subagent-transcripts"))
+        .expect("symlink archive leaf");
+    std::fs::create_dir_all(repo.path().join("data")).expect("mkdir");
+    let scope = ProtectedTranscripts::new(workspace, "host-session".into());
+
+    let output = concat!(
+        "## main\n",
+        "?? workspace/data/abc.jsonl\n",
+        "?? data/keep.txt\n",
+    );
+    let filtered = scope
+        .filter_git_status_output(output, repo.path())
+        .expect("archive prefixes resolve");
+    assert!(!filtered.contains("abc.jsonl"), "{filtered}");
+    assert!(filtered.contains("?? data/keep.txt"), "{filtered}");
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_is_outside_repo_is_false_when_outside_archive_symlinks_into_repo() {
+    let repo = tempdir().expect("repo");
+    let repo_data = repo.path().join("data");
+    std::fs::create_dir_all(&repo_data).expect("mkdir");
+    let outside = tempdir().expect("outside state root");
+    let outside_state = outside.path().join(".codewhale/state");
+    std::fs::create_dir_all(&outside_state).expect("mkdir");
+    std::os::unix::fs::symlink(&repo_data, outside_state.join("subagent-transcripts"))
+        .expect("symlink into repo");
+    let scope = ProtectedTranscripts::new(outside.path().to_path_buf(), "host-session".into());
+
+    assert!(
+        !scope.archive_is_outside_repo(repo.path()),
+        "an archive symlink resolving into the repository must not be treated as outside"
+    );
+    let filtered = scope
+        .filter_git_status_output("?? data/abc.jsonl\n?? notes.txt\n", repo.path())
+        .expect("prefixes resolve");
+    assert!(!filtered.contains("data/abc.jsonl"), "{filtered}");
+    assert!(filtered.contains("?? notes.txt"), "{filtered}");
+}
+
+#[test]
+fn protected_status_filter_decodes_octal_quoted_non_ascii_prefix() {
+    let repo = tempdir().expect("repo");
+    let workspace = repo.path().join("café");
+    std::fs::create_dir_all(workspace.join(".codewhale/state/subagent-transcripts"))
+        .expect("mkdir");
+    let scope = ProtectedTranscripts::new(workspace, "host-session".into());
+
+    let output = concat!(
+        "## main\n",
+        "?? \"caf\\303\\251/.codewhale/state/subagent-transcripts/\"\n",
+        "?? \"caf\\303\\251/notes.txt\"\n",
+    );
+    let filtered = scope
+        .filter_git_status_output(output, repo.path())
+        .expect("archive prefixes resolve");
+    assert!(
+        !filtered.contains("subagent-transcripts"),
+        "octal-quoted non-ASCII prefix must match the UTF-8 relative prefix: {filtered}"
+    );
+    assert!(filtered.contains("notes.txt"), "{filtered}");
+}
+
+#[test]
+fn protected_status_filter_handles_literal_arrow_in_ancestor_path() {
+    let repo = tempdir().expect("repo");
+    let workspace = repo.path().join("my -> dir");
+    std::fs::create_dir_all(workspace.join(".codewhale/state/subagent-transcripts"))
+        .expect("mkdir");
+    let scope = ProtectedTranscripts::new(workspace, "host-session".into());
+
+    let output = concat!(
+        "## main\n",
+        "?? my -> dir/.codewhale/state/subagent-transcripts/\n",
+        "?? my -> dir/notes.txt\n",
+    );
+    let filtered = scope
+        .filter_git_status_output(output, repo.path())
+        .expect("archive prefixes resolve");
+    assert!(
+        !filtered.contains("subagent-transcripts"),
+        "ordinary status rows are not arrow-split: {filtered}"
+    );
+    assert!(filtered.contains("?? my -> dir/notes.txt"), "{filtered}");
+}
+
+#[test]
+fn protected_transcripts_cover_state_file_and_expose_both_prefixes() {
+    let repo = tempdir().expect("repo");
+    let archive = repo.path().join(".codewhale/state/subagent-transcripts");
+    let state_file = repo.path().join(".codewhale/state/subagents.v1.json");
+    let sibling = repo.path().join(".codewhale/state/ordinary.txt");
+    std::fs::create_dir_all(&archive).expect("mkdir");
+    std::fs::write(&state_file, "{}").expect("write state");
+    std::fs::write(&sibling, "ordinary").expect("write sibling");
+    let scope = ProtectedTranscripts::new(repo.path().to_path_buf(), "host-session".into());
+
+    assert!(scope.protects(&archive.join("abc.jsonl")));
+    assert!(scope.protects(&state_file));
+    assert!(
+        !scope.protects(&sibling),
+        "ordinary state siblings stay readable"
+    );
+    assert!(
+        scope.protects(
+            &repo
+                .path()
+                .join("nope/../.codewhale/state/subagents.v1.json")
+        )
+    );
+    assert!(is_protected_subagent_state_path(&archive.join("abc.jsonl")));
+    assert!(is_protected_subagent_state_path(&state_file));
+    assert!(!is_protected_subagent_state_path(&sibling));
+
+    let prefixes = scope
+        .archive_prefixes_relative_to(repo.path())
+        .expect("prefixes resolve");
+    assert!(
+        prefixes.contains(&".codewhale/state/subagent-transcripts".to_string()),
+        "{prefixes:?}"
+    );
+    assert!(
+        prefixes.contains(&".codewhale/state/subagents.v1.json".to_string()),
+        "{prefixes:?}"
+    );
+    assert!(!scope.archive_is_outside_repo(repo.path()));
+
+    let other_repo = tempdir().expect("other repo");
+    assert!(scope.archive_is_outside_repo(other_repo.path()));
+    assert_eq!(
+        scope.archive_prefixes_relative_to(other_repo.path()),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn scoped_status_rejects_lexical_dotdot_reach_when_state_dir_is_absent() {
+    let root = tempdir().expect("state root");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    assert!(
+        !root.path().join(".codewhale/state").exists(),
+        "fixture: state dir is absent from the worktree"
+    );
+    assert!(
+        scope.scoped_status_reveals_transcripts(&root.path().join("nope/../.codewhale/state")),
+        "lexical normalization must catch a nonexistent ./nope/../ path into the state dir"
+    );
+    assert!(
+        !scope.scoped_status_reveals_transcripts(&root.path().join("nope/../.codewhale")),
+        "the parent .codewhale directory stays admitted"
+    );
+}
+
+#[test]
+fn ensure_archive_directory_creates_private_directory_idempotently() {
+    let root = tempdir().expect("state root");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    scope
+        .ensure_archive_directory()
+        .expect("create archive dir");
+    let archive = crate::sandbox::read_guard::canonicalize_for_check(
+        &root.path().join(".codewhale/state/subagent-transcripts"),
+    );
+    assert!(archive.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&archive)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "archive dir must stay private");
+    }
+    scope
+        .ensure_archive_directory()
+        .expect("creating an existing archive dir is idempotent");
+    assert!(archive.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_archive_directory_tolerates_existing_symlink_leaf() {
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::create_dir_all(root.path().join("data")).expect("mkdir target");
+    let leaf = state.join("subagent-transcripts");
+    std::os::unix::fs::symlink("../../data", &leaf).expect("symlink leaf");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+
+    scope
+        .ensure_archive_directory()
+        .expect("existing symlink leaf must be tolerated");
+    let metadata = std::fs::symlink_metadata(&leaf).expect("metadata");
+    assert!(metadata.file_type().is_symlink(), "leaf stays a symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_paths_fail_closed_on_non_utf8_relative_prefix() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let repo = tempdir().expect("repo");
+    let workspace = repo.path().join(OsString::from_vec(vec![b'w', 0xff]));
+    std::fs::create_dir_all(workspace.join(".codewhale/state/subagent-transcripts"))
+        .expect("mkdir");
+    let scope = ProtectedTranscripts::new(workspace, "host-session".into());
+    assert!(
+        scope.archive_prefixes_relative_to(repo.path()).is_none(),
+        "a non-UTF8 relative component must fail closed"
+    );
+    assert!(
+        scope
+            .filter_git_status_output("?? file\n", repo.path())
+            .is_none()
+    );
+    assert!(!scope.archive_is_outside_repo(repo.path()));
 }

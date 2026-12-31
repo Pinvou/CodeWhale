@@ -354,9 +354,9 @@ const SUBAGENT_CHECKPOINT_MESSAGE_BUDGET_BYTES: usize = 256 * 1024;
 /// useful without pinning a whole unbounded transcript in RAM.
 const SUBAGENT_TRANSCRIPT_MESSAGE_BUDGET_BYTES: usize = 1024 * 1024;
 const SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION: u32 = 1;
-const SUBAGENT_TRANSCRIPT_ARTIFACT_DIR: &str = "subagent-transcripts";
+pub(crate) const SUBAGENT_TRANSCRIPT_ARTIFACT_DIR: &str = "subagent-transcripts";
 const SUBAGENT_STATE_SCHEMA_VERSION: u32 = 1;
-const SUBAGENT_STATE_FILE: &str = "subagents.v1.json";
+pub(crate) const SUBAGENT_STATE_FILE: &str = "subagents.v1.json";
 const SUBAGENT_STATE_LOCK_FILE: &str = "subagents.v1.lock";
 const SUBAGENT_RESTART_REASON: &str = "Interrupted by process restart";
 const SUBAGENT_SESSION_CLOSED_REASON: &str = "Interrupted: parent session closed";
@@ -9295,6 +9295,33 @@ fn subagent_transcript_directory(state_root: &Path) -> PathBuf {
     subagent_state_directory(state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
 }
 
+/// Whether `path` names the persisted sub-agent state file or the transcript
+/// archive directory, matched as a `.codewhale/state/<leaf>` component window
+/// anywhere in the path. Case-insensitive on macOS/Windows (case-insensitive
+/// default filesystems), exact elsewhere.
+pub(crate) fn is_protected_subagent_state_path(path: &Path) -> bool {
+    let components: Vec<&std::ffi::OsStr> = path
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    components.windows(3).any(|window| {
+        subagent_state_component_matches(window[0], ".codewhale")
+            && subagent_state_component_matches(window[1], "state")
+            && (subagent_state_component_matches(window[2], SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
+                || subagent_state_component_matches(window[2], SUBAGENT_STATE_FILE))
+    })
+}
+
+fn subagent_state_component_matches(component: &std::ffi::OsStr, expected: &str) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        component
+            .to_str()
+            .is_some_and(|text| text.eq_ignore_ascii_case(expected))
+    } else {
+        component == std::ffi::OsStr::new(expected)
+    }
+}
+
 /// Match the native archive path format without treating nearby workspace
 /// files as transcript receipts. The live reader additionally checks ownership.
 pub fn is_subagent_transcript_archive_path(path: &Path) -> bool {
@@ -9318,6 +9345,9 @@ fn subagent_transcript_artifact_relative_path(agent_id: &str) -> PathBuf {
 #[derive(Clone)]
 pub(crate) struct ProtectedTranscripts {
     state_root: PathBuf,
+    /// `<state_root>/.codewhale/state` after lexical normalization (`.`,
+    /// `..`, and relative resolution), frozen at construction.
+    state_directory_literal: PathBuf,
     /// `<state_root>/.codewhale/state` with symlinks resolved (best effort),
     /// matching the canonical spelling the git resolvers pass as working dirs.
     /// The canonical spelling is resolved best-effort once at construction and
@@ -9325,7 +9355,18 @@ pub(crate) struct ProtectedTranscripts {
     /// construction is not matched, the same frozen posture `ReadDenylist`
     /// documents for its rules.
     state_directory: PathBuf,
+    /// `<state_root>/.codewhale/state/subagent-transcripts` with symlinks
+    /// resolved (best effort), including a symlink at the final
+    /// `subagent-transcripts` leaf itself. Frozen at construction.
+    archive_directory: PathBuf,
+    /// Canonical spelling of the persisted state file (best effort), frozen at
+    /// construction alongside the archive spelling.
+    state_file_canonical: PathBuf,
     owner_session_id: String,
+    /// Raw deny-list covering the archive directory AND the persisted state
+    /// file as subtree rules. Subtree matching is component-wise and matches
+    /// the rule root itself, so the state file's exact path is protected while
+    /// ordinary state siblings remain readable.
     raw_paths: crate::sandbox::read_guard::ReadDenylist,
 }
 
@@ -9337,20 +9378,89 @@ impl PartialEq for ProtectedTranscripts {
 
 impl ProtectedTranscripts {
     pub(crate) fn new(state_root: PathBuf, owner_session_id: String) -> Self {
-        let state_directory = crate::sandbox::read_guard::canonicalize_for_check(
+        let state_root = normalize_subagent_workspace(
+            &crate::sandbox::read_guard::expand_home_prefix(state_root),
+        );
+        let state_directory_literal = crate::sandbox::read_guard::normalize_lexically_for_check(
             &subagent_state_directory(&state_root),
         );
+        let state_directory =
+            crate::sandbox::read_guard::canonicalize_for_check(&state_directory_literal);
+        let archive_literal = subagent_transcript_directory(&state_root);
+        let archive_directory =
+            crate::sandbox::read_guard::canonicalize_for_check(&archive_literal);
+        let state_file_literal = subagent_state_directory(&state_root).join(SUBAGENT_STATE_FILE);
+        let state_file_canonical =
+            crate::sandbox::read_guard::canonicalize_for_check(&state_file_literal);
         let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(
             false,
-            &[subagent_transcript_directory(&state_root)],
+            &[archive_literal, state_file_literal],
             &[],
         );
         Self {
             state_root,
+            state_directory_literal,
             state_directory,
+            archive_directory,
+            state_file_canonical,
             owner_session_id,
             raw_paths,
         }
+    }
+
+    fn archive_literal(&self) -> PathBuf {
+        subagent_transcript_directory(&self.state_root)
+    }
+
+    fn state_file_literal(&self) -> PathBuf {
+        subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_FILE)
+    }
+
+    /// Literal and canonical spellings of every protected path (the archive
+    /// directory and the persisted state file), deduplicated in that order.
+    fn protected_path_spellings(&self) -> Vec<PathBuf> {
+        let mut spellings = Vec::new();
+        for path in [
+            self.archive_literal(),
+            self.archive_directory.clone(),
+            self.state_file_literal(),
+            self.state_file_canonical.clone(),
+        ] {
+            if !spellings.contains(&path) {
+                spellings.push(path);
+            }
+        }
+        spellings
+    }
+
+    /// Create the transcript archive directory eagerly so OS-level sandbox
+    /// wrappers can resolve a deny path for it before the first transcript is
+    /// written. An existing symlink or directory at the leaf is left in place
+    /// (an existing symlink is never followed or re-permissioned through); on
+    /// Unix a real archive directory is kept private (`0700`).
+    pub(crate) fn ensure_archive_directory(&self) -> std::io::Result<()> {
+        let archive = self.archive_literal();
+        match fs::symlink_metadata(&archive) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
+            Ok(metadata) if metadata.is_dir() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        fs::create_dir_all(&archive)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn protects(&self, path: &Path) -> bool {
@@ -9365,30 +9475,44 @@ impl ProtectedTranscripts {
     /// admitted; their porcelain output still filters out archive entries
     /// (`filter_git_status_output`) because a tracked sibling under
     /// `.codewhale/state/` can make a root-scoped status print the archive
-    /// directory name. Both sides are canonicalized (best effort) so a
-    /// symlinked/non-normalized state root still matches the resolved working
-    /// directory a resolver passes.
+    /// directory name. Both the lexical spelling (so `./nope/../.codewhale/
+    /// state` reaches the state directory even when nothing exists on disk)
+    /// and the canonicalized spelling (so a symlinked state root matches the
+    /// resolved working directory a resolver passes) are checked against both
+    /// the literal and canonical state directory spellings, case-folded on
+    /// macOS/Windows.
     pub(crate) fn scoped_status_reveals_transcripts(&self, dir: &Path) -> bool {
-        let dir = crate::sandbox::read_guard::canonicalize_for_check(dir);
-        dir.starts_with(&self.state_directory)
+        let lexical = crate::sandbox::read_guard::normalize_lexically_for_check(dir);
+        let canonical = crate::sandbox::read_guard::canonicalize_for_check(dir);
+        [lexical, canonical].into_iter().any(|candidate| {
+            crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.state_directory_literal,
+            ) || crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.state_directory,
+            )
+        })
     }
 
     /// Filter `git status --porcelain` lines whose path field is at or within
-    /// the protected transcript archive. `repo_root` is the repository top
-    /// level that porcelain paths are relative to. Handles the `XY path`
-    /// format (including collapsed untracked directory entries such as
+    /// the protected transcript archive or names the persisted state file.
+    /// `repo_root` is the repository top level that porcelain paths are
+    /// relative to. Handles the `XY path` format (including collapsed
+    /// untracked directory entries such as
     /// `?? .codewhale/state/subagent-transcripts/`) and rename/copy lines
-    /// (`R  old -> new`), dropping the line when either side names the
-    /// protected subtree. Quoted paths are decoded before matching.
+    /// (`R  old -> new`), dropping the line when either side names a protected
+    /// path. Quoted paths are decoded before matching.
     /// Returns `None` (fail closed) when the archive overlaps `repo_root` but
-    /// no repo-relative prefix could be computed; `Some(output)` unchanged is
-    /// only returned when the archive lies entirely outside the repository.
+    /// no repo-relative prefix could be computed (including a non-UTF8
+    /// relative path component); `Some(output)` unchanged is only returned
+    /// when every protected path lies entirely outside the repository.
     pub(crate) fn filter_git_status_output(
         &self,
         output: &str,
         repo_root: &Path,
     ) -> Option<String> {
-        let prefixes = self.archive_prefixes_relative_to(repo_root);
+        let prefixes = self.archive_prefixes_relative_to(repo_root)?;
         if prefixes.is_empty() {
             return self
                 .archive_is_outside_repo(repo_root)
@@ -9403,35 +9527,60 @@ impl ProtectedTranscripts {
         Some(filtered)
     }
 
+    /// True only when every protected spelling (archive directory and state
+    /// file, literal and canonical) is disjoint from the repository's literal
+    /// and canonical spellings in both directions, and `repo_root` itself is
+    /// not protected. Case-folded on macOS/Windows so a case-only mismatch
+    /// fails closed.
     pub(crate) fn archive_is_outside_repo(&self, repo_root: &Path) -> bool {
         let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
-        let archive_canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
-        let archive_literal = subagent_transcript_directory(&self.state_root);
-        [archive_canonical.as_path(), archive_literal.as_path()]
-            .into_iter()
-            .all(|archive| !archive.starts_with(repo_root) && !archive.starts_with(&repo_canonical))
-            && !self.protects(repo_root)
+        let repo_literal = crate::sandbox::read_guard::normalize_lexically_for_check(repo_root);
+        let repo_spellings = [repo_literal.as_path(), repo_canonical.as_path()];
+        let overlaps = self.protected_path_spellings().iter().any(|protected| {
+            repo_spellings.iter().copied().any(|repo| {
+                crate::sandbox::read_guard::path_is_within_for_check(protected, repo)
+                    || crate::sandbox::read_guard::path_is_within_for_check(repo, protected)
+            })
+        });
+        !overlaps && !self.protects(repo_root)
     }
 
-    pub(crate) fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Vec<String> {
+    /// Repo-relative slash-separated prefixes for every protected spelling
+    /// (archive directory and state file, literal and canonical) that lies
+    /// within `repo_root`, deduplicated. Stripping is component-wise and
+    /// case-folded on macOS/Windows. Returns `Some(vec![])` when no protected
+    /// path lies under the repository and `None` (fail closed) when an
+    /// overlapping pair's relative path contains a non-UTF8 component.
+    pub(crate) fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Option<Vec<String>> {
         let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
-        let archive_canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
-        let archive_literal = subagent_transcript_directory(&self.state_root);
+        let repo_literal = crate::sandbox::read_guard::normalize_lexically_for_check(repo_root);
+        let repo_spellings = [repo_literal.as_path(), repo_canonical.as_path()];
         let mut prefixes = Vec::new();
-        for (archive, repo) in [
-            (archive_canonical.as_path(), repo_canonical.as_path()),
-            (archive_literal.as_path(), repo_root),
-            (archive_canonical.as_path(), repo_root),
-            (archive_literal.as_path(), repo_canonical.as_path()),
-        ] {
-            if let Ok(rel) = archive.strip_prefix(repo) {
-                let rel = slash_separated_relative(rel);
-                if !prefixes.contains(&rel) {
-                    prefixes.push(rel);
+        for protected in self.protected_path_spellings() {
+            for &repo in &repo_spellings {
+                let Some(components) =
+                    crate::sandbox::read_guard::path_strip_prefix_folded(&protected, repo)
+                else {
+                    continue;
+                };
+                let mut relative = String::new();
+                for (index, component) in components.iter().enumerate() {
+                    let Some(part) = component.to_str() else {
+                        // An overlapping protected path with a non-UTF8
+                        // component cannot be expressed as a porcelain prefix.
+                        return None;
+                    };
+                    if index > 0 {
+                        relative.push('/');
+                    }
+                    relative.push_str(part);
+                }
+                if !prefixes.contains(&relative) {
+                    prefixes.push(relative);
                 }
             }
         }
-        prefixes
+        Some(prefixes)
     }
 
     /// Protection check using a canonical target already resolved for this
@@ -9448,29 +9597,13 @@ impl ProtectedTranscripts {
         &self.raw_paths
     }
 
-    /// Filesystem spellings of the protected archive subtree for process-level
-    /// read denial (the engine unions these into the shell sandbox's denied
-    /// read paths): the literal state-root spelling and the canonical one,
-    /// deduplicated.
+    /// Filesystem spellings of the protected archive subtree and persisted
+    /// state file for process-level read denial (the engine unions these into
+    /// the shell sandbox's denied read paths): literal and canonical spellings
+    /// of both, deduplicated in archive-then-state-file order.
     pub(crate) fn read_guard_paths(&self) -> Vec<PathBuf> {
-        let literal = subagent_transcript_directory(&self.state_root);
-        let canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
-        if literal == canonical {
-            vec![literal]
-        } else {
-            vec![literal, canonical]
-        }
+        self.protected_path_spellings()
     }
-}
-
-fn slash_separated_relative(path: &Path) -> String {
-    path.components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 fn status_line_touches_protected_archive(line: &str, prefixes: &[String]) -> bool {
@@ -9486,30 +9619,49 @@ fn status_line_touches_protected_archive(line: &str, prefixes: &[String]) -> boo
     let Some(field) = line.get(3..) else {
         return false;
     };
-    // git does not C-quote spaces, so a rename whose old name contains a
-    // literal ` -> ` splits at the first arrow and the protected new side
-    // loses its prefix anchoring; matching the raw field as a substring
-    // fails closed (over-dropping a contrived rename status line is
-    // acceptable; ordinary non-rename lines are unaffected).
     let is_rename_copy =
         bytes[0] == b'R' || bytes[0] == b'C' || bytes[1] == b'R' || bytes[1] == b'C';
-    status_field_paths(field)
-        .into_iter()
-        .map(decode_git_status_path)
+    let paths = if is_rename_copy {
+        status_field_paths(field)
+            .into_iter()
+            .map(decode_git_status_path)
+            .collect::<Vec<_>>()
+    } else {
+        // Only rename/copy rows carry an old -> new separator. Splitting an
+        // ordinary row would corrupt a path whose ancestor directory name
+        // contains a literal ` -> `.
+        vec![decode_git_status_path(field)]
+    };
+    paths
+        .iter()
         .any(|path| {
             prefixes
                 .iter()
-                .any(|prefix| status_path_is_protected(&path, prefix))
+                .any(|prefix| status_path_is_protected(path, prefix))
         })
+        // git C-quotes paths containing spaces, so an unquoted rename field
+        // with a literal ` -> ` in a name should not normally occur; this raw
+        // substring fallback is defensive for such arrow-like rename fields
+        // and fails closed (over-dropping a contrived rename status line is
+        // acceptable; ordinary non-rename lines are unaffected).
         || (is_rename_copy
             && prefixes
                 .iter()
-                .any(|prefix| field.contains(prefix.as_str())))
+                .any(|prefix| status_field_contains_protected(field, prefix)))
 }
 
-/// Split the path field of a porcelain v1 status line into its path(s): one
-/// for ordinary entries, `old` and `new` for rename/copy entries separated by
-/// an unquoted ` -> `.
+fn status_field_contains_protected(field: &str, prefix: &str) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        field
+            .to_lowercase()
+            .contains(&crate::sandbox::read_guard::fold_case_for_check(prefix))
+    } else {
+        field.contains(prefix)
+    }
+}
+
+/// Split the path field of a rename/copy porcelain v1 status line into its
+/// `old` and `new` paths separated by an unquoted ` -> `.
 fn status_field_paths(field: &str) -> Vec<&str> {
     let mut in_quotes = false;
     let mut escaped = false;
@@ -9625,10 +9777,20 @@ fn status_path_is_protected(path: &str, archive_relative: &str) -> bool {
         return true;
     }
     let path = path.trim_end_matches('/');
-    path == archive_relative
-        || path
-            .strip_prefix(archive_relative)
-            .is_some_and(|rest| rest.starts_with('/'))
+    let matches = |path: &str, archive_relative: &str| {
+        path == archive_relative
+            || path
+                .strip_prefix(archive_relative)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        matches(
+            &crate::sandbox::read_guard::fold_case_for_check(path),
+            &crate::sandbox::read_guard::fold_case_for_check(archive_relative),
+        )
+    } else {
+        matches(path, archive_relative)
+    }
 }
 
 fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts> {
