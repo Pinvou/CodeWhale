@@ -7,16 +7,20 @@
 //! and the hook both migrated from, later folded into the ruleset) with live
 //! drift between the surviving two. Its generic entries live here once as a
 //! snapshot; `crates/tui/src/sandbox/read_guard.rs` consumes the generic
-//! directory, file, and absolute-prefix constants for its built-in defaults
-//! and consumes the shared containment parser through [`parse_containment_path`]
-//! and [`ParsedPath::contains`]. `builtin_safety_ruleset` remains opt-in and
-//! has no in-tree installer, so full embedder adoption is still consumer-side.
+//! directory, file, tail, and absolute-prefix constants for its built-in
+//! defaults and consumes the shared containment parser through
+//! [`parse_containment_path`] and [`ParsedPath::contains`]. The component
+//! face ([`SENSITIVE_COMPONENT_NAMES`]) and `has_sensitive_component` remain
+//! exec-token-channel/embedder API: the read guard matches whole subtrees,
+//! not components, and does not install component-anywhere faces.
+//! `builtin_safety_ruleset` remains opt-in and has no in-tree installer, so
+//! full embedder adoption is still consumer-side.
 //!
 //! Scope: these are the generic POSIX-path faces of those inventories, not
 //! every sensitive-path list in the tree and not application-specific stores.
 //! Embedders own entries such as their own credential directories.
 //! `read_guard` also keeps its extra defaults — home-rooted generic faces not
-//! expressed by the directory/file/absolute-prefix constants, plus
+//! expressed by the directory/file/tail/absolute-prefix constants, plus
 //! sandbox-specific stores such as macOS keychains and browser profiles — and
 //! excludes `/proc/` and `/sys/` from its OS-workspace masks. That
 //! containment parser is a deliberate fork of
@@ -25,6 +29,11 @@
 //! backslash to a separator, and treats an unmatched spelling as a plain
 //! non-match, while containment needs verbatim/UNC/volume awareness,
 //! non-Unicode components, and a fail-closed `Err` on ambiguous spellings.
+//! The two channels also fold differently: the rule channel folds ASCII-only
+//! (`to_ascii_lowercase`), while containment applies the platform fold table
+//! documented on [`ParsedPath::contains`] (U+017F/U+0131/U+03C2/U+00B5 plus
+//! full `to_lowercase`); non-ASCII spellings therefore compare differently
+//! across the channels on a case-insensitive host.
 //! Containment also does not trim surrounding whitespace, and Windows-shaped
 //! spellings are parsed under Windows rules on every host (so a Unix relative
 //! filename shaped like `C:foo` or starting `\\` is treated as a Windows path
@@ -323,7 +332,11 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
     "/etc/security/opasswd",
     // Auth logs: the base spelling from the source inventories plus the
     // primary Debian/Ubuntu rotation target; higher rotations (`auth.log.N`)
-    // remain enumeration on the token channel.
+    // remain enumeration — on the token channel because the spelling is a
+    // different token, and on a subtree consumer like `read_guard` because
+    // component-boundary containment of `/var/log/auth` does not cover
+    // `auth.log.1` either. The same enumeration limit applies to the
+    // `.old`/`.pacnew`-style backup families of the other entries.
     "/var/log/auth",
     "/var/log/auth.log",
     // Virtual filesystems exposing process env and kernel state; never a workspace.
@@ -403,11 +416,13 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// On Windows, a drive-rooted rule also does not see alternate-volume
 /// spellings of the same files: an admin-share or mapped-drive alias
 /// (`\\localhost\c$\Users\u\...`, `\\?\UNC\localhost\c$\...`,
-/// or a `subst`/mapped drive letter for `C:`) parses to a different root
-/// (`unc:localhost/c$`, `z:`), so containment never matches while the OS
-/// opens the same file. Keep rule roots and candidate roots on the same
-/// volume — canonicalizing both sides yields the on-disk spelling — and
-/// treat alias roots as their own family when authoring deny roots.
+/// a `subst`/mapped drive letter for `C:`, or a volume-GUID spelling
+/// `\\?\Volume{guid}\...` of a drive-lettered volume) parses to a different
+/// root (`unc:localhost/c$`, `z:`, `vol:{guid}`), so containment never
+/// matches while the OS opens the same file. Keep rule roots and candidate
+/// roots on the same volume — canonicalizing both sides yields the on-disk
+/// spelling — and treat alias roots as their own family when authoring deny
+/// roots.
 ///
 /// Parsing is the cost of every comparison here, so a caller that holds fixed
 /// roots and many candidates (a deny list, an ingest gate) should parse the
@@ -1056,8 +1071,8 @@ fn bytes_have_windows_shape(bytes: &[u8]) -> bool {
 /// rooted shape is ambiguous, not representable. The rooted shape covers both
 /// separators the parser treats as roots (`\x` and `/x`, so also the padded
 /// forward-slash forms ` /etc/shadow` and ` //server/share`) — a padded
-/// spelling must not slip past the class its unpadded twin belongs to
-/// (review round 6). Other whitespace kinds (`\n`, `\v`, NBSP, …) are NOT
+/// spelling must not slip past the class its unpadded twin belongs to.
+/// Other whitespace kinds (`\n`, `\v`, NBSP, …) are NOT
 /// trimmed here: no source reports them skipped, and both comparison
 /// channels treat them as ordinary name bytes. An ordinary native relative
 /// name (`" notes.md"`, no Windows shape after the blanks) is unaffected.
@@ -1189,7 +1204,8 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// Holds configuration, not credentials, and ordinary builds and tests read
 /// it constantly — the same rationale for which the read deny-list keeps
 /// `~/.gitconfig` readable. The credential-bearing git stores
-/// (`.git-credentials`, `.gitcookies`) are separate entries and stay denied.
+/// (`.git-credentials`, `.gitcookies`, and the tail face
+/// `~/.config/git/credentials`) are separate entries and stay denied.
 /// The inventory itself remains a faithful snapshot; policy carve-outs live
 /// at their consumers (`read_guard` skips entries the same way).
 const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
@@ -1254,10 +1270,17 @@ const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]]
 /// but deliberately leaves `$VAR` literal, so the indirection ships and the
 /// shell resolves it); command-side glob expansion (`cat /etc/shado[w]` — a
 /// real shell glob-resolves before exec, the matcher does not);
+/// brace expansion (`cat /etc/{shadow,gshadow}` — expanded by the shell
+/// before exec, never by the expander, so the literal braced token is what
+/// matches — same class as globs);
+/// substitution-spliced fragments (a substitution whose output is a path
+/// piece between literals, `cat $(echo /etc)/shadow` — the expander emits
+/// the flanking words as separate tokens so whitespace-valued results like
+/// `${IFS}` split correctly, but the spliced value itself needs evaluation);
 /// cwd-relative composition (`cd /etc && cat shadow`, `tar -C /etc -cf
 /// x.tar shadow` — no token ever names an inventory spelling); and aliased
-/// home spellings (`cat ~root/.bashrc` — its expansion is an inventory
-/// face, but no rule names the alias). Command-native reads with no path
+/// home spellings (`cat ~root/.bashrc`, and the `~+`/`~-` forms — their
+/// expansions are inventory faces, but no rule names the alias). Command-native reads with no path
 /// token at all (`getent shadow`) are outside a path inventory's scope
 /// entirely. The crate's path parsing folds the first family, so callers
 /// holding real paths via [`contains`] are covered; closing the rest on the
@@ -1507,10 +1530,9 @@ mod tests {
         // ReactOS classify the raw spelling), so a blank-padded Windows
         // spelling must not compare as an innocuous relative name while the
         // OS may open the padded-into Windows path. The trimmed shape is
-        // ambiguous, not representable — drive, UNC, and current-drive-rooted
-        // shapes alike (review round 4; rooted shape added in round 5;
-        // forward-slash rooted/UNC shapes added in round 6 — the parser
-        // treats a leading `/` as a root separator outside verbatim
+        // ambiguous, not representable — drive, drive-relative, UNC, and
+        // current-drive-rooted shapes alike, under both separators (the
+        // parser treats a leading `/` as a root separator outside verbatim
         // spellings, so the padded twins must fail closed too).
         for padded in [
             r" C:\keys\id_rsa",
@@ -1952,6 +1974,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn full_fold_residues_and_surrounding_whitespace_compare_distinct() {
+        // Compatibility spellings that fold to ASCII only via FULL case
+        // folding (ﬁ→fi, ß→ss) compare distinct under the platform fold
+        // table — a case-insensitive volume may equate them, which is why
+        // callers are told to canonicalize both sides; the comparison layer
+        // itself must not fold them.
+        assert_ne!(folded_string("\u{fb01}", true), "fi");
+        assert_ne!(folded_string("\u{00df}", true), "ss");
+        assert!(
+            !contains_with_case(
+                Path::new("C:/keys/\u{fb01}le"),
+                Path::new("C:/keys/file"),
+                true,
+            )
+            .unwrap()
+        );
+        // Containment does not trim surrounding whitespace (the rule channel
+        // does): a trailing-blank leaf is an ordinary name byte, not the
+        // unpadded spelling, in either direction.
+        assert!(
+            !contains_with_case(Path::new("/etc/shadow"), Path::new("/etc/shadow "), false)
+                .unwrap()
+        );
+        assert!(
+            !contains_with_case(Path::new("/etc/shadow "), Path::new("/etc/shadow"), false)
+                .unwrap()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_unicode_native_components_do_not_merge_through_lossy_folding() {
@@ -2120,6 +2172,13 @@ mod tests {
             "cat $\"/etc/shadow\"",
             "cat $'/etc/shad\\x6fw'",
             "cat $'\\x2fetc\\x2fshadow'",
+            // A backslash-newline inside quotes is a bash line continuation
+            // (the executed word is joined), and an unquoted `${IFS}` splits
+            // the word at exec time — both must leave a matchable path token.
+            "cat $\"/etc/shado\\\nw\"",
+            "cat \"/etc/shado\\\nw\"",
+            "cat${IFS}/etc/shadow",
+            "cat $(echo /etc/shadow)",
             // Deny matching must survive a benign leading segment.
             "ls && cat /etc/shadow",
         ] {

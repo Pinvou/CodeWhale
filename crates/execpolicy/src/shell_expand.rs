@@ -22,8 +22,14 @@
 //!
 //! What it does *not* do is evaluate anything: `$VAR` is left as literal text,
 //! and single-quoted text is never treated as code (`echo '` + "`" + `rm -rf /`" +
-//! "`" + `'` really does just print). Fidelity to shell semantics is the point in
-//! both directions.
+//! "`" + `'` really does just print). What it *does* model is where the shell
+//! breaks words around substitutions: an unquoted substitution's result
+//! undergoes word splitting, so the literals flanking `${…}`/`$(…)`/backtick
+//! forms are emitted as separate words instead of gluing into one token. The
+//! residual gap needs value evaluation and stays a documented limit: a
+//! substitution whose output is a path *fragment* spliced between literals
+//! (`cat $(echo /etc)/shadow`) emits the tail fragment alone. Fidelity to
+//! shell semantics is the point in both directions.
 
 use std::collections::HashSet;
 
@@ -145,10 +151,23 @@ impl Expander {
                     i += 1;
                     while i < n && chars[i] != '"' {
                         match chars[i] {
+                            // A backslash-newline is a line continuation even
+                            // inside double quotes (bash drops both), so it
+                            // must not leave a literal newline behind: that
+                            // would split the word downstream where the shell
+                            // executes one joined word.
+                            '\\' if i + 1 < n && chars[i + 1] == '\n' => {
+                                i += 2;
+                            }
                             '\\' if i + 1 < n => {
                                 word.push(chars[i + 1]);
                                 i += 2;
                             }
+                            // Substitutions inside quotes contribute no text
+                            // of their own, but the quoted word does NOT
+                            // split: bash embeds the expansion into the same
+                            // word, so the surrounding literals stay merged
+                            // here (unlike the unquoted arms below).
                             '`' => {
                                 let (inner, next) = read_backtick(&chars, i);
                                 nested.push(inner);
@@ -194,20 +213,32 @@ impl Expander {
                 }
                 // Command substitution, both spellings. The body is a command
                 // line in its own right; the substitution contributes no text
-                // to the enclosing word (we do not evaluate output).
+                // to the enclosing word (we do not evaluate output). An
+                // UNQUOTED expansion result undergoes word splitting in the
+                // shell, so the literals around it are emitted as separate
+                // words — the conservative reading that keeps the classic
+                // `cat${IFS}/etc/shadow` splice from gluing into one token
+                // the deny scan never sees. The residual gap (a substitution
+                // whose output is a path *fragment* spliced between
+                // literals, e.g. `cat $(echo /etc)/shadow`) needs value
+                // evaluation and stays a disclosed limit.
                 '`' => {
+                    flush_word(&mut words, &mut word, &mut started);
                     let (inner, next) = read_backtick(&chars, i);
                     nested.push(inner);
                     i = next;
                 }
                 '$' if i + 1 < n && chars[i + 1] == '(' => {
+                    flush_word(&mut words, &mut word, &mut started);
                     let (inner, next) = read_delimited(&chars, i + 1, '(', ')');
                     nested.push(inner);
                     i = next;
                 }
                 // `${…}` is an expansion, not a command — but it can *contain*
-                // one (`${x:-$(rm -rf /)}`), so the body is rescanned.
+                // one (`${x:-$(rm -rf /)}`), so the body is rescanned. Word
+                // splitting applies to it like any unquoted expansion.
                 '$' if i + 1 < n && chars[i + 1] == '{' => {
+                    flush_word(&mut words, &mut word, &mut started);
                     let (inner, next) = read_delimited(&chars, i + 1, '{', '}');
                     nested.push(inner);
                     i = next;
@@ -304,11 +335,15 @@ fn end_command(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>) {
     }
 }
 
-/// Decode one ANSI-C escape (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn`, or a
-/// single-character escape) starting at the backslash index, appending the
-/// decoded character to `word` and returning the index just past the escape.
-/// Unrecognized escapes keep the escaped character so a path spelling is not
-/// shortened past what a shell would pass to exec.
+/// Decode one ANSI-C escape (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn`, `\cX`,
+/// or a single-character escape) starting at the backslash index, appending
+/// the decoded character to `word` and returning the index just past the
+/// escape. Unrecognized escapes keep the backslash the way bash does
+/// (`$'\q'` hands `\q` to exec), so a spelling is never shortened past what
+/// the shell would pass along; the dropped-backslash form would only ever
+/// have manufactured a token that matches a deny rule more often (a
+/// safe-direction over-block), but fidelity here keeps the emitted candidates
+/// equal to the executed argv.
 fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize {
     let n = chars.len();
     if start + 1 >= n {
@@ -352,6 +387,29 @@ fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize 
             word.push(kind);
             start + 2
         }
+        'c' => {
+            // `\cX` is the control character `X & 0x1f` (bash also maps
+            // `\c?` to DEL); anything else keeps the backslash. A control
+            // character can never equal an inventory name component, so a
+            // miss here is inert — this arm exists for spelling fidelity.
+            if start + 2 < n {
+                let target = chars[start + 2];
+                let control = match target {
+                    '?' => char::from_u32(0x7f),
+                    ch if ch.is_ascii_alphabetic() => {
+                        char::from_u32((ch.to_ascii_uppercase() as u32) & 0x1f)
+                    }
+                    _ => None,
+                };
+                if let Some(decoded) = control {
+                    word.push(decoded);
+                    return start + 3;
+                }
+            }
+            word.push('\\');
+            word.push('c');
+            start + 2
+        }
         'x' | 'u' | 'U' => {
             let max_digits = match kind {
                 'x' => 2,
@@ -370,6 +428,8 @@ fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize 
                 digits += 1;
             }
             if digits == 0 {
+                // No valid hex digit: bash keeps the escape verbatim.
+                word.push('\\');
                 word.push(kind);
             } else if let Some(decoded) = char::from_u32(value) {
                 word.push(decoded);
@@ -391,11 +451,15 @@ fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize 
                 digits += 1;
             }
             if let Some(decoded) = char::from_u32(value) {
+                // bash truncates the word at a `\0`-family NUL rather than
+                // embedding it; the embedded NUL is inert here (no inventory
+                // name contains one, and the token simply never matches).
                 word.push(decoded);
             }
             index
         }
         other => {
+            word.push('\\');
             word.push(other);
             start + 2
         }
@@ -710,6 +774,68 @@ mod tests {
         assert!(contains("cat $'/etc/shad\\x6fw'", "cat /etc/shadow"));
         assert!(contains("cat $'\\x2fetc\\x2fshadow'", "cat /etc/shadow"));
         assert!(contains("cat $'/etc/\\163hadow'", "cat /etc/shadow"));
+    }
+
+    #[test]
+    fn backslash_newline_inside_double_quotes_is_a_continuation() {
+        // bash drops `\`+newline inside double quotes (and `$"…"`), so the
+        // executed word is joined; the expander must not leave a literal
+        // newline behind that would split the token downstream.
+        assert!(contains("cat \"/etc/shado\\\nw\"", "cat /etc/shadow"));
+        assert!(contains("cat $\"/etc/shado\\\nw\"", "cat /etc/shadow"));
+    }
+
+    #[test]
+    fn ansi_c_quoting_keeps_unknown_escapes_verbatim_like_bash() {
+        // bash keeps `\`+newline (no continuation semantics) and unknown
+        // escapes verbatim inside $'…'; the emitted word must equal the
+        // executed argv rather than a shortened spelling.
+        assert!(contains("cat $'/etc/shado\\\nw'", "cat /etc/shado\\\nw"));
+        assert!(contains("cat $'/etc/shado\\qw'", "cat /etc/shado\\qw"));
+    }
+
+    #[test]
+    fn ansi_c_control_escapes_decode_like_bash() {
+        fn decoded(input: &str) -> String {
+            let chars: Vec<char> = input.chars().collect();
+            let mut word = String::new();
+            let mut index = 0usize;
+            while index < chars.len() {
+                if chars[index] == '\\' {
+                    index = push_ansi_c_escape(&chars, index, &mut word);
+                } else {
+                    word.push(chars[index]);
+                    index += 1;
+                }
+            }
+            word
+        }
+        assert_eq!(decoded("a\\cAb"), "a\u{01}b");
+        assert_eq!(decoded("\\cz"), "\u{1a}");
+        assert_eq!(decoded("\\c?"), "\u{7f}");
+        // Unknown \c targets and zero-digit hex/u forms keep the backslash.
+        assert_eq!(decoded("\\c1"), "\\c1");
+        assert_eq!(decoded("\\q"), "\\q");
+        assert_eq!(decoded("\\xq"), "\\xq");
+        assert_eq!(decoded("\\uQ"), "\\uQ");
+        // Known numeric forms still decode.
+        assert_eq!(decoded("\\x41"), "A");
+        assert_eq!(decoded("\\u0041"), "A");
+        assert_eq!(decoded("\\U00000041"), "A");
+    }
+
+    #[test]
+    fn unquoted_substitution_boundaries_split_the_word_like_word_splitting() {
+        // An unquoted `${IFS}` (default value: whitespace) makes bash execute
+        // `cat /etc/shadow` as two words; the expander must emit the split
+        // shape so the deny scan sees the path token, not the glued one.
+        assert!(contains("cat${IFS}/etc/shadow", "cat /etc/shadow"));
+        assert!(contains("cat ${IFS}/etc/shadow", "cat /etc/shadow"));
+        assert!(contains("cat${x}/etc/shadow", "cat /etc/shadow"));
+        // The split emission is an over-approximation for a glue-valued
+        // expansion (empty `${x}` glues in bash); over-emission is inert for
+        // deny matching, under-emission is a bypass.
+        assert!(contains("echo a${x}b", "echo a b"));
     }
 
     #[test]

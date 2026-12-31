@@ -39,9 +39,19 @@
 //! - **Windows alternate-volume spellings.** A home rule rooted at `C:\…` does
 //!   not match the same file via an admin-share, UNC, or mapped-drive alias
 //!   (`\\localhost\c$\Users\…`, `\\?\UNC\localhost\c$\…`, a `subst`/mapped
-//!   drive letter): the alias parses to a different root, so containment never
-//!   matches while the OS opens the same file. Pre-existing, and shared with
-//!   the containment parser's documented lexical limits.
+//!   drive letter, or a `\\?\Volume{guid}\…` volume-GUID spelling of a
+//!   drive-lettered volume): the alias parses to a different root, so
+//!   containment never matches while the OS opens the same file.
+//!   Pre-existing, and shared with the containment parser's documented
+//!   lexical limits.
+//! - **A check-then-open race.** The tool layer checks the requested and
+//!   resolved paths and then opens with plain `std::fs::File::open`; a local
+//!   writer swapping a workspace symlink between the check and the open can
+//!   point the open at a denied file. Closing it needs an open that refuses
+//!   to follow the final symlink (`O_NOFOLLOW` — which the truncate tool
+//!   already uses) or a post-open re-verification of what was actually
+//!   opened. The window is microseconds, but it is a real face of
+//!   check-then-open designs and is disclosed here for completeness.
 //!
 //! Treat it as a seatbelt, and keep the real controls (least-privilege
 //! credentials, short-lived tokens, approval prompts) doing the real work.
@@ -98,7 +108,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 #[cfg(not(windows))]
 use codewhale_execpolicy::sensitive_paths::SENSITIVE_ABSOLUTE_PREFIXES;
 use codewhale_execpolicy::sensitive_paths::{
-    ParsedPath, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES, parse_containment_path,
+    ParsedPath, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES, SENSITIVE_PATH_TAILS,
+    parse_containment_path,
 };
 
 /// Why a read was refused, so callers can render one clear message.
@@ -591,9 +602,9 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
     };
     let h = |rel: &str| home.join(rel);
 
-    // The generic directory/file inventory is the single source for the shared
-    // home faces; home-rooted generic extras not expressed by those constants
-    // and read-guard-specific credential stores are appended below.
+    // The generic directory/file/tail inventory is the single source for the
+    // shared home faces; home-rooted generic extras not expressed by those
+    // constants and read-guard-specific credential stores are appended below.
     let mut out = Vec::new();
     for dir in SENSITIVE_DIRECTORY_NAMES {
         // read_guard deliberately denies only `~/.docker/config.json`, not
@@ -611,6 +622,30 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
         }
         out.push((h(file), shared_home_label(file)));
     }
+    for tail in SENSITIVE_PATH_TAILS {
+        // The keep-readable configuration carve-out mirrors
+        // `RULESET_KEEP_READABLE_TAILS` in the ruleset builder: git reads its
+        // config constantly, and this is configuration, not credentials.
+        if *tail == [".config", "git", "config"] {
+            continue;
+        }
+        let rel = tail.join("/");
+        // A tail already covered by an installed directory/file face (e.g.
+        // `.config/google-chrome/Local State` under the chrome directory
+        // rule) does not need its own rule; the first matching default wins
+        // attribution either way.
+        let covered_by_face = SENSITIVE_DIRECTORY_NAMES
+            .iter()
+            .filter(|dir| **dir != ".docker")
+            .any(|dir| {
+                rel.len() > dir.len() && rel.starts_with(dir) && rel[dir.len()..].starts_with('/')
+            })
+            || SENSITIVE_FILE_NAMES.contains(&rel.as_str());
+        if covered_by_face {
+            continue;
+        }
+        out.push((h(&rel), shared_home_label(&rel)));
+    }
 
     out.extend([
         // --- Cloud provider credentials (read-guard extras) ---
@@ -624,10 +659,6 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
         (
             h(".wrangler/config"),
             "Cloudflare credentials (~/.wrangler/config)",
-        ),
-        (
-            h(".config/gh/hosts.yml"),
-            "GitHub CLI tokens (~/.config/gh/hosts.yml)",
         ),
         (
             h(".config/glab-cli"),
@@ -648,10 +679,6 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
         (
             h(".m2/settings-security.xml"),
             "Maven master password (~/.m2)",
-        ),
-        (
-            h(".gradle/gradle.properties"),
-            "Gradle credentials (~/.gradle/gradle.properties)",
         ),
         // --- Codewhale's own credential stores ---
         // Duplicated with `tools::file::is_codewhale_credential_path` on
@@ -736,7 +763,6 @@ fn shared_home_label(rel: &str) -> &'static str {
         ".config/gcloud" => "Google Cloud credentials (~/.config/gcloud)",
         "gcloud" => "Google Cloud credentials (~/gcloud)",
         ".azure" => "Azure credentials (~/.azure)",
-        ".docker" => "Docker credentials (~/.docker)",
         ".kube" => "Kubernetes credentials (~/.kube)",
         ".config/google-chrome" => "Chrome profile (~/.config/google-chrome)",
         ".mozilla/firefox" => "Firefox profile (~/.mozilla/firefox)",
@@ -753,6 +779,19 @@ fn shared_home_label(rel: &str) -> &'static str {
         ".envrc" => "direnv credentials (~/.envrc)",
         ".pgpass" => "PostgreSQL password file (~/.pgpass)",
         ".npmrc" => "npm auth tokens (~/.npmrc)",
+        // Inventory tail faces installed by `default_denied_subtrees_for_home`
+        // (the bare `.docker` directory deliberately has no entry: only
+        // `~/.docker/config.json` is denied, and the derivation skips the
+        // directory before labeling).
+        ".config/gh/hosts.yml" => "GitHub CLI tokens (~/.config/gh/hosts.yml)",
+        ".gradle/gradle.properties" => "Gradle credentials (~/.gradle/gradle.properties)",
+        ".config/sops/age/keys.txt" => "SOPS age private key (~/.config/sops/age)",
+        ".m2/settings.xml" => "Maven settings credentials (~/.m2/settings.xml)",
+        ".config/git/credentials" => "stored git credentials (~/.config/git/credentials)",
+        ".config/containers/auth.json" => {
+            "container registry auth (~/.config/containers/auth.json)"
+        }
+        ".android/debug.keystore" => "Android debug keystore (~/.android/debug.keystore)",
         ".docker/config.json" => "Docker registry auth (~/.docker/config.json)",
         _ => "sensitive credential path",
     }
@@ -956,12 +995,15 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 }
 
 /// Case-fold when — and only when — the platform's default filesystem is
-/// case-insensitive (the same platform set execpolicy's private
-/// `platform_paths_are_case_insensitive` selects; keep the two in step).
-/// Folding on Linux would deny `~/.SSH` on a system where
-/// that is a genuinely different directory.
+/// case-insensitive, keyed off the shared execpolicy predicate so the two
+/// crates cannot drift apart. Folding on Linux would deny `~/.SSH` on a
+/// system where that is a genuinely different directory. Note this fold is
+/// deliberately plain `to_lowercase()`: the containment parser's richer
+/// fold table (compat folds for U+017F/U+0131/U+03C2/U+00B5) is applied on
+/// the parsed side, so this channel is stricter-than-inventory for ſ-style
+/// names — see the divergence note in the execpolicy module header.
 fn fold_case_str(text: &str) -> String {
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
+    if codewhale_execpolicy::platform_paths_are_case_insensitive() {
         text.to_lowercase()
     } else {
         text.to_string()
@@ -1025,6 +1067,15 @@ fn configured_root(raw: &Path) -> Option<PathBuf> {
 /// [`DenyRule::subtree`], `build`'s exempt loop, and both validators. An
 /// unparseable literal is not canonicalized: there is nothing representable
 /// to resolve for validation, and configuration validation rejects it first.
+///
+/// A rule configured against a *dangling* symlink alias (the alias itself
+/// missing or pointing at nothing) captures no resolved spelling: the
+/// best-effort walk bottoms out at the deepest existing ancestor and
+/// re-appends the literal remainder, which equals the installed spelling.
+/// When the target appears later, the literal candidate still matches only
+/// if its spelling matches — the alias-resolved face is picked up at the
+/// next list rebuild, the same rebuild-timing window the module doc
+/// discloses above.
 fn resolved_spelling(installed: &Path) -> Option<PathBuf> {
     if parse_containment_path(installed).is_err() {
         return None;
@@ -1058,7 +1109,7 @@ fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(),
 }
 
 /// Validate user-configured `sandbox_denied_read_paths` entries before the
-/// policy installs (review 6254878069).
+/// policy installs.
 ///
 /// A configured root the path comparison cannot represent — a Windows
 /// device-namespace path such as `\\.\PhysicalDrive0` or
@@ -1072,7 +1123,10 @@ fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(),
 /// The transform mirrors [`ReadDenylist::build`]'s extra-list loop (`~`
 /// expansion, lexical normalization, raw-empty entries skipped); relative
 /// entries resolve against the process cwd at validation and again at build,
-/// so absolute or `~` paths are recommended.
+/// so absolute or `~` paths are recommended. If the cwd changes between the
+/// two, an entry can install a spelling that fails to parse — the runtime
+/// backstop is fail-closed (such a rule denies as `Unverifiable` rather than
+/// silently passing reads).
 pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<(), String> {
     for raw in extra {
         let Some(path) = configured_root(raw) else {
@@ -1253,7 +1307,7 @@ mod tests {
     // Windows, a configured root the comparison cannot represent must be
     // refused at configuration time with the offending value named, because
     // once installed every ordinary read's comparison would err into a
-    // matching denial (review 6254878069). The hazard is Windows-native: the
+    // matching denial. The hazard is Windows-native: the
     // spelling stays verbatim only where the platform sees it as absolute.
     #[cfg(windows)]
     #[test]
@@ -1524,7 +1578,7 @@ mod tests {
     /// canonicalization verbatim — the raw-ancestor walk re-appends the `..`
     /// component — so the containment parser refuses it and the read is
     /// denied as `Unverifiable` instead of comparing a fabricated sibling of
-    /// the resolved ancestor (review round 5: the walk must collect the
+    /// the resolved ancestor (the walk must collect the
     /// suffix via `components()`, not `file_name()`, which returns `None`
     /// for a `..`-terminated path and would have allowed exactly this
     /// spelling as the fabricated `…/missing1/x`).
@@ -1968,15 +2022,16 @@ mod tests {
         }
     }
 
-    /// The home-rooted extras that ALSO exist as inventory component/tail
-    /// faces (`.config/gh/hosts.yml`, `.gradle/gradle.properties`, `_netrc`,
-    /// `.my.cnf`, `.pypirc`) are hand-maintained in both files on purpose:
-    /// the guard installs the `~/`-subtree face, the inventory carries the
-    /// component-anywhere/tail face for its own callers, and neither list can
-    /// derive the other (different match semantics). This pin fails when
-    /// either side is renamed or dropped without reconciling the other, so
-    /// the live drift this consolidation exists to close cannot silently
-    /// reopen between the two files.
+    /// The home-rooted extras that ALSO exist as inventory component faces
+    /// (`_netrc`, `.my.cnf`, `.pypirc`) are hand-maintained in both files on
+    /// purpose: the guard installs the `~/`-subtree face, the inventory
+    /// carries the component-anywhere face for its own callers, and neither
+    /// list can derive the other (different match semantics). This pin fails
+    /// when either side is renamed or dropped without reconciling the other,
+    /// so the live drift this consolidation exists to close cannot silently
+    /// reopen between the two files. The tail faces are NOT in this set:
+    /// they are derived in `default_denied_subtrees_for_home` and pinned by
+    /// [`sensitive_path_tails_install_as_home_defaults`].
     #[test]
     fn home_extras_with_inventory_counterparts_stay_in_sync() {
         let Some(home) = dirs::home_dir() else {
@@ -1984,8 +2039,6 @@ mod tests {
         };
         let defaults = default_denied_subtrees_for_home(Some(home));
         for (extra, face) in [
-            (".config/gh/hosts.yml", "tail"),
-            (".gradle/gradle.properties", "tail"),
             ("_netrc", "component"),
             (".my.cnf", "component"),
             (".pypirc", "component"),
@@ -2011,6 +2064,89 @@ mod tests {
                 "inventory {face} face for {extra:?} vanished; reconcile the read-guard extra"
             );
         }
+    }
+
+    /// Every shared tail face installs as a home-rooted default (so the
+    /// credential files the opt-in exec token channel denies are not
+    /// readable in-process), except the tails covered by an installed
+    /// directory/file face and the keep-readable `~/.config/git/config`
+    /// configuration carve-out. A tail that drifts out of the defaults —
+    /// the cross-channel gap the round-9 review flagged — fails here.
+    #[test]
+    fn sensitive_path_tails_install_as_home_defaults() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let defaults = default_denied_subtrees_for_home(Some(home.clone()));
+        for tail in codewhale_execpolicy::sensitive_paths::SENSITIVE_PATH_TAILS {
+            let rel = PathBuf::from(tail.join("/"));
+            let installed = defaults.iter().any(|(path, _)| path.ends_with(&rel));
+            if *tail == [".config", "git", "config"] {
+                assert!(
+                    !installed,
+                    "the ~/.config/git/config keep-readable carve-out must not install"
+                );
+                continue;
+            }
+            assert!(
+                installed,
+                "inventory tail {rel:?} is not denied by the read-guard defaults; \
+                 the exec token channel denies what the read guard must too"
+            );
+        }
+        // End-to-end on the files the round-9 review named: the SOPS age
+        // key, the Maven settings credentials, and the XDG git credential
+        // store are denied; the git *config* twin stays readable.
+        let list = ReadDenylist::build(true, &[], &[]);
+        for rel in [
+            ".config/sops/age/keys.txt",
+            ".m2/settings.xml",
+            ".config/git/credentials",
+            ".config/containers/auth.json",
+            ".android/debug.keystore",
+        ] {
+            list.check(&home.join(rel))
+                .unwrap_err_or_panic(&format!("~/{rel} should be denied by default"));
+        }
+        list.check(&home.join(".config/git/config"))
+            .expect("~/.config/git/config must stay readable (configuration carve-out)");
+    }
+
+    /// Negative pin for the exact-case arm of the fold predicate: where the
+    /// filesystem is case-sensitive, `.SSH` is a genuinely different
+    /// directory and must not fold into the `.ssh` default.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[test]
+    fn case_comparison_is_exact_where_the_filesystem_is() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let list = ReadDenylist::build(true, &[], &[]);
+        list.check(&home.join(".SSH/id_rsa"))
+            .expect("exact-case platforms must not fold .SSH into .ssh");
+    }
+
+    /// Composition pin for the build()-doc claim that a firmlink-spelled
+    /// exemption subtracts the matching plain default: on macOS the
+    /// data-volume alias spelling of the home parses folded to the plain
+    /// spelling, so strict (equality-inclusive) containment subtracts the
+    /// `~/.ssh` default — and nothing else. The two halves (fold equality,
+    /// equal-spelling subtraction) are pinned separately in execpolicy and
+    /// above; this pins the composition.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn firmlink_spelled_exemption_subtracts_the_matching_plain_default() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let alias = PathBuf::from("/System/Volumes/Data")
+            .join(&home)
+            .join(".ssh");
+        let list = ReadDenylist::build(true, &[], &[alias]);
+        list.check(&home.join(".ssh/id_rsa"))
+            .expect("a firmlink-spelled exemption of ~/.ssh must subtract the plain default");
+        list.check(&home.join(".aws/credentials"))
+            .unwrap_err_or_panic("the firmlink-spelled exemption must not reach ~/.aws");
     }
 
     #[test]

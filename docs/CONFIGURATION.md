@@ -1963,14 +1963,21 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     (`~/.aws`, `~/.config/gcloud`, `~/gcloud`, `~/.azure`, `~/.kube`, …), `~/.netrc`,
     `~/.npmrc`, `~/.git-credentials`, `~/credentials`, `~/secrets`,
     `~/credentials.json`, `~/.envrc`, macOS keychains, browser profiles,
-    Codewhale's own secret stores, and `.env` files (but not `.env.example`
-    and friends). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
+    Codewhale's own secret stores, `.env` files (but not `.env.example`
+    and friends), and the credential-file tails (`~/.config/gh/hosts.yml`,
+    `~/.gradle/gradle.properties`, `~/.config/sops/age/keys.txt`,
+    `~/.m2/settings.xml`, `~/.config/containers/auth.json`,
+    `~/.android/debug.keystore`; `~/.config/git/config` stays readable —
+    configuration, not credentials). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
     `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers` and its
     `-`/`.bak`/`~` backups plus `/etc/sudoers.d/`, `/etc/ssh/`, `/root/`,
     `/var/root/`, `/etc/security/opasswd`, `/var/log/auth`, `/var/log/auth.log`)
     are included too; open-ended wildcard families such as `/etc/shadow.*`,
-    `/etc/sudoers.*`, `/var/log/auth.log*` and `/etc/security/opasswd*` remain
-    embedder-side (only the exact spellings listed above are installed).
+    `/etc/gshadow.*`, `/etc/sudoers.*`, `/var/log/auth.log*` and
+    `/etc/security/opasswd*` remain embedder-side (only the exact spellings
+    listed above are installed — and component-boundary matching equally
+    means `/var/log/auth` does not cover `auth.log.1`-style rotations, the
+    same enumeration limit as the token channel).
     `/proc` and `/sys` are deliberately excluded from these
     machine-wide defaults: reads like `/proc/self/environ` stay permitted by
     the read deny-list. When the active home is `/root` (Linux) or `/var/root` /
@@ -1983,9 +1990,10 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     in the read-guard source). Windows has no machine-wide defaults and relies
     on its home directories; those home rules are drive-rooted, so
     alternate-volume spellings of the same files (`\\localhost\c$\…` admin
-    share, `\\?\UNC\…`, or a mapped/`subst` drive letter) parse to a different
-    root and are not matched — a disclosed lexical limit of the shared
-    containment parser.
+    share, `\\?\UNC\…`, a mapped/`subst` drive letter, or a
+    `\\?\Volume{guid}\…` volume-GUID spelling of the same volume) parse to a
+    different root and are not matched — a disclosed lexical limit of the
+    shared containment parser.
     Ordinary source, `Cargo.toml`, `~/.gitconfig`, and the package-manager
     directories `~/.cargo` and `~/.npm` stay readable so builds and tests
     still work; only the credential files inside them (`~/.cargo/credentials`,
@@ -2004,7 +2012,11 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     one file you must exempt `~/.ssh` itself — which also reopens the private
     keys next to it. That is the documented tradeoff: there is no shipped way
     to narrow a built-in rule to "everything except one file"; copy what you
-    need out of the denied tree instead. The one name-shaped rule, `.env`
+    need out of the denied tree instead. One extreme is worth naming: exempt
+    paths use prefix matching, so a single `/` entry subtracts *every*
+    machine-wide and home default at once (only the name-shaped `.env` rule
+    survives). That is operator-owned by design, but it is the whole set in
+    one entry. The one name-shaped rule, `.env`
     files, is exempted by *name* rather than by path: any exempt entry whose
     file name is exactly `.env` — bare `.env`, `~/.env`,
     `some/project/.env` — disables the entire `.env` filename rule, i.e.

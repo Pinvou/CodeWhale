@@ -5512,7 +5512,7 @@ impl Config {
             }
         }
         // Reject a deny root the read-guard comparison cannot represent
-        // before the policy installs (review 6254878069): an unrepresentable
+        // before the policy installs: an unrepresentable
         // configured root would turn every ordinary read's fail-closed
         // comparison into a matching denial. Validate what `read_denylist()`
         // will install — same `~` expansion and normalization, literal plus
@@ -5530,7 +5530,7 @@ impl Config {
         // built-in-defaults branch of `ReadDenylist::build`, so with
         // `sandbox_read_denylist_defaults = false` an entry has no effect in
         // the selected profile: a profile can disable the defaults and
-        // inherit an exemption list it never applies (review 6291923072), and
+        // inherit an exemption list it never applies, and
         // rejecting such an inactive, unsupported entry here would refuse to
         // load an existing configuration after an upgrade. The loud error
         // stays for lists that can actually bite. The deny-root validation

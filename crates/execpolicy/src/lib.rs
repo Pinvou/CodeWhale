@@ -1187,7 +1187,10 @@ struct PathForMatching {
 /// files — compare equal, so a narrow `Allow` ask-rule written for a reviewed
 /// file would also authorize a same-name-different-case file that was never
 /// reviewed.
-const fn platform_paths_are_case_insensitive() -> bool {
+///
+/// Public so consumers of the containment parser (the read deny-list) key
+/// their case folding off the same platform set instead of re-deriving it.
+pub const fn platform_paths_are_case_insensitive() -> bool {
     cfg!(any(target_os = "windows", target_os = "macos"))
 }
 
