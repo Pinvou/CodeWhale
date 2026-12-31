@@ -951,6 +951,125 @@ fn set_tool_schema_policy_invalidates_only_on_change_and_preserves_first_reason(
 }
 
 #[test]
+fn set_strict_tool_mode_updates_config_api_config_and_prefix_reason() {
+    let config = Config {
+        strict_tool_mode: Some(false),
+        ..Config::default()
+    };
+    let (mut engine, _handle) = Engine::new(EngineConfig::default(), &config);
+    assert!(!engine.config.strict_tool_mode);
+    assert_eq!(engine.api_config.strict_tool_mode, Some(false));
+    engine.session.pending_prefix_change_reason = None;
+
+    engine.apply_strict_tool_mode(true);
+
+    assert!(engine.config.strict_tool_mode);
+    assert_eq!(
+        engine.api_config.strict_tool_mode,
+        Some(true),
+        "off-turn follow-up runtimes read api_config and must converge on the new flag"
+    );
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("tool_surface")
+    );
+
+    engine.session.pending_prefix_change_reason = None;
+    engine.apply_strict_tool_mode(true);
+    assert_eq!(
+        engine.session.pending_prefix_change_reason, None,
+        "re-applying the same flag must not invalidate an already-pinned prefix"
+    );
+
+    engine.apply_strict_tool_mode(false);
+    assert!(!engine.config.strict_tool_mode);
+    assert_eq!(engine.api_config.strict_tool_mode, Some(false));
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("tool_surface")
+    );
+}
+
+#[tokio::test]
+async fn set_strict_tool_mode_op_updates_turn_tool_choice_and_surface() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let config = Config {
+        api_key: Some("strict-flag-op-fixture".to_string()),
+        base_url: Some("https://api.deepseek.com/beta".to_string()),
+        default_text_model: Some("deepseek-v4-pro".to_string()),
+        ..Config::default()
+    };
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn("strict turn complete"),
+        canned::simple_text_turn("relaxed turn complete"),
+    ]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let run_task = tokio::spawn(engine.run());
+
+    // Narrow to a strict-committable surface (`file_search` has a required
+    // string property and is neither a `STRICT_UNUSABLE_TOOLS` wall entry nor a
+    // `strict: Some(false)` opt-out): strict forced `required` only applies
+    // when strict projection commits on every active tool under `Auto`.
+    let turn_op = |content: &str| {
+        let mut op = external_user_message_op(content, AppMode::Agent, &config);
+        if let Op::SendMessage { allowed_tools, .. } = &mut op {
+            *allowed_tools = Some(vec!["file_search".to_string()]);
+        }
+        op
+    };
+
+    handle
+        .send(Op::SetStrictToolMode { enabled: true })
+        .await
+        .expect("enable strict tool mode");
+    handle
+        .send(turn_op("first strict turn"))
+        .await
+        .expect("queue strict turn");
+    wait_for_turn_complete(&handle).await;
+
+    handle
+        .send(Op::SetStrictToolMode { enabled: false })
+        .await
+        .expect("disable strict tool mode");
+    handle
+        .send(turn_op("second relaxed turn"))
+        .await
+        .expect("queue relaxed turn");
+    wait_for_turn_complete(&handle).await;
+
+    let requests = mock.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].tools.as_ref().is_some_and(
+            |tools| !tools.is_empty() && tools.iter().all(|tool| tool.strict == Some(true))
+        ),
+        "strict fixture surface must commit strict: true on every active tool: {:?}",
+        requests[0].tools
+    );
+    assert_eq!(
+        requests[0].tool_choice,
+        Some(json!("required")),
+        "enabling strict_tool_mode on a canonical /beta Chat route forces required on the turn request"
+    );
+    assert_ne!(
+        requests[1].tool_choice,
+        Some(json!("required")),
+        "disabling strict_tool_mode removes the strict forced tool_choice on the next turn"
+    );
+
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    run_task.await.expect("engine task");
+}
+
+#[test]
 fn host_explicit_relaxed_policy_survives_validated_route_install() {
     let config = goal_custom_route_config();
     let (mut engine, _handle) = Engine::new(

@@ -471,6 +471,9 @@ pub enum Op {
         policy: crate::config::ToolSchemaPolicy,
     },
 
+    /// Update the strict-tool-mode flag for subsequent turns.
+    SetStrictToolMode { enabled: bool },
+
     /// Update the web-search backend for subsequent tool calls.
     SetSearchProvider {
         provider: crate::config::SearchProvider,
