@@ -393,7 +393,7 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// volume-GUID verbatim path is rejected fail-closed (the Windows canonical
 /// spelling without non-Unicode components is representable). A spelling
 /// padded with leading blanks in front of a Windows drive, UNC, or
-/// current-drive-rooted (`\\x`) shape is rejected fail-closed: some sources
+/// current-drive-rooted (`\x`) shape is rejected fail-closed: some sources
 /// report Win32 normalization skips the blanks before path classification
 /// (unverified from a POSIX host — Wine and ReactOS classify the raw
 /// spelling, blanks included), so the padded spelling is treated as
@@ -402,7 +402,7 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 ///
 /// On Windows, a drive-rooted rule also does not see alternate-volume
 /// spellings of the same files: an admin-share or mapped-drive alias
-/// (`\\\\localhost\\c$\\Users\\u\\...`, `\\\\?\\UNC\\localhost\\c$\\...`,
+/// (`\\localhost\c$\Users\u\...`, `\\?\UNC\localhost\c$\...`,
 /// or a `subst`/mapped drive letter for `C:`) parses to a different root
 /// (`unc:localhost/c$`, `z:`), so containment never matches while the OS
 /// opens the same file. Keep rule roots and candidate roots on the same
@@ -1183,6 +1183,21 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
     Ok(component_face || tail_face)
 }
 
+/// Faces the inventory carries as data but [`builtin_safety_ruleset`]
+/// deliberately does NOT install: `~/.gitconfig` (component face).
+///
+/// Holds configuration, not credentials, and ordinary builds and tests read
+/// it constantly — the same rationale for which the read deny-list keeps
+/// `~/.gitconfig` readable. The credential-bearing git stores
+/// (`.git-credentials`, `.gitcookies`) are separate entries and stay denied.
+/// The inventory itself remains a faithful snapshot; policy carve-outs live
+/// at their consumers (`read_guard` skips entries the same way).
+const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
+
+/// Faces the inventory carries as data but [`builtin_safety_ruleset`]
+/// deliberately does NOT install: `~/.config/git/config` (tail face).
+const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]];
+
 /// Builds the builtin-default safety ruleset from the inventory.
 ///
 /// This is the first producer of [`crate::RulesetLayer::BuiltinDefault`] —
@@ -1194,13 +1209,15 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// — the read face (`cat /etc/shadow`), the destroy face (`rm -rf ~/.ssh`),
 /// and the copy/upload faces that take the path as a bare positional argument
 /// (`cp /etc/shadow /tmp/exfil`) alike. `cat /etc/shadow` and `rm -rf ~/.ssh`
-/// are denied under every approval mode, including `Never`. The home-rooted
-/// component and tail faces ([`SENSITIVE_COMPONENT_NAMES`] and
-/// [`SENSITIVE_PATH_TAILS`]) are emitted at their `~/...` exact-token
-/// spellings (e.g. `cat ~/.ssh/id_ed25519_sk`, `cat ~/.m2/settings.xml`),
-/// except the configuration-not-credential carve-out
-/// ([`RULESET_KEEP_READABLE_COMPONENTS`]: `~/.gitconfig`, and
-/// [`RULESET_KEEP_READABLE_TAILS`]: `~/.config/git/config`, stay readable
+/// (as literal token spellings) are denied under every approval mode,
+/// including `Never`. The home-rooted component and tail faces
+/// ([`SENSITIVE_COMPONENT_NAMES`] and [`SENSITIVE_PATH_TAILS`]) are emitted
+/// at their `~/...` exact-token spellings (e.g. `cat ~/id_ed25519_sk`,
+/// `cat ~/.m2/settings.xml`), and the home-rooted file faces
+/// ([`SENSITIVE_FILE_NAMES`]) at their nested spellings
+/// (`cat ~/.ssh/id_ed25519_sk`), except the configuration-not-credential
+/// carve-out (`RULESET_KEEP_READABLE_COMPONENTS`: `~/.gitconfig`, and
+/// `RULESET_KEEP_READABLE_TAILS`: `~/.config/git/config`, stay readable
 /// here, matching the read deny-list); the
 /// arbitrary-directory faces ([`SENSITIVE_COMPONENT_PREFIXES`],
 /// [`SENSITIVE_COMPONENT_SUFFIXES`]) cannot be expressed on the token channel,
@@ -1214,8 +1231,10 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// generated-corpus enumeration embedders carry today — or [`contains`] at a
 /// call site that holds real paths. Home-relative entries are emitted only in
 /// the `~/` spelling (the `/root/` absolute prefix covers `/root` only, not
-/// `/root/.ssh`-style expansions); `$HOME`-style, Windows, and resolved-home
-/// spellings are further enumeration the same containment gap forces. Both enumerations
+/// `/root/.ssh`-style expansions); `$HOME`-style, Windows, resolved-home, and
+/// resolved-system spellings (`cat /private/etc/sudoers` on macOS, where
+/// `/etc` is a symlink) are further enumeration the same containment gap
+/// forces. Both enumerations
 /// collapse once rule evaluation gains containment matching. The generic
 /// POSIX faces of the source inventories are carried here; application-
 /// specific stores remain embedder policy. The source ruleset's
@@ -1248,19 +1267,6 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// [`crate::ExecPolicyEngine::with_rulesets`] or `add_ruleset`; `set_ruleset`
 /// replaces a whole layer, so a second BuiltinDefault producer installing over
 /// this one would evict it wholesale.
-/// Faces the inventory carries as data but [`builtin_safety_ruleset`]
-/// deliberately does NOT install: `~/.gitconfig` (component face) and
-/// `~/.config/git/config` (tail face).
-///
-/// Both hold configuration, not credentials, and ordinary builds and tests
-/// read them constantly — the same rationale for which the read deny-list
-/// keeps `~/.gitconfig` readable. The credential-bearing git stores
-/// (`.git-credentials`, `.gitcookies`) are separate entries and stay denied.
-/// The inventory itself remains a faithful snapshot; policy carve-outs live
-/// at their consumers (`read_guard` skips entries the same way).
-const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
-const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]];
-
 #[must_use]
 pub fn builtin_safety_ruleset() -> Ruleset {
     let mut denied_prefixes = Vec::new();
@@ -1343,9 +1349,17 @@ mod tests {
             sorted.dedup();
             assert_eq!(sorted.len(), list.len(), "{name} inventory has duplicates");
         }
+        // The component face is a dated 48-entry snapshot; pin the count so an
+        // accidental drop cannot hide behind the spot vectors below.
+        assert_eq!(
+            SENSITIVE_COMPONENT_NAMES.len(),
+            48,
+            "component snapshot count changed; reconcile the source gate deliberately"
+        );
         // Spot vectors from the generic source inventories.
         assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".ssh"));
         assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".config/gcloud"));
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&"gcloud"));
         assert!(SENSITIVE_FILE_NAMES.contains(&".ssh/id_rsa"));
         assert!(SENSITIVE_FILE_NAMES.contains(&".env"));
         assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/shadow"));
@@ -1360,6 +1374,9 @@ mod tests {
         assert!(SENSITIVE_COMPONENT_NAMES.contains(&"id_rsa"));
         assert!(SENSITIVE_COMPONENT_NAMES.contains(&".password-store"));
         assert!(SENSITIVE_COMPONENT_NAMES.contains(&".azure"));
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&".yarnrc.yml"));
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&"adbkey"));
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&"gcloud"));
         assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".git"));
         assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".minikube"));
         assert!(SENSITIVE_COMPONENT_SUFFIXES.contains(&".env"));
@@ -1592,28 +1609,38 @@ mod tests {
     /// so the fold tables cannot diverge on them either.
     #[test]
     fn containment_fork_agrees_with_rule_parser_on_shared_spellings() {
-        for (spelling, root, components) in [
-            ("/etc/shadow", Some("/"), &["etc", "shadow"][..]),
+        let base: &[(&str, Option<&str>, &[&str])] = &[
             ("foo/bar", None, &["foo", "bar"][..]),
             (
                 "c:\\users\\u\\.ssh\\id_rsa",
                 Some("c:"),
                 &["users", "u", ".ssh", "id_rsa"][..],
             ),
-            // Separator noise and a bare relative name round out the shared
-            // grammar (round 6): empty and `.` components collapse, and a
-            // trailing slash does not change the structure.
+            ("foo", None, &["foo"][..]),
+        ];
+        // POSIX-rooted spellings are only representable through the
+        // containment parser on non-Windows hosts: Windows routes every path
+        // through `parse_windows_path`, which refuses a leading separator.
+        // The Windows arm below pins that routing explicitly instead.
+        #[cfg(not(windows))]
+        let posix: &[(&str, Option<&str>, &[&str])] = &[
+            ("/etc/shadow", Some("/"), &["etc", "shadow"][..]),
+            // Separator noise round out the shared grammar (round 6): empty
+            // and `.` components collapse, and a trailing slash does not
+            // change the structure.
             ("/etc//shadow", Some("/"), &["etc", "shadow"][..]),
             ("/etc/./shadow", Some("/"), &["etc", "shadow"][..]),
             ("/etc/shadow/", Some("/"), &["etc", "shadow"][..]),
-            ("foo", None, &["foo"][..]),
-        ] {
+        ];
+        #[cfg(windows)]
+        let posix: &[(&str, Option<&str>, &[&str])] = &[];
+        for (spelling, root, components) in base.iter().chain(posix.iter()).copied() {
             for case_insensitive in [false, true] {
                 let rule = crate::parse_path_for_matching_with_case(spelling, case_insensitive)
                     .unwrap_or_else(|| panic!("rule parser rejected {spelling:?}"));
-                let contained = parse_containment_path(Path::new(spelling)).unwrap_or_else(|err| {
-                    panic!("containment parser rejected {spelling:?}: {err}")
-                });
+                let contained =
+                    parse_containment_path_with_case(Path::new(spelling), case_insensitive)
+                        .unwrap_or_else(|| panic!("containment parser rejected {spelling:?}"));
                 assert_eq!(
                     rule.root.as_deref(),
                     root,
@@ -1639,6 +1666,25 @@ mod tests {
                     "containment components for {spelling:?} (case_insensitive={case_insensitive})"
                 );
             }
+        }
+        // Windows routes POSIX-rooted spellings to the Windows parser, which
+        // rejects a leading separator; pin both parsers' Windows behavior so
+        // the divergence stays intentional.
+        #[cfg(windows)]
+        for spelling in [
+            "/etc/shadow",
+            "/etc//shadow",
+            "/etc/./shadow",
+            "/etc/shadow/",
+        ] {
+            assert!(
+                crate::parse_path_for_matching_with_case(spelling, true).is_some(),
+                "rule parser accepts POSIX-rooted spelling {spelling:?}"
+            );
+            assert!(
+                parse_containment_path(Path::new(spelling)).is_err(),
+                "containment parser rejects POSIX-rooted spelling {spelling:?} on Windows"
+            );
         }
         // Shared rejection classes: both parsers refuse the empty spelling,
         // traversing components, and drive-relative Windows spellings.
@@ -2070,6 +2116,10 @@ mod tests {
             "cat /var/log/auth.log",
             "cp /etc/shadow /tmp/exfil",
             "grep root /etc/shadow",
+            // Quoted shell spellings must reach the same token after expansion.
+            "cat $\"/etc/shadow\"",
+            "cat $'/etc/shad\\x6fw'",
+            "cat $'\\x2fetc\\x2fshadow'",
             // Deny matching must survive a benign leading segment.
             "ls && cat /etc/shadow",
         ] {
@@ -2356,6 +2406,24 @@ mod tests {
                     .contains(&parsed("/usr/local/bin/x", case_insensitive))
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_public_parse_containment_folds_firmlink_aliases() {
+        let alias = parse_containment_path(Path::new("/System/Volumes/Data/Users/u/.ssh")).unwrap();
+        let plain = parse_containment_path(Path::new("/Users/u/.ssh")).unwrap();
+        assert_eq!(alias, plain);
+        assert!(plain.contains(&alias));
+        let system = parse_containment_path(Path::new("/System")).unwrap();
+        assert!(system.contains(&plain));
+        assert!(
+            contains(
+                Path::new("/System/Volumes/Data/Users/u"),
+                Path::new("/Users/u/.ssh")
+            )
+            .unwrap()
+        );
     }
 
     #[cfg(unix)]

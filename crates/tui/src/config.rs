@@ -5527,7 +5527,7 @@ impl Config {
         }
         // Same posture for the exempt list — but only while the list is
         // active. The runtime consumes the exempt list exclusively inside the
-        // built-in-defaults branch of `ReadDenyList::build`, so with
+        // built-in-defaults branch of `ReadDenylist::build`, so with
         // `sandbox_read_denylist_defaults = false` an entry has no effect in
         // the selected profile: a profile can disable the defaults and
         // inherit an exemption list it never applies (review 6291923072), and

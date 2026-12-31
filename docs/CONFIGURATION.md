@@ -1965,11 +1965,13 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     `~/credentials.json`, `~/.envrc`, macOS keychains, browser profiles,
     Codewhale's own secret stores, and `.env` files (but not `.env.example`
     and friends). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
-    `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers`, `/etc/ssh`,
-    `/root`, `/var/root`, `/var/log/auth`, `/var/log/auth.log`, …) are included
-    too; open-ended wildcard families such as `/etc/shadow.*`,
+    `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers` and its
+    `-`/`.bak`/`~` backups plus `/etc/sudoers.d/`, `/etc/ssh/`, `/root/`,
+    `/var/root/`, `/etc/security/opasswd`, `/var/log/auth`, `/var/log/auth.log`)
+    are included too; open-ended wildcard families such as `/etc/shadow.*`,
     `/etc/sudoers.*`, `/var/log/auth.log*` and `/etc/security/opasswd*` remain
-    embedder-side. `/proc` and `/sys` are deliberately excluded from these
+    embedder-side (only the exact spellings listed above are installed).
+    `/proc` and `/sys` are deliberately excluded from these
     machine-wide defaults: reads like `/proc/self/environ` stay permitted by
     the read deny-list. When the active home is `/root` (Linux) or `/var/root` /
     `/private/var/root` (macOS), that home is not installed as a machine-wide
@@ -2012,8 +2014,18 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     exemption for a macOS alias-prefix ancestor (`/System`,
     `/System/Volumes`, `/System/Volumes/Data`) uses strict path containment
     and does not subtract defaults outside that literal prefix (for example
-    `~/.ssh`).
+    `~/.ssh`). Conversely, a configured deny root spelled as one of those
+    alias prefixes does cover the folded firmlink roots beneath it (denying
+    `/System` also denies `/Users`, `/Library`, `/private`, … on macOS, since
+    those are the same files); use a narrower deny root if that is not
+    intended.
     (`.env.example` and friends are never denied, so they need no exemption.)
+
+  A read candidate whose `..` components survive best-effort canonicalization
+  (for example `missing-dir/../notes.md` with the popped ancestor absent) is
+  refused as its own `Unverifiable` denial instead of being compared
+  lexically, whenever the deny-list is non-empty; ordinary `..` traversal
+  through existing directories resolves cleanly.
 
   Deny-root entries are validated when the configuration loads, and exempt
   entries are validated while the built-in defaults are active (`false` leaves

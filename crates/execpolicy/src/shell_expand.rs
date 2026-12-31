@@ -172,14 +172,19 @@ impl Expander {
                     }
                     i = (i + 1).min(n);
                 }
+                // `$"…"` (locale-translated quoting) is a double-quoted
+                // string: drop the `$` prefix and let the quote arm parse the
+                // content on the next iteration.
+                '$' if i + 1 < n && chars[i + 1] == '"' => {
+                    i += 1;
+                }
                 // `$'…'` (ANSI-C quoting) is literal text with C escapes.
                 '$' if i + 1 < n && chars[i + 1] == '\'' => {
                     started = true;
                     i += 2;
                     while i < n && chars[i] != '\'' {
-                        if chars[i] == '\\' && i + 1 < n {
-                            word.push(chars[i + 1]);
-                            i += 2;
+                        if chars[i] == '\\' {
+                            i = push_ansi_c_escape(&chars, i, &mut word);
                         } else {
                             word.push(chars[i]);
                             i += 1;
@@ -296,6 +301,104 @@ fn end_command(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>) {
     words.retain(|word| !matches!(word.as_str(), "{" | "}"));
     if !words.is_empty() {
         commands.push(std::mem::take(words));
+    }
+}
+
+/// Decode one ANSI-C escape (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn`, or a
+/// single-character escape) starting at the backslash index, appending the
+/// decoded character to `word` and returning the index just past the escape.
+/// Unrecognized escapes keep the escaped character so a path spelling is not
+/// shortened past what a shell would pass to exec.
+fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize {
+    let n = chars.len();
+    if start + 1 >= n {
+        return start + 1;
+    }
+    let kind = chars[start + 1];
+    match kind {
+        'a' => {
+            word.push('\u{07}');
+            start + 2
+        }
+        'b' => {
+            word.push('\u{08}');
+            start + 2
+        }
+        'e' | 'E' => {
+            word.push('\u{1b}');
+            start + 2
+        }
+        'f' => {
+            word.push('\u{0c}');
+            start + 2
+        }
+        'n' => {
+            word.push('\n');
+            start + 2
+        }
+        'r' => {
+            word.push('\r');
+            start + 2
+        }
+        't' => {
+            word.push('\t');
+            start + 2
+        }
+        'v' => {
+            word.push('\u{0b}');
+            start + 2
+        }
+        '\\' | '\'' | '"' | '?' => {
+            word.push(kind);
+            start + 2
+        }
+        'x' | 'u' | 'U' => {
+            let max_digits = match kind {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let mut index = start + 2;
+            let mut value = 0u32;
+            let mut digits = 0usize;
+            while index < n && digits < max_digits {
+                let Some(digit) = chars[index].to_digit(16) else {
+                    break;
+                };
+                value = value * 16 + digit;
+                index += 1;
+                digits += 1;
+            }
+            if digits == 0 {
+                word.push(kind);
+            } else if let Some(decoded) = char::from_u32(value) {
+                word.push(decoded);
+            } else {
+                word.push('\u{fffd}');
+            }
+            index
+        }
+        '0'..='7' => {
+            let mut index = start + 1;
+            let mut value = 0u32;
+            let mut digits = 0usize;
+            while index < n && digits < 3 {
+                let Some(digit) = chars[index].to_digit(8) else {
+                    break;
+                };
+                value = value * 8 + digit;
+                index += 1;
+                digits += 1;
+            }
+            if let Some(decoded) = char::from_u32(value) {
+                word.push(decoded);
+            }
+            index
+        }
+        other => {
+            word.push(other);
+            start + 2
+        }
     }
 }
 
@@ -598,6 +701,15 @@ mod tests {
             "find . \\( -name a \\) -print",
             "find . ( -name a ) -print"
         ));
+    }
+
+    #[test]
+    fn locale_and_ansi_c_quoted_words_decode_to_their_shell_spelling() {
+        assert!(contains("cat $\"/etc/shadow\"", "cat /etc/shadow"));
+        assert!(contains("cat $'/etc/shadow'", "cat /etc/shadow"));
+        assert!(contains("cat $'/etc/shad\\x6fw'", "cat /etc/shadow"));
+        assert!(contains("cat $'\\x2fetc\\x2fshadow'", "cat /etc/shadow"));
+        assert!(contains("cat $'/etc/\\163hadow'", "cat /etc/shadow"));
     }
 
     #[test]

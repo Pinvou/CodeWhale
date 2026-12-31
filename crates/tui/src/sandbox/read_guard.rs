@@ -95,9 +95,10 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
+#[cfg(not(windows))]
+use codewhale_execpolicy::sensitive_paths::SENSITIVE_ABSOLUTE_PREFIXES;
 use codewhale_execpolicy::sensitive_paths::{
-    ParsedPath, SENSITIVE_ABSOLUTE_PREFIXES, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES,
-    parse_containment_path,
+    ParsedPath, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES, parse_containment_path,
 };
 
 /// Why a read was refused, so callers can render one clear message.
@@ -234,12 +235,15 @@ impl DenyRule {
     }
 
     /// True when this rule, under either spelling, lies at or below one of the
-    /// pre-parsed exemption `roots`. Exemptions subtract whole rules, so both
-    /// spellings count; an exemption the comparison cannot represent
-    /// subtracts nothing (the deny stays armed — fail closed). Roots are
-    /// parsed once by the caller (`build`, `intersects_subtree`) instead of
-    /// once per rule, per the shared module's own parse-once guidance.
-    fn is_within_any(&self, roots: &[ParsedPath]) -> bool {
+    /// pre-parsed `roots`. Exemptions subtract whole rules, so both spellings
+    /// count; an exemption the comparison cannot represent subtracts nothing
+    /// (the deny stays armed — fail closed). Roots are parsed once by the
+    /// caller (`build`, `intersects_subtree`) instead of once per rule, per
+    /// the shared module's own parse-once guidance. `alias_aware` selects
+    /// non-strict [`ParsedPath::contains`] for subtree-intersection queries
+    /// (macOS alias-prefix roots); exemptions pass `false` so strict
+    /// containment governs subtraction.
+    fn is_within_any(&self, roots: &[ParsedPath], alias_aware: bool) -> bool {
         let DenyRule::Subtree {
             parsed,
             parsed_resolved,
@@ -249,12 +253,15 @@ impl DenyRule {
             return false;
         };
         roots.iter().any(|root_parsed| {
-            parsed
-                .as_deref()
-                .is_some_and(|rule| root_parsed.contains_strict(rule))
-                || parsed_resolved
-                    .as_deref()
-                    .is_some_and(|real| root_parsed.contains_strict(real))
+            let contains = |rule: &ParsedPath| {
+                if alias_aware {
+                    root_parsed.contains(rule)
+                } else {
+                    root_parsed.contains_strict(rule)
+                }
+            };
+            parsed.as_deref().is_some_and(contains)
+                || parsed_resolved.as_deref().is_some_and(contains)
         })
     }
 
@@ -296,11 +303,12 @@ impl ReadDenylist {
     pub fn build(include_defaults: bool, extra: &[PathBuf], exempt: &[PathBuf]) -> Self {
         // Each exemption is kept in both spellings too, so exempting the path a
         // denial named (`/private/etc/sudoers` on macOS) reopens the rule it
-        // resolved from (`/etc/sudoers`), and vice versa. A firmlink-aliased
-        // exemption (`/System/Volumes/Data/…`) canonicalizes to itself on
-        // macOS, so no plain spelling is added and strict containment keeps
-        // plain-spelled rules armed — an alias exemption subtracts only rules
-        // under the alias itself (fail-closed).
+        // resolved from (`/etc/sudoers`), and vice versa. Exemptions compare
+        // with strict containment (`is_within_any(..., false)`): the exact
+        // alias prefixes (`/System`, `/System/Volumes`, `/System/Volumes/Data`)
+        // do not subtract unrelated defaults, while a firmlink-rooted spelling
+        // such as `/System/Volumes/Data/<root>/...` parses folded to the plain
+        // spelling and does subtract the matching plain rule (same directory).
         let exempt_normalized: Vec<PathBuf> = exempt
             .iter()
             .filter_map(|raw| configured_root(raw))
@@ -331,12 +339,13 @@ impl ReadDenylist {
             // case, so an entry spelled `.ENV` disarms the rule there too,
             // matching the rule's own case-folded matching.
             deny_env_files = !exempt_normalized.iter().any(|p| {
-                p.file_name()
-                    .is_some_and(|name| fold_case_str(&name.to_string_lossy()) == ".env")
+                parse_containment_path(p).is_ok()
+                    && p.file_name()
+                        .is_some_and(|name| fold_case_str(&name.to_string_lossy()) == ".env")
             });
             for (raw, label) in default_denied_subtrees() {
                 let rule = DenyRule::subtree(normalize_lexically(&raw), label, true);
-                if rule.is_within_any(&exempt_parsed) {
+                if rule.is_within_any(&exempt_parsed, false) {
                     continue;
                 }
                 subtrees.push(rule);
@@ -398,7 +407,7 @@ impl ReadDenylist {
             .collect();
         self.subtrees
             .iter()
-            .any(|rule| rule.is_within_any(&roots_parsed))
+            .any(|rule| rule.is_within_any(&roots_parsed, true))
     }
 
     /// Check a path a tool is about to read.
@@ -725,6 +734,7 @@ fn shared_home_label(rel: &str) -> &'static str {
         ".gnupg/private-keys-v1.d" => "GnuPG private keys (~/.gnupg/private-keys-v1.d)",
         ".aws" => "AWS credentials (~/.aws)",
         ".config/gcloud" => "Google Cloud credentials (~/.config/gcloud)",
+        "gcloud" => "Google Cloud credentials (~/gcloud)",
         ".azure" => "Azure credentials (~/.azure)",
         ".docker" => "Docker credentials (~/.docker)",
         ".kube" => "Kubernetes credentials (~/.kube)",
@@ -761,8 +771,8 @@ fn shared_home_label(rel: &str) -> &'static str {
 /// install as machine-wide rules: hiding virtual filesystems would break
 /// ordinary shell/tool use. Kept next to the machine-rule derivation (and
 /// reused by the coverage test) so a new exclusion lands in exactly one
-/// place; the component/tail faces still cover them for
-/// `has_sensitive_component` callers.
+/// place. (The shared component/tail faces cover names, not absolute
+/// prefixes; `/proc/` and `/sys/` stay readable under the default rule set.)
 const EXCLUDED_MACHINE_PREFIXES: [&str; 2] = ["/proc/", "/sys/"];
 
 #[cfg(not(windows))]
@@ -1069,7 +1079,7 @@ pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<
             continue;
         };
         for spelling in install_spellings(&path) {
-            require_representable(&spelling, "a deny root")
+            require_representable(&spelling, "deny root")
                 .map_err(|reason| format!("{reason} (configured entry: {})", raw.display()))?;
         }
     }
@@ -1092,7 +1102,7 @@ pub fn validate_configured_denylist_exempt(exempt: &[PathBuf]) -> std::result::R
             continue;
         };
         for spelling in install_spellings(&path) {
-            require_representable(&spelling, "an exempt entry")
+            require_representable(&spelling, "exempt entry")
                 .map_err(|reason| format!("{reason} (configured entry: {})", raw.display()))?;
         }
     }
@@ -1138,7 +1148,7 @@ mod tests {
             .filter_map(|root| parse_containment_path(root).ok())
             .collect();
         assert!(roots_parsed.is_empty());
-        assert!(!rule.is_within_any(&roots_parsed));
+        assert!(!rule.is_within_any(&roots_parsed, false));
     }
 
     #[test]
@@ -1542,6 +1552,27 @@ mod tests {
         );
     }
 
+    /// The fail-closed `Unverifiable` tracking must live outside the rule loop:
+    /// a deny-list with zero subtree rules still refuses an unrepresentable
+    /// candidate. Portable twin of the Windows-gated zero-subtree pin.
+    #[test]
+    fn zero_subtree_list_and_unverifiable_candidate_reports_unverifiable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let list = ReadDenylist {
+            subtrees: Vec::new(),
+            deny_env_files: true,
+        };
+        let unresolvable = tmp.path().join("missing1").join("..").join("x");
+        let denial = list
+            .check(&unresolvable)
+            .expect_err("an unrepresentable candidate must fail closed with no subtree rules");
+        assert!(
+            matches!(denial.rule, DenyRule::Unverifiable),
+            "expected an Unverifiable denial, got {:?}",
+            denial.rule
+        );
+    }
+
     /// A chain of symlinks (link → link → secret) must be followed to the
     /// final target, not just one hop. Integrator defeat attempt: indirection
     /// depth is not a bypass.
@@ -1832,6 +1863,49 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_alias_prefix_configured_deny_covers_folded_firmlink_roots() {
+        // Configuration-time deny roots compare with the alias-aware
+        // containment relation: denying /System also denies the data-volume
+        // files it contains (the same files under /System/Volumes/Data).
+        let list = ReadDenylist::build(false, &[PathBuf::from("/System")], &[]);
+        list.check(Path::new("/Users/alice/project/notes.md"))
+            .unwrap_err_or_panic("denying /System also denies folded /Users paths");
+        list.check(Path::new("/Library/Keychains/login.keychain-db"))
+            .unwrap_err_or_panic("denying /System also denies folded /Library paths");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_alias_prefix_intersects_firmlink_root_denied_subtree() {
+        let list = ReadDenylist::build(false, &[PathBuf::from("/Users/alice/.ssh")], &[]);
+        assert!(
+            list.intersects_subtree(Path::new("/System")),
+            "an alias-prefix root must intersect a folded denied subtree"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn uppercase_env_exemption_disarms_env_rule_on_case_folding_platforms() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exempt = tmp.path().join(".ENV");
+        let list = ReadDenylist::build(true, &[], &[exempt]);
+        assert!(
+            list.check(&tmp.path().join(".env")).is_ok(),
+            "a .ENV exemption must disarm the case-folded .env filename rule"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unparseable_env_exemption_does_not_disarm_env_rule() {
+        let list = ReadDenylist::build(true, &[], &[PathBuf::from(r"\\.\PhysicalDrive0\.env")]);
+        list.check(Path::new(r"C:\project\.env"))
+            .unwrap_err_or_panic("an unrepresentable exemption must not disarm the .env rule");
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_defaults_do_not_deny_unrelated_drive_paths() {
@@ -1873,10 +1947,9 @@ mod tests {
         }
         // POSIX machine-wide prefixes are covered on Unix/macOS; `/proc/` and
         // `/sys/` are deliberately left outside the OS-workspace masks because
-        // hiding virtual filesystems would break ordinary shell/tool use, and
-        // the component/tail faces are supplied by the shared inventory for
-        // callers of `has_sensitive_component` rather than installed as
-        // read-guard defaults.
+        // hiding virtual filesystems would break ordinary shell/tool use.
+        // (The shared component/tail faces cover names, not absolute
+        // prefixes, and are not installed as read-guard defaults.)
         #[cfg(not(windows))]
         for prefix in codewhale_execpolicy::sensitive_paths::SENSITIVE_ABSOLUTE_PREFIXES {
             if EXCLUDED_MACHINE_PREFIXES.contains(prefix) {
@@ -1950,6 +2023,8 @@ mod tests {
             ".ssh/id_ed25519",
             ".aws/credentials",
             ".config/gcloud/x",
+            "gcloud/credentials.db",
+            ".oci/config",
             ".password-store/example.gpg",
             ".pgp/pubring.gpg",
             ".gpg/secring.gpg",
@@ -2002,6 +2077,27 @@ mod tests {
         let paths = list.subtree_paths();
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0], normalize_lexically(tmp.path()));
+    }
+
+    #[test]
+    fn default_subtree_paths_include_git_and_omit_env_filename_rule() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let list = ReadDenylist::build(true, &[], &[]);
+        let paths = list.subtree_paths();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == &normalize_lexically(&home.join(".git"))),
+            "~/.git must reach the OS wrappers through subtree_paths()"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == ".env")),
+            "the .env filename rule has no subtree path"
+        );
     }
 
     #[test]
