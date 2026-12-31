@@ -9320,6 +9320,10 @@ pub(crate) struct ProtectedTranscripts {
     state_root: PathBuf,
     /// `<state_root>/.codewhale/state` with symlinks resolved (best effort),
     /// matching the canonical spelling the git resolvers pass as working dirs.
+    /// The canonical spelling is resolved best-effort once at construction and
+    /// frozen: a state root that materializes behind a symlink only after
+    /// construction is not matched, the same frozen posture `ReadDenylist`
+    /// documents for its rules.
     state_directory: PathBuf,
     owner_session_id: String,
     raw_paths: crate::sandbox::read_guard::ReadDenylist,
@@ -9443,6 +9447,20 @@ impl ProtectedTranscripts {
     pub(super) fn read_denylist(&self) -> &crate::sandbox::read_guard::ReadDenylist {
         &self.raw_paths
     }
+
+    /// Filesystem spellings of the protected archive subtree for process-level
+    /// read denial (the engine unions these into the shell sandbox's denied
+    /// read paths): the literal state-root spelling and the canonical one,
+    /// deduplicated.
+    pub(crate) fn read_guard_paths(&self) -> Vec<PathBuf> {
+        let literal = subagent_transcript_directory(&self.state_root);
+        let canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
+        if literal == canonical {
+            vec![literal]
+        } else {
+            vec![literal, canonical]
+        }
+    }
 }
 
 fn slash_separated_relative(path: &Path) -> String {
@@ -9468,6 +9486,13 @@ fn status_line_touches_protected_archive(line: &str, prefixes: &[String]) -> boo
     let Some(field) = line.get(3..) else {
         return false;
     };
+    // git does not C-quote spaces, so a rename whose old name contains a
+    // literal ` -> ` splits at the first arrow and the protected new side
+    // loses its prefix anchoring; matching the raw field as a substring
+    // fails closed (over-dropping a contrived rename status line is
+    // acceptable; ordinary non-rename lines are unaffected).
+    let is_rename_copy =
+        bytes[0] == b'R' || bytes[0] == b'C' || bytes[1] == b'R' || bytes[1] == b'C';
     status_field_paths(field)
         .into_iter()
         .map(decode_git_status_path)
@@ -9476,6 +9501,10 @@ fn status_line_touches_protected_archive(line: &str, prefixes: &[String]) -> boo
                 .iter()
                 .any(|prefix| status_path_is_protected(&path, prefix))
         })
+        || (is_rename_copy
+            && prefixes
+                .iter()
+                .any(|prefix| field.contains(prefix.as_str())))
 }
 
 /// Split the path field of a porcelain v1 status line into its path(s): one

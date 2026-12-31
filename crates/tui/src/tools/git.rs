@@ -362,6 +362,14 @@ pub(super) async fn filter_protected_status_output(
 /// attached; fails closed when the repository root or prefix mapping cannot
 /// be resolved safely. Exclusion-only pathspecs apply repo-wide without
 /// narrowing `git diff` or `git show` to the current directory.
+///
+/// Git tree listings ignore pathspec exclusions entirely (verified
+/// empirically), so an admitted ancestor `rev:path` (e.g.
+/// `HEAD:.codewhale/state`) would print the protected archive's directory
+/// name. Path sides at or below the state directory are therefore refused for
+/// both the repo-root and cwd joins, while `HEAD:` (empty path) and
+/// `HEAD:.codewhale` stay admitted — their non-recursive listings show only
+/// the generic `.codewhale/`/`state/` names.
 pub(super) async fn guard_git_output_paths(
     context: &ToolContext,
     working_dir: &Path,
@@ -375,7 +383,8 @@ pub(super) async fn guard_git_output_paths(
             "git diff/show could not be filtered: repository root is unavailable",
         )
     })?;
-    if transcripts.protects(&repo_root) {
+    let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(&repo_root);
+    if transcripts.protects_with_resolved(&repo_root, &repo_canonical) {
         return Err(transcript_permission_error());
     }
     if let Some(rev) = rev
@@ -384,12 +393,26 @@ pub(super) async fn guard_git_output_paths(
     {
         let root_relative = repo_root.join(path_part.trim_start_matches('/'));
         let cwd_relative = working_dir.join(path_part);
-        if transcripts.protects(&root_relative) || transcripts.protects(&cwd_relative) {
+        if transcripts.protects(&root_relative)
+            || transcripts.protects(&cwd_relative)
+            || transcripts.scoped_status_reveals_transcripts(&root_relative)
+            || transcripts.scoped_status_reveals_transcripts(&cwd_relative)
+        {
             return Err(transcript_permission_error());
         }
     }
     let prefixes = transcripts.archive_prefixes_relative_to(&repo_root);
     if prefixes.is_empty() && !transcripts.archive_is_outside_repo(&repo_root) {
+        return Err(ToolError::execution_failed(
+            "git diff/show could not be filtered: protected path mapping failed",
+        ));
+    }
+    if prefixes.iter().any(String::is_empty) {
+        // Belt-and-suspenders mirror of the status-side drop-all: an empty
+        // prefix means the repo root resolves to (or inside) the archive,
+        // which the repo-root protection check above already refuses; refuse
+        // rather than ever format a degenerate empty `:(top,exclude,literal)`
+        // pattern.
         return Err(ToolError::execution_failed(
             "git diff/show could not be filtered: protected path mapping failed",
         ));

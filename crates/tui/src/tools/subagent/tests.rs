@@ -29451,6 +29451,19 @@ fn protected_transcript_scope_matches_symlinked_state_root() {
 }
 
 #[test]
+fn read_guard_paths_cover_the_archive_subtree_deduplicated() {
+    let root = tempdir().expect("state root");
+    std::fs::create_dir_all(root.path().join(".codewhale/state/subagent-transcripts"))
+        .expect("mkdir");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    assert_eq!(
+        scope.read_guard_paths(),
+        vec![root.path().join(".codewhale/state/subagent-transcripts")],
+        "without symlinks the literal and canonical spellings collapse into one entry"
+    );
+}
+
+#[test]
 fn protected_status_filter_drops_archive_paths_and_preserves_ordinary_entries() {
     let root = tempdir().expect("repo root");
     std::fs::create_dir_all(root.path().join(".codewhale/state/subagent-transcripts"))
@@ -29463,6 +29476,7 @@ fn protected_status_filter_drops_archive_paths_and_preserves_ordinary_entries() 
         "?? .codewhale/state/subagent-transcripts/abc123.jsonl\n",
         "R  .codewhale/state/subagent-transcripts/old.jsonl -> notes-renamed.txt\n",
         "R  notes-renamed.txt -> .codewhale/state/subagent-transcripts/new.jsonl\n",
+        "R  a -> b -> .codewhale/state/subagent-transcripts/h.jsonl\n",
         "?? \".codewhale/state/subagent-transcripts/with space.jsonl\"\n",
         "?? \".codewhale/state/subagent-transcripts/\\303\\251.jsonl\"\n",
         "R  old.txt -> other.txt\n",
@@ -29482,6 +29496,10 @@ fn protected_status_filter_drops_archive_paths_and_preserves_ordinary_entries() 
     assert!(filtered.contains("?? ordinary-dir/"), "{filtered}");
     assert!(!filtered.contains("subagent-transcripts"), "{filtered}");
     assert!(!filtered.contains("abc123"), "{filtered}");
+    assert!(
+        !filtered.contains("h.jsonl"),
+        "rename with a literal ` -> ` in the old name still drops the protected side: {filtered}"
+    );
     assert!(
         !filtered.contains("notes-renamed"),
         "rename lines touching the archive are dropped whole: {filtered}"

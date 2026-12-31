@@ -174,6 +174,10 @@ pub(super) async fn close_github_thread(
 ) -> Result<ToolResult, ToolError> {
     validate_evidence(&input, true)?;
     if !optional_bool(&input, "allow_dirty", false)? {
+        // An archive-only-dirty worktree reports clean here because the
+        // shared porcelain filter drops protected archive lines — an
+        // intended, disclosed trade-off (round-3) so close/reopen actions
+        // are not permanently blocked by the protected archive's own churn.
         let status = git_status_porcelain(context).await?;
         if !status.trim().is_empty() {
             return Ok(ToolResult::error(format!(

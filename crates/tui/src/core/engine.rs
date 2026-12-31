@@ -2324,6 +2324,28 @@ impl Engine {
             ));
     }
 
+    /// Denied read paths for sandboxed shell children: the configured/host
+    /// denylist, plus the protected transcript archive subtree when the host
+    /// projection carries one. The archive is reserved for the host — the
+    /// readonly shell lane touches the same workspace files the tool walks
+    /// refuse, and the OS mask is its only transcript-aware gate.
+    fn shell_denied_read_paths(config: &EngineConfig) -> Vec<std::path::PathBuf> {
+        let mut denied = config
+            .host
+            .shell_denied_read_paths
+            .clone()
+            .unwrap_or_else(|| config.read_denylist.subtree_paths());
+        if let Some(transcripts) = config
+            .host
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.clone())
+        {
+            denied.extend(transcripts.read_guard_paths());
+        }
+        denied
+    }
+
     /// Create a new engine with the given configuration.
     pub fn new(mut config: EngineConfig, api_config: &Config) -> (Self, EngineHandle) {
         crate::tls::ensure_rustls_crypto_provider();
@@ -2529,11 +2551,7 @@ impl Engine {
             .shell_manager
             .clone()
             .unwrap_or_else(|| new_shared_shell_manager(config.workspace.clone()));
-        let denied_read_paths = config
-            .host
-            .shell_denied_read_paths
-            .clone()
-            .unwrap_or_else(|| config.read_denylist.subtree_paths());
+        let denied_read_paths = Self::shell_denied_read_paths(&config);
         match shell_manager.lock() {
             Ok(mut manager) => {
                 manager.set_prefer_bwrap(config.prefer_bwrap);
@@ -10232,6 +10250,126 @@ mod working_set_boundary_install_tests {
         assert!(
             session.working_set.discovery_filter.is_none(),
             "a projection-less host installs no boundary"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_unions_the_protected_archive_into_the_host_mask() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let mut config = EngineConfig::default();
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let paths = Engine::shell_denied_read_paths(&config);
+        let literal_archive = state_root
+            .join(".codewhale")
+            .join("state")
+            .join("subagent-transcripts");
+        let canonical_archive =
+            crate::sandbox::read_guard::canonicalize_for_check(&literal_archive);
+        assert!(
+            paths.contains(&literal_archive) || paths.contains(&canonical_archive),
+            "the protected transcript archive must join the shell denied read paths, got {paths:?}"
+        );
+        assert!(
+            paths.len() > config.read_denylist.subtree_paths().len(),
+            "the archive guard paths must extend, not replace, the denylist"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_extend_host_paths_with_the_archive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host_secret = tmp.path().join("host-secret");
+        let mut config = EngineConfig::default();
+        config.host.shell_denied_read_paths = Some(vec![host_secret.clone()]);
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    tmp.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let paths = Engine::shell_denied_read_paths(&config);
+        assert_eq!(
+            paths.first(),
+            Some(&host_secret),
+            "explicit host shell paths must be preserved verbatim"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with(".codewhale/state/subagent-transcripts")),
+            "the archive guard paths are appended after the host paths, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_without_a_projection_match_the_denylist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = EngineConfig {
+            read_denylist: crate::sandbox::read_guard::ReadDenylist::build(
+                false,
+                &[tmp.path().join("custom-deny")],
+                &[],
+            ),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Engine::shell_denied_read_paths(&config),
+            config.read_denylist.subtree_paths(),
+            "a projection-less host keeps the historical fallback byte-identical"
+        );
+    }
+
+    #[test]
+    fn engine_new_installs_the_working_set_discovery_boundary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let archive = state_root
+            .join(".codewhale/state/subagent-transcripts")
+            .join("abc123.jsonl");
+        std::fs::create_dir_all(archive.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&archive, "secret marker").expect("write");
+
+        let mut config = EngineConfig {
+            workspace: state_root.clone(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        // Through-constructor pin: the boundary must land via `Engine::new`
+        // itself, not only when the install helper is driven directly.
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("Engine::new must install the host projection boundary");
+        assert!(
+            boundary.hides(&archive),
+            "the constructor-installed boundary must hide the transcript archive"
+        );
+        let ordinary = state_root.join("Cargo.toml");
+        std::fs::write(&ordinary, "[package]").expect("write");
+        assert!(
+            !boundary.hides(&ordinary),
+            "the constructor-installed boundary must admit ordinary workspace files"
         );
     }
 }

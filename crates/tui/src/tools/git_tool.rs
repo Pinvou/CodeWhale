@@ -420,6 +420,8 @@ mod tests {
             ":0:.codewhale/state/subagent-transcripts/aaa111.jsonl",
             ":.codewhale/state/subagent-transcripts/aaa111.jsonl",
             "HEAD:.codewhale/state/subagent-transcripts",
+            "HEAD:.codewhale/state",
+            "HEAD:./.codewhale/state",
         ] {
             let err = git
                 .execute(json!({"action": "show", "rev": rev}), &context)
@@ -428,6 +430,36 @@ mod tests {
             assert!(
                 err.to_string().contains("reserved for the host"),
                 "rev {rev}: {err}"
+            );
+        }
+
+        // Ancestor tree listings stay admitted: git tree listings ignore
+        // pathspec exclusions entirely, but a non-recursive listing of the
+        // repo root or `.codewhale` only shows the generic directory names,
+        // never the archive's own directory name or its contents.
+        for (rev, ran_listing) in [("HEAD:", Some(".codewhale/")), ("HEAD:.codewhale", None)] {
+            let shown = git
+                .execute(json!({"action": "show", "rev": rev}), &context)
+                .await
+                .expect("ancestor listing show executes");
+            assert!(shown.success, "{rev}: {}", shown.content);
+            if let Some(listing) = ran_listing {
+                assert!(shown.content.contains(listing), "{rev}: {}", shown.content);
+            }
+            assert!(
+                !shown.content.contains("subagent-transcripts"),
+                "{rev}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("aaa111"),
+                "{rev}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("TRANSCRIPT_SECRET"),
+                "{rev}: {}",
+                shown.content
             );
         }
 

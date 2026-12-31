@@ -405,6 +405,10 @@ mod tests {
         assert!(!pack.contains(".DS_Store"), "{pack}");
         assert!(!pack.contains("paper.pdf"), "{pack}");
         assert!(!pack.contains("trace.log"), "{pack}");
+        assert!(
+            !pack.contains(".codewhale"),
+            "the agent runtime directory must be structurally excluded from the model-visible context pack: {pack}"
+        );
     }
 
     #[test]

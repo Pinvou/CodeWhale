@@ -221,6 +221,9 @@ impl ToolSpec for GitShowTool {
         let unified = optional_u64(&input, "unified", DEFAULT_UNIFIED)?.min(MAX_UNIFIED);
 
         let mut args = vec![
+            // Pin readable unicode paths, matching the status/diff pins: a repo config `core.quotepath=true` would otherwise C-quote non-ASCII filenames.
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "show".to_string(),
             "--no-color".to_string(),
             "--no-ext-diff".to_string(),
