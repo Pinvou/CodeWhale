@@ -162,8 +162,9 @@ pub fn init() -> Result<TuiLogGuard> {
                 // fall back to reopening the same path, or ultimately stderr.
                 match subscriber_file.try_clone() {
                     Ok(f) => Box::new(f),
-                    Err(e) => {
-                        tracing::warn!("Failed to clone log file handle: {e}, reopening");
+                    Err(_) => {
+                        // The formatter is already emitting an event here. Logging through
+                        // tracing would call this writer again before reaching the fallback.
                         match std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
