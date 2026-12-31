@@ -7229,7 +7229,8 @@ fn slash_mode_distinguishes_a_saved_startup_default_from_a_refusal() {
     .expect("seed a startup default that disagrees with the live mode");
 
     // Same live mode, different startup default: `/mode operate` is a real save.
-    let receipt = crate::commands::switch_mode(&mut app, AppMode::Operate);
+    let (receipt, changed) = crate::commands::switch_mode(&mut app, AppMode::Operate);
+    assert!(!changed);
     assert!(
         receipt.contains("saved as startup default"),
         "the save must be reported, got {receipt:?}"
@@ -7242,12 +7243,28 @@ fn slash_mode_distinguishes_a_saved_startup_default_from_a_refusal() {
 
     // Mid-turn the same command must be refused, and say so.
     app.is_loading = true;
-    let refusal = crate::commands::switch_mode(&mut app, AppMode::Plan);
+    let (refusal, changed) = crate::commands::switch_mode(&mut app, AppMode::Plan);
+    assert!(!changed);
     assert!(
         refusal.contains("locked while a turn is running"),
         "a refusal must not read like a save, got {refusal:?}"
     );
     assert_ne!(refusal, receipt);
+}
+
+#[test]
+fn mode_picker_selection_reports_an_approval_only_change() {
+    let mut app = App::new(test_options(false), &Config::default());
+    app.set_mode(AppMode::Agent);
+    app.set_agent_approval_posture(ApprovalMode::Suggest);
+    app.approval_mode = ApprovalMode::Bypass;
+    app.yolo = true;
+
+    let (_, changed) = crate::commands::switch_mode(&mut app, AppMode::Agent);
+
+    assert!(changed);
+    assert_eq!(app.mode, AppMode::Agent);
+    assert_eq!(app.approval_mode, ApprovalMode::Suggest);
 }
 
 /// The hotbar mode rows share the receipt: dispatching a row for the live mode

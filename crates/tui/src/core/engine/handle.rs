@@ -21,6 +21,23 @@ use super::{
     ReservedSteer, RuntimePermissionAuthority, SteerMessage, SteerWithdrawal, UserInputResponse,
 };
 
+#[derive(Clone, Copy)]
+enum RuntimeAuthorityPublication {
+    ModeEdit,
+    Permissions,
+    Turn,
+}
+
+impl RuntimeAuthorityPublication {
+    fn change_mode(changes_mode: bool) -> Self {
+        if changes_mode {
+            Self::ModeEdit
+        } else {
+            Self::Permissions
+        }
+    }
+}
+
 /// Bound on waiting for the engine to acknowledge an approval decision.
 /// A live engine answers quickly; this only backstops a wedged engine.
 pub(super) const APPROVAL_ACK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -196,15 +213,64 @@ impl EngineHandle {
         self.client_preflight_required
     }
 
-    /// Send an operation to the engine
+    /// Send an operation to the engine.
+    ///
+    /// Sending `Op::ChangeMode` publishes an explicit mode selection even when
+    /// the mode matches the caller's last observation. Hosts can publish
+    /// permissions independently with [`Self::try_update_runtime_permissions`].
     pub async fn send(&self, op: Op) -> Result<()> {
+        self.send_with_mode_intent(op, true).await
+    }
+
+    pub(crate) async fn send_with_mode_intent(&self, op: Op, changes_mode: bool) -> Result<()> {
         let authority = Self::change_mode_authority(&op);
+        let observed_mode = self.session_sync_mode_revision(&op);
         let permit = self.tx_op.reserve().await?;
         if let Some(authority) = authority {
-            self.publish_runtime_authority(authority);
+            self.publish_mode_and_wake(authority, changes_mode, || permit.send(op));
+        } else {
+            permit.send(Self::observe_session_sync(op, observed_mode));
         }
-        permit.send(op);
         Ok(())
+    }
+
+    fn session_sync_mode_revision(&self, operation: &Op) -> Option<u64> {
+        matches!(operation, Op::SyncSession { .. }).then(|| {
+            self.live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settled_mode_revision
+        })
+    }
+
+    fn observe_session_sync(operation: Op, revision: Option<u64>) -> Op {
+        if let Some(revision) = revision {
+            Op::SessionSyncModeObservation(Box::new(
+                crate::core::ops::SessionSyncModeObservation::new(operation, revision),
+            ))
+        } else {
+            operation
+        }
+    }
+
+    /// Submit one already admitted user message with its supplied mode and
+    /// approval posture. A permission edit while waiting or preparing can
+    /// restrict the turn or reject an incompatible submission. A mode-only
+    /// selection for future turns does not replace the admitted mode.
+    /// Other operations are rejected; use `send` for ordinary submission.
+    pub async fn send_mode_bound_message(&self, op: Op) -> Result<()> {
+        let revision = self.permission_revision();
+        let message = crate::core::ops::ModeBoundMessage::new(op, revision).ok_or_else(|| {
+            anyhow!("mode-bound submission requires an external-user SendMessage")
+        })?;
+        self.send(Op::ModeBoundSendMessage(Box::new(message))).await
+    }
+
+    pub(super) fn permission_revision(&self) -> u64 {
+        self.live_runtime_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_revision
     }
 
     /// Try to send an operation without blocking.
@@ -212,21 +278,129 @@ impl EngineHandle {
     /// Returns `Err` if the channel is full or closed.  Use this for
     /// non-critical, refresh-type ops (e.g. `Op::ListSubAgents`) that can
     /// safely be dropped and re-requested on the next drain cycle.
+    /// Like [`Self::send`], sending `Op::ChangeMode` publishes an explicit mode
+    /// selection. If its wake cannot be queued because the channel is full,
+    /// the selection may already have been published.
     pub fn try_send(&self, op: Op) -> Result<()> {
-        let authority = Self::change_mode_authority(&op);
-        let result = self.tx_op.try_send(op);
-        // A full channel already guarantees that the engine will wake and
-        // drain an operation. Publish the typed authority anyway: the drain
-        // applies pending authority before handling that queued operation, so
-        // a posture edit never blocks behind refresh traffic. A closed
-        // channel has no engine left to observe the update.
-        if !matches!(&result, Err(mpsc::error::TrySendError::Closed(_)))
-            && let Some(authority) = authority
-        {
-            self.publish_runtime_authority(authority);
+        self.try_send_with_mode_intent(op, true)
+    }
+
+    /// Publish the permission fields of a [`Op::ChangeMode`] operation.
+    ///
+    /// The operation's mode is ignored. This preserves both the current
+    /// admitted turn's mode and any standing mode chosen for subsequent turns.
+    /// Serialize the entire read-modify-publish operation with other edits.
+    /// The remaining permission fields are a full snapshot. Publishing an
+    /// old one can restore permissions revoked by a newer edit.
+    /// For a standalone guardrail arming change, use
+    /// [`Self::try_set_runtime_guardrail_arming`].
+    ///
+    /// As with [`Self::try_send`], a full mailbox may still accept the live
+    /// publication even when an extra wake cannot be queued.
+    pub fn try_update_runtime_permissions(&self, op: Op) -> Result<()> {
+        anyhow::ensure!(
+            matches!(op, Op::ChangeMode { .. }),
+            "runtime permission update requires ChangeMode"
+        );
+        self.try_send_with_mode_intent(op, false)
+    }
+
+    pub(crate) fn try_send_with_mode_intent(&self, op: Op, changes_mode: bool) -> Result<()> {
+        let Some(authority) = Self::change_mode_authority(&op) else {
+            if !matches!(&op, Op::SyncSession { .. }) {
+                self.tx_op.try_send(op)?;
+                return Ok(());
+            }
+            let observed_mode = self.session_sync_mode_revision(&op);
+            return match self.tx_op.try_reserve() {
+                Ok(permit) => {
+                    permit.send(Self::observe_session_sync(op, observed_mode));
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full(op).into())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(mpsc::error::TrySendError::Closed(op).into())
+                }
+            };
+        };
+        // Reserve a wake before publishing. The receiver must never consume
+        // the wake before the corresponding live authority is visible.
+        match self.tx_op.try_reserve() {
+            Ok(permit) => {
+                self.publish_mode_and_wake(authority, changes_mode, || permit.send(op));
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // A full mailbox permits live publication; if it drained
+                // during publication, retry the wake rather than losing it.
+                self.publish_mode_and_wake(authority, changes_mode, || {
+                    self.tx_op.try_send(op).map_err(anyhow::Error::from)
+                })
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed(op).into())
+            }
         }
-        result?;
-        Ok(())
+    }
+
+    /// Change only the session's live guardrail arming. A host must use this
+    /// entry for an independent arming control when using admitted messages;
+    /// `Op::ChangeMode` remains an explicit operating mode selection.
+    pub fn try_set_runtime_guardrail_arming(&self, armed: bool) -> Result<()> {
+        let permit = match self.tx_op.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(_)) => None,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(anyhow!("engine operation channel closed"));
+            }
+        };
+        let authority = {
+            let mut state = self
+                .live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bound_arming = state
+                .bound_authority
+                .as_ref()
+                .and_then(|bound| bound.ask_on_guardrail);
+            // An unset standing arming leaves the admitted session's value in effect.
+            if state.authority.ask_on_guardrail.or(bound_arming) == Some(armed)
+                && bound_arming.is_none_or(|current| current == armed)
+            {
+                return Ok(());
+            }
+            state.revision = state.revision.wrapping_add(1).max(1);
+            state.authority.ask_on_guardrail = Some(armed);
+            state.authority.clone()
+        };
+        // Distinguish an independent arming wake from an explicit mode edit.
+        // The receipt retains the existing protocol projection.
+        let receipt = Op::ChangeMode {
+            mode: authority.mode,
+            allow_shell: authority.allow_shell,
+            trust_mode: authority.trust_mode,
+            auto_approve: authority.auto_approve,
+            approval_mode: authority.approval_mode,
+            configured_sandbox_mode: authority.configured_sandbox_mode,
+            ask_on_guardrail: authority.ask_on_guardrail,
+        };
+        let wake = Op::GuardrailArmingWake(Box::new(crate::core::ops::GuardrailArmingWake::new(
+            receipt,
+        )));
+        if let Some(permit) = permit {
+            permit.send(wake);
+            return Ok(());
+        }
+        // The initially full mailbox might have drained during publication.
+        // Retry the wake so either a queued op or this one observes the update.
+        match self.tx_op.try_send(wake) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow!("engine operation channel closed"))
+            }
+        }
     }
 
     fn change_mode_authority(op: &Op) -> Option<LiveRuntimeAuthority> {
@@ -253,7 +427,39 @@ impl EngineHandle {
         ))
     }
 
-    fn publish_runtime_authority(&self, authority: LiveRuntimeAuthority) {
+    // Keep the lock out of the channel wake. A concurrent SyncSession may
+    // already be queued before this publisher sends its own wake, even
+    // when it started after the live state was updated.
+    pub(super) fn publish_mode_and_wake<R>(
+        &self,
+        authority: LiveRuntimeAuthority,
+        changes_mode: bool,
+        wake: impl FnOnce() -> R,
+    ) -> R {
+        let revision = self.publish_runtime_authority(
+            authority,
+            RuntimeAuthorityPublication::change_mode(changes_mode),
+        );
+        let result = wake();
+        if changes_mode {
+            let mut state = self
+                .live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A slower publisher cannot settle a newer selection. A full
+            // channel still leaves the live publication in effect.
+            if state.explicit_mode_revision == revision {
+                state.settled_mode_revision = revision;
+            }
+        }
+        result
+    }
+
+    fn publish_runtime_authority(
+        &self,
+        authority: LiveRuntimeAuthority,
+        publication: RuntimeAuthorityPublication,
+    ) -> u64 {
         let mut state = self
             .live_runtime_authority
             .lock()
@@ -271,7 +477,40 @@ impl EngineHandle {
             authority.ask_on_guardrail = state.authority.ask_on_guardrail;
         }
         state.revision = state.revision.wrapping_add(1).max(1);
+        // Only an explicit permission snapshot or changed controls can
+        // narrow a waiting bound message. Turn installs are not edits.
+        if matches!(publication, RuntimeAuthorityPublication::Permissions)
+            || (matches!(publication, RuntimeAuthorityPublication::ModeEdit)
+                && (authority.allow_shell != state.permission_snapshot.allow_shell
+                    || authority.trust_mode != state.permission_snapshot.trust_mode
+                    || authority.auto_approve != state.permission_snapshot.auto_approve
+                    || authority.approval_mode != state.permission_snapshot.approval_mode
+                    || authority.configured_sandbox_mode
+                        != state.permission_snapshot.configured_sandbox_mode))
+        {
+            state.permission_revision = state.revision;
+            state.permission_snapshot.clone_from(&authority);
+        }
+        match publication {
+            RuntimeAuthorityPublication::ModeEdit => {
+                state.explicit_mode_revision = state.revision;
+                state.explicit_mode = authority.mode;
+                state.permissions_only_pending = false;
+            }
+            RuntimeAuthorityPublication::Permissions => {
+                // The publisher's complete snapshot may have been read before
+                // a newer mode edit. A permissions-only update owns no mode.
+                authority.mode = state.authority.mode;
+                state.permissions_only_pending =
+                    !state.full_mode_pending || state.permissions_only_pending;
+            }
+            RuntimeAuthorityPublication::Turn => {
+                state.permissions_only_pending = false;
+            }
+        }
+        state.full_mode_pending = true;
         state.authority = authority;
+        state.revision
     }
 
     // Pinvou tri-mode safety added the ask-on-guardrail carrier; the
@@ -287,26 +526,37 @@ impl EngineHandle {
         configured_sandbox_mode: Option<String>,
         ask_on_guardrail: Option<bool>,
     ) {
-        self.publish_runtime_authority(LiveRuntimeAuthority::from_fields(
-            mode,
-            allow_shell,
-            trust_mode,
-            auto_approve,
-            approval_mode,
-            configured_sandbox_mode,
-            ask_on_guardrail,
-        ));
+        self.publish_runtime_authority(
+            LiveRuntimeAuthority::from_fields(
+                mode,
+                allow_shell,
+                trust_mode,
+                auto_approve,
+                approval_mode,
+                configured_sandbox_mode,
+                ask_on_guardrail,
+            ),
+            RuntimeAuthorityPublication::Turn,
+        );
     }
 
     /// Exact live permission authority for runtime approval and elevation
     /// gates. This is the same typed state the active engine turn drains.
     #[must_use]
     pub(crate) fn runtime_permission_authority(&self) -> RuntimePermissionAuthority {
-        self.live_runtime_authority
+        let state = self
+            .live_runtime_authority
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .authority
-            .permission_snapshot()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.full_mode_pending {
+            state.pending_full_authority().permission_snapshot()
+        } else {
+            state
+                .bound_authority
+                .as_ref()
+                .unwrap_or(&state.authority)
+                .permission_snapshot()
+        }
     }
 
     /// Reserve capacity for a runtime steer before it mutates durable state.

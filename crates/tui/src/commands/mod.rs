@@ -346,8 +346,8 @@ pub fn set_config_value(app: &mut App, key: &str, value: &str, persist: bool) ->
     groups::config::config::set_config_value(app, key, value, persist)
 }
 
-/// Switch the interaction mode (plan / work / operate).
-pub fn switch_mode(app: &mut App, mode: crate::tui::app::AppMode) -> String {
+/// Apply a mode selection, returning its receipt and whether live state changed.
+pub(crate) fn switch_mode(app: &mut App, mode: crate::tui::app::AppMode) -> (String, bool) {
     groups::config::config::switch_mode(app, mode)
 }
 

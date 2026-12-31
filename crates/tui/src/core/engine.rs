@@ -62,17 +62,16 @@ use crate::tools::spec::{
     RuntimeToolServices, SharedFileReadTracker, new_shared_file_read_tracker,
 };
 use crate::tools::subagent::{
-    FleetRole, ForegroundChildRegistry, Mailbox, MailboxMessage, SharedSubAgentManager,
-    SubAgentCompletion, SubAgentForkContext, SubAgentManager, SubAgentResult, SubAgentRuntime,
-    SubAgentStatus, agent_worker_owner_snapshot,
-    new_shared_subagent_manager_with_state_root_and_timeout,
+    ForegroundChildRegistry, Mailbox, MailboxMessage, SharedSubAgentManager, SubAgentCompletion,
+    SubAgentForkContext, SubAgentManager, SubAgentResult, SubAgentRuntime, SubAgentStatus,
+    agent_worker_owner_snapshot, new_shared_subagent_manager_with_state_root_and_timeout,
 };
 use crate::tools::todo::{SharedTodoList, new_shared_todo_list};
 use crate::tools::user_input::{UserInputRequest, UserInputResponse};
 use crate::tools::{ToolContext, ToolRegistryBuilder};
 use crate::tui::app::AppMode;
 use crate::utils::spawn_supervised;
-use crate::worker_profile::{ShellPolicy, WorkerRuntimeProfile};
+use crate::worker_profile::ShellPolicy;
 use crate::working_set::WorkingSet;
 
 #[cfg(test)]
@@ -91,6 +90,8 @@ use super::session::Session;
 use super::tool_parser;
 use super::turn::{TurnContext, post_turn_snapshot, pre_turn_snapshot};
 use crate::models::Role;
+#[cfg(test)]
+use crate::{tools::subagent::FleetRole, worker_profile::WorkerRuntimeProfile};
 
 const ENGINE_OP_CHANNEL_CAPACITY: usize = 32;
 const GOAL_CONTINUATION_FAILURE_DETAIL_MAX_BYTES: usize = 512;
@@ -1254,6 +1255,7 @@ pub struct Engine {
     config: EngineConfig,
     active_turn_tool_security: Option<Arc<TurnToolSecurityPolicy>>,
     control_plane_restricted: bool,
+    bound_permission_revision: Option<u64>,
     api_config: Config,
     /// Runtime-host authority consulted only when constructing a later turn
     /// descriptor (goal continuation, idle child completion, `/edit`). Active
@@ -1558,7 +1560,26 @@ impl LiveRuntimeAuthority {
 struct LiveRuntimeAuthorityState {
     revision: u64,
     applied_revision: u64,
+    // Tracks mode choices independently of turn and policy publications.
+    explicit_mode_revision: u64,
+    // Sync must not observe an explicit selection as preceding it until
+    // the publisher has finished its mailbox wake attempt.
+    settled_mode_revision: u64,
+    permission_revision: u64,
+    // This must remain paired with permission_revision. Ordinary turns
+    // install their own authority, including while a bound send waits.
+    permission_snapshot: LiveRuntimeAuthority,
+    explicit_mode: AppMode,
+    // Independent arming updates cannot replace an admitted mode.
+    full_mode_pending: bool,
+    // A permissions-only update affects the active bound turn without
+    // replacing its mode or leaking that mode into the standing session.
+    permissions_only_pending: bool,
     authority: LiveRuntimeAuthority,
+    // While a bound message is running, observers see its applied posture
+    // unless an explicit full-mode update is pending. A pending full update
+    // is observable before it is applied, as on ordinary turns.
+    bound_authority: Option<LiveRuntimeAuthority>,
 }
 
 impl LiveRuntimeAuthorityState {
@@ -1566,8 +1587,48 @@ impl LiveRuntimeAuthorityState {
         Self {
             revision: 0,
             applied_revision: 0,
+            explicit_mode_revision: 0,
+            settled_mode_revision: 0,
+            permission_revision: 0,
+            permission_snapshot: authority.clone(),
+            explicit_mode: authority.mode,
+            full_mode_pending: false,
+            permissions_only_pending: false,
             authority,
+            bound_authority: None,
         }
+    }
+
+    fn pending_full_authority(&self) -> LiveRuntimeAuthority {
+        let mut authority = self.authority.clone();
+        if self.permissions_only_pending
+            && let Some(bound) = &self.bound_authority
+        {
+            authority.mode = bound.mode;
+        }
+        authority
+    }
+}
+
+enum PendingRuntimeAuthority {
+    Full(LiveRuntimeAuthority),
+    GuardrailArming(bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeAuthorityChange {
+    Unchanged,
+    GuardrailArming,
+    ApprovalGrant,
+    Posture,
+}
+
+impl RuntimeAuthorityChange {
+    /// A remembered permission grant may arrive before the human response.
+    /// It cannot cancel that exact approval. Other plans must still be
+    /// evaluated anew under the changed approval profile.
+    fn invalidates_remaining(self) -> bool {
+        matches!(self, Self::Posture | Self::ApprovalGrant)
     }
 }
 
@@ -2116,6 +2177,7 @@ impl Engine {
         workspace: PathBuf,
         workspace_roots: Vec<PathBuf>,
         mode: AppMode,
+        observed_mode_revision: Option<u64>,
     ) {
         self.drop_all_steers().await;
         // Deferred tool activations belong to one
@@ -2221,7 +2283,22 @@ impl Engine {
         self.session.workspace = workspace.clone();
         self.session.workspace_roots =
             codewhale_core::normalize_workspace_roots(&workspace, &workspace_roots);
-        self.current_mode = mode;
+        {
+            let mut state = self
+                .live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if observed_mode_revision
+                .is_some_and(|revision| revision != state.explicit_mode_revision)
+            {
+                // A later explicit mode edit wins over the restored session's
+                // mode, even if an earlier mailbox drain consumed its wake.
+                self.current_mode = state.explicit_mode;
+            } else {
+                self.current_mode = mode;
+            }
+            state.authority.mode = self.current_mode;
+        }
         self.config.model.clone_from(&self.session.model);
         self.config.workspace = workspace.clone();
         self.config.workspace_roots = self.session.workspace_roots.clone();
@@ -2593,6 +2670,7 @@ impl Engine {
             config,
             active_turn_tool_security,
             control_plane_restricted,
+            bound_permission_revision: None,
             api_config: api_config.clone(),
             authoritative_route_config: None,
             deepseek_client,
@@ -2936,7 +3014,7 @@ impl Engine {
         approval_mode: crate::tui::approval::ApprovalMode,
         configured_sandbox_mode: Option<String>,
         ask_on_guardrail: Option<bool>,
-    ) {
+    ) -> RuntimeAuthorityChange {
         let authority = TurnAuthority::from_effective_fields(
             mode,
             allow_shell,
@@ -2945,14 +3023,18 @@ impl Engine {
             approval_mode,
         );
         let effective_approval = authority.approval_mode_for_session();
-        let mut changed = self.current_mode != authority.mode
+        let execution_changed = self.current_mode != authority.mode
             || self.session.allow_shell != authority.allow_shell
             || self.session.trust_mode != authority.trust_mode
+            || self.api_config.sandbox_mode != configured_sandbox_mode;
+        let grant_only = !execution_changed
+            && self.session.approval_mode == crate::tui::approval::ApprovalMode::Suggest
+            && effective_approval == crate::tui::approval::ApprovalMode::Bypass;
+        let posture_changed = execution_changed
             || self.session.auto_approve
                 != (authority.auto_approve
                     || effective_approval == crate::tui::approval::ApprovalMode::Bypass)
-            || self.session.approval_mode != effective_approval
-            || self.api_config.sandbox_mode != configured_sandbox_mode;
+            || self.session.approval_mode != effective_approval;
         self.api_config.sandbox_mode = configured_sandbox_mode;
         // The suffix below must key off an actual arming flip, not the mere
         // presence of the carrier: production always delivers `Some` here
@@ -2967,11 +3049,10 @@ impl Engine {
         {
             self.session.ask_on_guardrail = armed;
             arming_change = Some(armed);
-            changed = true;
         }
         self.apply_runtime_mode_policy(&authority);
-        if !changed {
-            return;
+        if !posture_changed && arming_change.is_none() {
+            return RuntimeAuthorityChange::Unchanged;
         }
         self.emit_session_updated().await;
         let mut status = format!(
@@ -2987,9 +3068,16 @@ impl Engine {
             });
         }
         let _ = self.tx_event.send(Event::status(status)).await;
+        if grant_only {
+            RuntimeAuthorityChange::ApprovalGrant
+        } else if posture_changed {
+            RuntimeAuthorityChange::Posture
+        } else {
+            RuntimeAuthorityChange::GuardrailArming
+        }
     }
 
-    fn take_pending_runtime_authority(&self) -> Option<LiveRuntimeAuthority> {
+    fn take_pending_runtime_authority(&self) -> Option<PendingRuntimeAuthority> {
         let mut state = self
             .live_runtime_authority
             .lock()
@@ -2997,8 +3085,22 @@ impl Engine {
         if state.applied_revision == state.revision {
             return None;
         }
+        let pending = if state.full_mode_pending {
+            PendingRuntimeAuthority::Full(state.pending_full_authority())
+        } else {
+            let armed = state
+                .authority
+                .ask_on_guardrail
+                .unwrap_or(self.session.ask_on_guardrail);
+            if let Some(bound) = state.bound_authority.as_mut() {
+                bound.ask_on_guardrail = Some(armed);
+            }
+            PendingRuntimeAuthority::GuardrailArming(armed)
+        };
         state.applied_revision = state.revision;
-        Some(state.authority.clone())
+        state.full_mode_pending = false;
+        state.permissions_only_pending = false;
+        Some(pending)
     }
 
     fn runtime_authority_snapshot(&self) -> LiveRuntimeAuthority {
@@ -3009,7 +3111,10 @@ impl Engine {
             .clone()
     }
 
-    async fn apply_runtime_authority(&mut self, authority: LiveRuntimeAuthority) {
+    async fn apply_runtime_authority(
+        &mut self,
+        authority: LiveRuntimeAuthority,
+    ) -> RuntimeAuthorityChange {
         self.apply_change_mode(
             authority.mode,
             authority.allow_shell,
@@ -3019,15 +3124,49 @@ impl Engine {
             authority.configured_sandbox_mode,
             authority.ask_on_guardrail,
         )
-        .await;
+        .await
     }
 
     async fn apply_pending_runtime_authority(&mut self) -> bool {
-        let Some(authority) = self.take_pending_runtime_authority() else {
-            return false;
+        self.drain_runtime_authority().await.is_some()
+    }
+
+    async fn drain_runtime_authority(&mut self) -> Option<RuntimeAuthorityChange> {
+        if self.bound_permission_revision.is_some()
+            && self
+                .live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bound_authority
+                .is_none()
+        {
+            // The admitted posture has not been installed yet. Keep standing
+            // changes available for restoration rather than applying them to
+            // the preparing message. Changes after TurnStarted remain live.
+            return None;
+        }
+        let authority = self.take_pending_runtime_authority()?;
+        let change = match authority {
+            PendingRuntimeAuthority::Full(authority) => {
+                self.apply_runtime_authority(authority).await
+            }
+            PendingRuntimeAuthority::GuardrailArming(armed) => {
+                if self.session.ask_on_guardrail == armed {
+                    return Some(RuntimeAuthorityChange::Unchanged);
+                }
+                self.session.ask_on_guardrail = armed;
+                self.emit_session_updated().await;
+                let state = if armed { "armed" } else { "disarmed" };
+                let status = format!(
+                    "Runtime policy changed to: {} / {} (guardrail prompts {state})",
+                    self.current_mode.description(),
+                    self.session.approval_mode.permission_chip_label()
+                );
+                let _ = self.tx_event.send(Event::status(status)).await;
+                RuntimeAuthorityChange::GuardrailArming
+            }
         };
-        self.apply_runtime_authority(authority).await;
-        true
+        Some(change)
     }
 
     fn record_applied_runtime_authority(&self, authority: &TurnAuthority) {
@@ -3044,12 +3183,85 @@ impl Engine {
             .live_runtime_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.bound_permission_revision.is_some() {
+            state.bound_authority = Some(applied);
+            return;
+        }
         // Never overwrite a newer, not-yet-applied user change with the turn
         // posture that preceded it.
         if state.revision == state.applied_revision || state.authority == applied {
             state.authority = applied;
             state.applied_revision = state.revision;
+            state.full_mode_pending = false;
+            state.permissions_only_pending = false;
+        } else if !state.full_mode_pending {
+            // Keep the newest independent arming request pending without
+            // treating the previous standing mode as another mode edit.
+            applied.ask_on_guardrail = state.authority.ask_on_guardrail;
+            state.authority = applied;
         }
+    }
+
+    fn start_bound_runtime_authority(&mut self, authority: &mut TurnAuthority) -> bool {
+        use crate::tui::approval::ApprovalMode;
+        let mut state = self
+            .live_runtime_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A wake may already have been drained while the message was queued.
+        // Compare the permission generation, not just the pending flags.
+        if self.bound_permission_revision != Some(state.permission_revision) {
+            let live = &state.permission_snapshot;
+            let admitted = authority.approval_mode_for_session();
+            let current = crate::core::authority::agent_approval_mode_for_turn(
+                live.auto_approve,
+                live.approval_mode,
+            );
+            // Do not silently replace the confirmed approval mode. In
+            // particular, Ask and Auto are not interchangeable.
+            if admitted != current
+                && admitted != ApprovalMode::Never
+                && current != ApprovalMode::Bypass
+            {
+                return false;
+            }
+            match (
+                self.api_config.sandbox_mode.as_deref(),
+                live.configured_sandbox_mode.as_deref(),
+            ) {
+                (Some("read-only"), _) | (_, None | Some("danger-full-access")) => {}
+                (old, new) if old == new => {}
+                (_, Some("read-only"))
+                | (
+                    None | Some("danger-full-access"),
+                    Some("workspace-write" | "external-sandbox"),
+                ) => {
+                    self.api_config
+                        .sandbox_mode
+                        .clone_from(&live.configured_sandbox_mode);
+                }
+                // Unrelated sandbox domains cannot be safely combined.
+                _ => return false,
+            }
+            authority.allow_shell &= live.allow_shell;
+            authority.trust_mode &= live.trust_mode;
+        }
+        // Capture arming and install under one lock. Subsequent edits stay live.
+        if state.revision != state.applied_revision
+            && let Some(armed) = state.authority.ask_on_guardrail
+        {
+            self.session.ask_on_guardrail = armed;
+        }
+        let mut admitted = LiveRuntimeAuthority::from_turn_authority(
+            authority,
+            self.api_config.sandbox_mode.clone(),
+        );
+        admitted.ask_on_guardrail = Some(self.session.ask_on_guardrail);
+        state.bound_authority = Some(admitted);
+        state.applied_revision = state.revision;
+        state.full_mode_pending = false;
+        state.permissions_only_pending = false;
+        true
     }
 
     fn apply_runtime_mode_policy(&mut self, authority: &TurnAuthority) {
@@ -3550,10 +3762,37 @@ impl Engine {
             // already full, its next queued operation is the wake-up: apply
             // the latest authority before doing any work under an obsolete
             // policy.
-            if matches!(&input, EngineRunInput::Operation(_)) {
+            if matches!(
+                &input,
+                EngineRunInput::Operation(_)
+                    | EngineRunInput::SubAgentCompletion(_)
+                    | EngineRunInput::ShellCompletionWake
+            ) {
                 self.apply_pending_runtime_authority().await;
             }
 
+            let (input, bound_revision, observed_mode_revision) = match input {
+                EngineRunInput::Operation(op) => match *op {
+                    Op::ModeBoundSendMessage(message) => {
+                        let (message, revision) = message.into_parts();
+                        (
+                            EngineRunInput::Operation(Box::new(message)),
+                            Some(revision),
+                            None,
+                        )
+                    }
+                    Op::SessionSyncModeObservation(sync) => {
+                        let (operation, revision) = sync.into_parts();
+                        (
+                            EngineRunInput::Operation(Box::new(operation)),
+                            None,
+                            Some(revision),
+                        )
+                    }
+                    other => (EngineRunInput::Operation(Box::new(other)), None, None),
+                },
+                other => (other, None, None),
+            };
             match input {
                 EngineRunInput::IdleRetirement(request) => {
                     if self.accept_idle_shutdown(request).await {
@@ -3588,6 +3827,12 @@ impl Engine {
                     self.handle_idle_shell_completion_wake().await;
                 }
                 EngineRunInput::Operation(op) => match *op {
+                    Op::ModeBoundSendMessage(_) => {
+                        unreachable!("mode-bound message already unpacked")
+                    }
+                    Op::SessionSyncModeObservation(_) => {
+                        unreachable!("session sync observation already unpacked")
+                    }
                     Op::SendMessage {
                         content,
                         mode,
@@ -3640,6 +3885,7 @@ impl Engine {
                             self.exact_dispatch_policy(),
                             allowed_tools,
                         );
+                        self.bound_permission_revision = bound_revision;
                         self.handle_send_message(
                             content,
                             mode,
@@ -3668,6 +3914,19 @@ impl Engine {
                             self.config.allowed_tools = previous_allowed_tools;
                         }
                         self.active_turn_tool_security = configured_security;
+                        if bound_revision.is_some() {
+                            self.bound_permission_revision = None;
+                            let authority = {
+                                let mut state = self
+                                    .live_runtime_authority
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                state.bound_authority = None;
+                                state.authority.clone()
+                            };
+                            self.apply_runtime_authority(authority).await;
+                            self.apply_pending_runtime_authority().await;
+                        }
                     }
                     Op::ContinueGoal {
                         dynamic_tools,
@@ -3972,11 +4231,17 @@ impl Engine {
                     }
                     Op::ChangeMode { .. } => {
                         // The mailbox payload may predate a newer posture that
-                        // was published while the channel was full. Apply the
-                        // single live snapshot so a stale queued ChangeMode
-                        // can never roll authority backward.
-                        let authority = self.runtime_authority_snapshot();
-                        self.apply_runtime_authority(authority).await;
+                        // was published while the channel was full. Reapply
+                        // the live snapshot if an earlier operation (such as
+                        // SyncSession) consumed the pending change before
+                        // installing its own mode.
+                        if !self.apply_pending_runtime_authority().await {
+                            let authority = self.runtime_authority_snapshot();
+                            self.apply_runtime_authority(authority).await;
+                        }
+                    }
+                    Op::GuardrailArmingWake(_) => {
+                        self.apply_pending_runtime_authority().await;
                     }
                     Op::SetDisallowedTools { tools } => {
                         self.config.disallowed_tools = tools;
@@ -4077,6 +4342,7 @@ impl Engine {
                             workspace,
                             workspace_roots,
                             mode,
+                            observed_mode_revision,
                         )
                         .await;
                     }
@@ -5838,7 +6104,7 @@ impl Engine {
                 .with_todos(self.config.todos.clone())
                 .with_parent_completion_tx(self.tx_subagent_completion.clone())
                 .with_runtime_cost_owner(self.config.compaction.runtime_cost_owner.as_deref())
-                .with_parent_mode(input_policy.mode)
+                .with_engine_parent_mode(input_policy.mode, self.config.disallowed_tools.as_deref())
                 .with_approval_receipt_store(self.approval_receipt_store.clone())
                 .with_permission_posture(
                     self.session.approval_mode,
@@ -5850,14 +6116,6 @@ impl Engine {
                 // bind the parent's own; the handle shares the live rulesets,
                 // so mid-session updates stay effective.
                 .with_exec_policy_engine(self.config.exec_policy_engine.clone());
-                if matches!(input_policy.mode, AppMode::Plan) {
-                    rt.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
-                }
-                // #4042: stamp the session's --disallowed-tools onto the parent
-                // runtime so every model-spawned sub-agent inherits the deny-list
-                // (plan-mode role override above is intentionally before this).
-                rt.worker_profile
-                    .seed_operator_denies(self.config.disallowed_tools.as_deref());
                 if let Some(context) = fork_context_for_runtime.clone() {
                     rt = rt.with_fork_context(context);
                 }
@@ -6140,7 +6398,7 @@ impl Engine {
             }
         }
 
-        let input_policy = effective_input_policy(
+        let mut input_policy = effective_input_policy(
             provenance,
             mode,
             &content,
@@ -6167,6 +6425,35 @@ impl Engine {
         if let Some(status) = input_policy.status() {
             let _ = self.tx_event.send(Event::status(status)).await;
         }
+        if self.bound_permission_revision.is_some()
+            && !self.start_bound_runtime_authority(&mut input_policy)
+        {
+            self.sync_unstarted_goal_for_terminal_projection(
+                goal_objective.as_deref(),
+                goal_token_budget,
+                goal_status,
+            );
+            let message =
+                "Permissions changed during turn preparation. Confirm the mode and send again."
+                    .to_owned();
+            self.reject_unstarted_submission(
+                submission_id,
+                ErrorEnvelope::new(
+                    ErrorCategory::Authorization,
+                    ErrorSeverity::Error,
+                    false,
+                    "turn_permissions_changed",
+                    message.clone(),
+                ),
+            )
+            .await;
+            let outcome = SendMessageOutcome::NotStarted {
+                error: Some(message),
+            };
+            self.reconcile_non_completed_goal_turn(&outcome).await;
+            return outcome;
+        }
+
         // Create turn context first so the fresh cancellation token can be
         // installed under this turn's identity and the start event includes a
         // stable turn id. The token swap and the identity swap are one atomic
@@ -7549,7 +7836,7 @@ impl Engine {
         let allow_shell = self.session.allow_shell && !matches!(mode, AppMode::Plan);
         let shell_policy = shell_policy_for_mode(mode, allow_shell);
         let tool_context = self.build_tool_context(mode, self.session.auto_approve);
-        let mut rt = SubAgentRuntime::new(
+        let rt = SubAgentRuntime::new(
             client,
             self.session.model.clone(),
             tool_context,
@@ -7575,7 +7862,7 @@ impl Engine {
         .with_todos(self.config.todos.clone())
         .with_parent_completion_tx(self.tx_subagent_completion.clone())
         .with_runtime_cost_owner(self.config.compaction.runtime_cost_owner.as_deref())
-        .with_parent_mode(mode)
+        .with_engine_parent_mode(mode, self.config.disallowed_tools.as_deref())
         .with_approval_receipt_store(self.approval_receipt_store.clone())
         .with_permission_posture(
             self.session.approval_mode,
@@ -7587,11 +7874,6 @@ impl Engine {
         // parent's own; the handle shares the live rulesets, so mid-session
         // updates stay effective.
         .with_exec_policy_engine(self.config.exec_policy_engine.clone());
-        if matches!(mode, AppMode::Plan) {
-            rt.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
-        }
-        rt.worker_profile
-            .seed_operator_denies(self.config.disallowed_tools.as_deref());
         Some(rt)
     }
 
@@ -7632,6 +7914,12 @@ impl Engine {
         ));
         context.shell_network_denied_hint = matches!(authority.mode, AppMode::Plan)
             .then(|| PLAN_SHELL_NETWORK_DENIED_HINT.to_string());
+        context.capture_delegated_permission_posture(
+            authority.mode,
+            authority.approval_mode_for_session(),
+            self.session.ask_on_guardrail,
+            self.config.disallowed_tools.as_deref(),
+        );
         Some(context)
     }
 
@@ -7774,6 +8062,12 @@ impl Engine {
         if matches!(authority.mode, AppMode::Plan) {
             ctx = ctx.with_shell_network_denied_hint(PLAN_SHELL_NETWORK_DENIED_HINT);
         }
+        ctx.capture_delegated_permission_posture(
+            authority.mode,
+            authority.approval_mode_for_session(),
+            self.session.ask_on_guardrail,
+            self.config.disallowed_tools.as_deref(),
+        );
         ctx
     }
 
@@ -9411,20 +9705,26 @@ fn tool_ask_rule_decision_for_context(
         | crate::tui::approval::ApprovalMode::Suggest => AskForApproval::OnFailure,
     };
     let decision = exec_policy_engine
-        .check(ExecPolicyContext {
-            command,
-            cwd: judged_cwd.as_ref(),
-            tool: Some(tool_name),
-            path,
-            ask_for_approval,
-            sandbox_mode: None,
-            // `check` prepends the judged cwd itself and dedupes, so pass the
-            // full normalized session set (primary included): ask/deny scope
-            // matching keeps spanning every declared root even when the
-            // judged cwd differs from the session primary (an exec `cwd:`
-            // operand), while allow rules stay narrowed to the judged cwd.
-            workspace_roots: codewhale_core::normalize_workspace_roots(workspace, workspace_roots),
-        })
+        .check_with_approval_mode(
+            ExecPolicyContext {
+                command,
+                cwd: judged_cwd.as_ref(),
+                tool: Some(tool_name),
+                path,
+                ask_for_approval,
+                sandbox_mode: None,
+                // `check` prepends the judged cwd itself and dedupes, so pass the
+                // full normalized session set (primary included): ask/deny scope
+                // matching keeps spanning every declared root even when the
+                // judged cwd differs from the session primary (an exec `cwd:`
+                // operand), while allow rules stay narrowed to the judged cwd.
+                workspace_roots: codewhale_core::normalize_workspace_roots(
+                    workspace,
+                    workspace_roots,
+                ),
+            },
+            approval_mode,
+        )
         .ok()?;
     if !decision.allow {
         // Pinvou tri-mode safety: when the host has armed interactive

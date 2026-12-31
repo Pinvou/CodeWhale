@@ -541,6 +541,13 @@ writes. For parallel research or inspection use a read-only role (`explore`,
 read-only children claim no scope and never contend. The spawn-time
 contention refusal names this path.
 
+Plan mode can continue a parked read-only child from a checkpoint. Switch to
+an execution mode before resuming a parked writer, so it can restore its
+original write scope. Sending a follow-up to an already-running child keeps
+that child's existing permissions. A checkpoint without saved worker
+permissions remains available for inspection. Resume requires the saved
+permissions, including after history cleanup or when loading older records.
+
 ## Child budgets (steps, wall time)
 
 Per-child run budgets are no longer per-call schema fields (#5324). They come

@@ -4335,6 +4335,7 @@ async fn sync_session_leaves_installed_route_limits_untouched() {
             tmp.path().to_path_buf(),
             Vec::new(),
             AppMode::Agent,
+            None,
         )
         .await;
 
@@ -8782,15 +8783,14 @@ fn off_turn_subagent_runtime_seeds_both_operator_deny_ledgers() {
 /// The in-turn construction (`build_turn_tool_registry_and_catalog`) is the
 /// path every model-spawned child takes, and the off-turn pin above cannot
 /// reach its seeding line: the built registry exposes no handle to the
-/// runtime it was handed. Both engine construction sites seed through the
-/// same call, so every `SubAgentRuntime::new` in engine.rs must be followed
-/// by that call before the next construction — a source pin, in the shape
+/// runtime it was handed. Both sites pass the configured deny list to the
+/// parent profile builder. Check each construction separately so one site
+/// cannot cover for another — a source pin, in the shape
 /// of `composer_bang_ask_rule_site_forwards_session_workspace_roots`.
 #[test]
 fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
     let src = include_str!("../engine.rs");
     let cut = &src[..src.find("mod tests").unwrap_or(src.len())];
-    let seed = ".seed_operator_denies(self.config.disallowed_tools.as_deref())";
     let sites: Vec<usize> = cut
         .match_indices("SubAgentRuntime::new(")
         .map(|(at, _)| at)
@@ -8804,7 +8804,15 @@ fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
     let unseeded: Vec<usize> = sites
         .iter()
         .zip(bounds.skip(1))
-        .filter(|(start, end)| !cut[**start..*end].contains(seed))
+        .filter(|(start, end)| {
+            !cut[**start..*end].lines().any(|line| {
+                matches!(
+                    line.trim(),
+                    ".with_engine_parent_mode(input_policy.mode, self.config.disallowed_tools.as_deref())"
+                        | ".with_engine_parent_mode(mode, self.config.disallowed_tools.as_deref())"
+                )
+            })
+        })
         .map(|(start, _)| cut[..*start].matches('\n').count() + 1)
         .collect();
     assert!(
@@ -9418,16 +9426,35 @@ async fn injected_model_drives_real_engine_navigation_trajectory() {
 
 #[tokio::test]
 async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approval() {
+    for publication in [
+        "no_update",
+        "disarm",
+        "disarm_deny",
+        "unchanged",
+        "arm",
+        "remember",
+        "revoke",
+    ] {
+        assert_approval_survives_publication(publication).await;
+    }
+}
+
+async fn assert_approval_survives_publication(publication: &str) {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
     const COMMAND: &str = "echo elevated > escalation.txt";
     let workspace = tempdir().expect("tempdir");
+    let mut calls = vec![(
+        "call-escalated-bash",
+        "bash",
+        r#"{"command":"echo elevated > escalation.txt","sandbox_permissions":"workspace-write","justification":"the exact command writes the requested workspace proof"}"#,
+    )];
+    if matches!(publication, "remember" | "revoke" | "disarm") {
+        calls.push(("later-write", "bash",
+            r#"{"command":"echo later > later.txt","sandbox_permissions":"workspace-write","justification":"a separate write without approval"}"#));
+    }
     let mock = std::sync::Arc::new(MockLlmClient::new(vec![
-        canned::tool_call_turn(
-            "call-escalated-bash",
-            "bash",
-            r#"{"command":"echo elevated > escalation.txt","sandbox_permissions":"workspace-write","justification":"the exact command writes the requested workspace proof"}"#,
-        ),
+        tool_batch_turn(&calls),
         canned::simple_text_turn("Escalated command complete."),
     ]));
     let client: crate::core::model_client::SharedModelClient = mock.clone();
@@ -9436,8 +9463,19 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
         ..Config::default()
     };
     let mut engine_config = deterministic_engine_config(workspace.path());
-    engine_config.exec_policy_engine = ask_rule_engine(COMMAND);
+    engine_config.exec_policy_engine = if publication == "disarm_deny" {
+        let mut rule = codewhale_execpolicy::ToolAskRule::exec_shell(COMMAND);
+        rule.action = codewhale_execpolicy::PermissionAction::Deny;
+        codewhale_execpolicy::ExecPolicyEngine::with_rulesets(vec![
+            codewhale_execpolicy::Ruleset::user(vec![], vec![]).with_ask_rules(vec![rule]),
+        ])
+    } else {
+        ask_rule_engine(COMMAND)
+    };
     let (engine, handle) = Engine::new_with_model_client(engine_config, &config, client);
+    if matches!(publication, "disarm" | "disarm_deny") {
+        handle.try_set_runtime_guardrail_arming(true).unwrap();
+    }
     let task = tokio::spawn(engine.run());
     handle
         .send(external_user_message_op(
@@ -9449,6 +9487,8 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
         .expect("send escalation journey");
 
     let mut approved_result = None;
+    let mut denied = Vec::new();
+    let mut second_prompt = false;
     let mut rx = handle.rx_event.write().await;
     loop {
         let event = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
@@ -9472,20 +9512,79 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
                     "the sandbox grant must not hide the typed ask rule: {description}"
                 );
                 assert!(
-                    description.contains("Typed ask rule"),
+                    description.contains(if publication == "disarm_deny" {
+                        "Guardrail approval requested"
+                    } else {
+                        "Typed ask rule"
+                    }),
                     "the typed ask rule must not hide the sandbox grant: {description}"
                 );
                 assert!(
                     !workspace.path().join("escalation.txt").exists(),
                     "approval must happen before execution"
                 );
+                if matches!(publication, "remember" | "revoke") {
+                    handle
+                        .try_update_runtime_permissions(Op::ChangeMode {
+                            mode: AppMode::Agent,
+                            allow_shell: publication != "revoke",
+                            trust_mode: false,
+                            auto_approve: true,
+                            approval_mode: crate::tui::approval::ApprovalMode::Bypass,
+                            configured_sandbox_mode: config.sandbox_mode.clone(),
+                            ask_on_guardrail: None,
+                        })
+                        .expect("remember permission before approving the parked call");
+                } else if publication != "no_update" {
+                    handle
+                        .try_set_runtime_guardrail_arming(publication == "arm")
+                        .expect("publish arming while the exact call is awaiting approval");
+                }
                 handle
                     .approve_tool_call(&id)
                     .await
                     .expect("approve exact escalated call");
             }
             Event::ToolCallComplete { id, result, .. } if id == "call-escalated-bash" => {
-                approved_result = Some(result.expect("approved escalation result"));
+                if matches!(publication, "revoke" | "disarm_deny") {
+                    let error = result.expect_err("a restored block must invalidate approval");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Runtime permission posture changed")
+                    );
+                    denied.push(id);
+                } else {
+                    approved_result = Some(result.expect("approved escalation result"));
+                }
+            }
+            Event::ApprovalRequired { id, .. }
+                if id == "later-write" && publication == "disarm" =>
+            {
+                assert!(!second_prompt);
+                second_prompt = true;
+                handle
+                    .approve_tool_call(&id)
+                    .await
+                    .expect("approve second escalation separately");
+            }
+            Event::ToolCallComplete { id, result, .. }
+                if id == "later-write" && publication == "disarm" =>
+            {
+                assert!(second_prompt);
+                assert!(result.expect("second approval survives disarming").success);
+            }
+            Event::ToolCallComplete { id, result, .. } if id == "later-write" => {
+                let error = result.expect_err("the next batch still uses a stale execution plan");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Runtime permission posture changed")
+                );
+                denied.push(id);
+            }
+            Event::ApprovalRequired { id, .. } => {
+                panic!("unexpected approval request for {id}");
             }
             Event::TurnComplete { status, error, .. } => {
                 assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
@@ -9496,16 +9595,31 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
     }
     drop(rx);
 
-    let result = approved_result.expect("paired escalated tool result");
-    assert!(result.success, "{result:?}");
-    assert!(
-        result
-            .content
-            .contains("approved by the user with an adjusted execution policy"),
-        "{}",
-        result.content
-    );
-    assert!(workspace.path().join("escalation.txt").exists());
+    assert_eq!(second_prompt, publication == "disarm");
+    assert_eq!(workspace.path().join("later.txt").exists(), second_prompt);
+    if publication == "disarm_deny" {
+        assert_eq!(denied, ["call-escalated-bash"]);
+        assert!(!workspace.path().join("escalation.txt").exists());
+    } else if publication == "revoke" {
+        assert_eq!(denied, ["call-escalated-bash", "later-write"]);
+        assert!(!workspace.path().join("escalation.txt").exists());
+    } else {
+        if publication == "remember" {
+            assert_eq!(denied, ["later-write"]);
+        } else {
+            assert!(denied.is_empty());
+        }
+        let result = approved_result.expect("paired escalated tool result");
+        assert!(result.success, "{result:?}");
+        assert!(
+            result
+                .content
+                .contains("approved by the user with an adjusted execution policy"),
+            "{}",
+            result.content
+        );
+        assert!(workspace.path().join("escalation.txt").exists());
+    }
     assert_eq!(mock.call_count(), 2);
     handle.send(Op::Shutdown).await.expect("shutdown engine");
     task.await.expect("engine task");
@@ -20645,6 +20759,602 @@ async fn change_mode_refreshes_session_prompt_and_updates_session() {
 }
 
 #[tokio::test]
+async fn forkguard_mode_bound_message_restores_profiles_before_idle_child_followup() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tools::subagent::SubAgentCompletion;
+    use crate::tui::approval::ApprovalMode;
+    use codewhale_execpolicy::{PermissionAction, Ruleset, ToolAskRule};
+
+    let workspace = tempdir().expect("workspace");
+    fs::write(
+        workspace.path().join("fixture.txt"),
+        "isolated policy fixture",
+    )
+    .unwrap();
+    let model = Arc::new(MockLlmClient::new(vec![
+        canned::tool_call_turn("bound-read", "read", r#"{"path":"fixture.txt"}"#),
+        canned::simple_text_turn("bound complete"),
+        canned::tool_call_turn("idle-read", "read", r#"{"path":"fixture.txt"}"#),
+        canned::simple_text_turn("idle complete"),
+    ]));
+    let config = deterministic_engine_config(workspace.path());
+    let mut deny = ToolAskRule::file_path("read_file", "fixture.txt");
+    deny.action = PermissionAction::Deny;
+    config.exec_policy_engine.set_approval_profile_rulesets(
+        Ruleset::user(vec![], vec![]).with_ask_rules(vec![deny]),
+        Ruleset::user(vec![], vec![]),
+    );
+    let api = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(config, &api, model.clone());
+    let completion_tx = engine.tx_subagent_completion.clone();
+    let owner_session_id = engine.session.id.clone();
+    // The standing setting has changed before the user submission reaches the
+    // engine. The admitted message still requests bypass, and the next
+    // autonomous child-completion turn must use the standing profile.
+    handle
+        .try_send(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: true,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(false),
+        })
+        .unwrap();
+    let mut op = external_user_message_op("Read the isolated fixture", AppMode::Agent, &api);
+    if let Op::SendMessage {
+        auto_approve,
+        approval_mode,
+        ..
+    } = &mut op
+    {
+        *auto_approve = true;
+        *approval_mode = ApprovalMode::Bypass;
+    } else {
+        unreachable!()
+    }
+    assert!(
+        handle
+            .send_mode_bound_message(Op::ListSubAgents)
+            .await
+            .is_err()
+    );
+    handle.send_mode_bound_message(op).await.unwrap();
+    let run = tokio::spawn(engine.run());
+    let read_result = async |id: &str| {
+        let mut result = None;
+        let mut events = handle.rx_event.write().await;
+        loop {
+            let event = tokio::time::timeout(model_turn_event_timeout(), events.recv())
+                .await
+                .unwrap()
+                .expect("engine event");
+            match event {
+                Event::ToolCallComplete {
+                    id: observed,
+                    result: value,
+                    ..
+                } if observed == id => {
+                    result = Some(value.is_ok());
+                }
+                Event::TurnComplete { .. } => {
+                    break result.expect("the fixture read was evaluated");
+                }
+                _ => {}
+            }
+        }
+    };
+    assert!(
+        read_result("bound-read").await,
+        "admitted bypass profile permits the isolated fixture read"
+    );
+    // A queued snapshot acts as a barrier after the SendMessage processing,
+    // including restoration, without starting a replacement turn.
+    handle.get_session_snapshot().await.unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Suggest
+    );
+    completion_tx
+        .send(SubAgentCompletion {
+            owner_session_id,
+            agent_id: "fixture-child".into(),
+            payload: "isolated child result".into(),
+        })
+        .unwrap();
+    assert!(
+        !read_result("idle-read").await,
+        "idle follow-up must use the restored non-bypass profile"
+    );
+    assert_eq!(model.call_count(), 4);
+    handle.send(Op::Shutdown).await.unwrap();
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_interruption_restores_standing_authority() {
+    assert_mode_bound_interrupt_restores_standing_authority(false).await;
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_interruption_restores_synced_mode() {
+    assert_mode_bound_interrupt_restores_standing_authority(true).await;
+}
+
+async fn assert_mode_bound_interrupt_restores_standing_authority(from_sync: bool) {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(FirstRequestGatedGoalModelClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        request_entered: entered.clone(),
+        release_request: Arc::new(tokio::sync::Notify::new()),
+    });
+    let api = goal_custom_route_config();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &api,
+        model.clone(),
+    );
+    if from_sync {
+        handle
+            .send(Op::SyncSession {
+                session_id: Some("bound-standing-sync".to_string()),
+                messages: Vec::new(),
+                system_prompt: None,
+                system_prompt_override: false,
+                model: engine.session.model.clone(),
+                workspace: workspace.path().to_path_buf(),
+                workspace_roots: Vec::new(),
+                mode: AppMode::Plan,
+            })
+            .await
+            .unwrap();
+        handle.try_set_runtime_guardrail_arming(true).unwrap();
+    } else {
+        handle
+            .try_send(Op::ChangeMode {
+                mode: AppMode::Plan,
+                allow_shell: false,
+                trust_mode: false,
+                auto_approve: false,
+                approval_mode: ApprovalMode::Suggest,
+                configured_sandbox_mode: None,
+                ask_on_guardrail: Some(false),
+            })
+            .unwrap();
+    }
+    let mut message =
+        external_user_message_op("Start the interruptible fixture turn", AppMode::Agent, &api);
+    if let Op::SendMessage {
+        auto_approve,
+        approval_mode,
+        ..
+    } = &mut message
+    {
+        *auto_approve = true;
+        *approval_mode = ApprovalMode::Bypass;
+    } else {
+        unreachable!()
+    }
+    handle.send_mode_bound_message(message).await.unwrap();
+    let run = tokio::spawn(engine.run());
+    tokio::time::timeout(model_turn_event_timeout(), entered.notified())
+        .await
+        .expect("admitted request entered the provider");
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Bypass
+    );
+    handle.cancel();
+    let snapshot = tokio::time::timeout(model_turn_event_timeout(), handle.get_session_snapshot())
+        .await
+        .expect("interrupted bound turn settled")
+        .expect("post-interruption snapshot");
+    assert_eq!(snapshot.mode, "plan");
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Suggest
+    );
+    assert_eq!(
+        handle
+            .live_runtime_authority
+            .lock()
+            .unwrap()
+            .authority
+            .ask_on_guardrail,
+        Some(from_sync)
+    );
+    // A subsequent independent arming update must not revive the cancelled
+    // turn's bypass posture.
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    handle.get_session_snapshot().await.unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Suggest
+    );
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    handle.send(Op::Shutdown).await.unwrap();
+    tokio::time::timeout(model_turn_event_timeout(), run)
+        .await
+        .expect("engine shut down")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_initial_arming_does_not_invalidate_the_turn() {
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    assert!(!engine.session.ask_on_guardrail);
+    assert_eq!(engine.runtime_authority_snapshot().ask_on_guardrail, None);
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    assert!(
+        engine.start_bound_runtime_authority(&mut TurnAuthority::from_effective_fields(
+            AppMode::Agent,
+            true,
+            false,
+            false,
+            crate::tui::approval::ApprovalMode::Suggest,
+        ))
+    );
+
+    handle.try_set_runtime_guardrail_arming(false).unwrap();
+    assert!(!engine.apply_pending_runtime_authority().await);
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert!(engine.session.ask_on_guardrail);
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_uses_the_permission_edit_not_a_preceding_turn_install() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().unwrap();
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let initial = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        true,
+        true,
+        ApprovalMode::Bypass,
+    );
+    let edit = |mode, shell, sandbox| Op::ChangeMode {
+        mode,
+        allow_shell: shell,
+        trust_mode: shell,
+        auto_approve: true,
+        approval_mode: ApprovalMode::Bypass,
+        configured_sandbox_mode: sandbox,
+        ask_on_guardrail: None,
+    };
+    handle
+        .try_update_runtime_permissions(edit(AppMode::Agent, true, None))
+        .unwrap();
+    engine.apply_pending_runtime_authority().await;
+    let revision = handle.permission_revision();
+    handle
+        .try_update_runtime_permissions(edit(AppMode::Agent, false, Some("read-only".into())))
+        .unwrap();
+    engine.apply_pending_runtime_authority().await;
+    let restricted = handle.permission_revision();
+
+    // An older queued ordinary turn installs its own route and posture.
+    engine.api_config.sandbox_mode = None;
+    engine.apply_runtime_mode_policy(&initial);
+    handle
+        .try_send(edit(AppMode::Plan, false, Some("read-only".into())))
+        .unwrap();
+    assert_eq!(handle.permission_revision(), restricted);
+    engine.apply_pending_runtime_authority().await;
+    engine.api_config.sandbox_mode = None;
+    engine.apply_runtime_mode_policy(&initial);
+    engine.bound_permission_revision = Some(revision);
+    let mut accepted = initial;
+    assert!(engine.start_bound_runtime_authority(&mut accepted));
+    assert!(!accepted.allow_shell && !accepted.trust_mode);
+    assert_eq!(accepted.mode, AppMode::Agent);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_rejects_revocation_even_after_the_wake_was_drained() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().unwrap();
+    let api = Config::default();
+    let model = Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
+        "later turn",
+    )]));
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &api,
+        model.clone(),
+    );
+    let mut message = external_user_message_op_with_submission(
+        "Withdraw before dispatch",
+        AppMode::Agent,
+        &api,
+        Some("cancelled".into()),
+    );
+    if let Op::SendMessage {
+        auto_approve,
+        approval_mode,
+        ..
+    } = &mut message
+    {
+        *auto_approve = true;
+        *approval_mode = ApprovalMode::Bypass;
+    }
+    handle.send_mode_bound_message(message).await.unwrap();
+    handle
+        .try_update_runtime_permissions(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: Some("read-only".to_owned()),
+            ask_on_guardrail: None,
+        })
+        .unwrap();
+    let run = tokio::spawn(engine.run());
+    {
+        let mut events = handle.rx_event.write().await;
+        loop {
+            let event = tokio::time::timeout(model_turn_event_timeout(), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                Event::TurnStarted { .. } => panic!("revoked turn started"),
+                Event::TurnComplete {
+                    submission_id,
+                    turn_id,
+                    status,
+                    error,
+                    ..
+                } => {
+                    assert_eq!(submission_id.as_deref(), Some("cancelled"));
+                    assert!(turn_id.is_none());
+                    assert_eq!(status, TurnOutcomeStatus::Failed);
+                    assert!(error.unwrap().contains("Permissions changed"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(model.call_count(), 0);
+    handle
+        .send_mode_bound_message(external_user_message_op("later turn", AppMode::Agent, &api))
+        .await
+        .unwrap();
+    tokio::time::timeout(model_turn_event_timeout(), wait_for_turn_complete(&handle))
+        .await
+        .unwrap();
+    assert_eq!(model.call_count(), 1);
+    handle.send(Op::Shutdown).await.unwrap();
+    tokio::time::timeout(model_turn_event_timeout(), run)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_later_live_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let config = deterministic_engine_config(workspace.path());
+    let (mut engine, handle) = Engine::new(config, &Config::default());
+    engine.api_config.sandbox_mode = Some("read-only".to_string());
+
+    // Simulate a setting publication while the admitted message prepares its
+    // route and emits pre-start events. Its independent controls still apply.
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    handle
+        .try_update_runtime_permissions(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(true),
+        })
+        .unwrap();
+    assert!(!engine.apply_pending_runtime_authority().await);
+    let mut admitted = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        false,
+        ApprovalMode::Suggest,
+    );
+    assert!(engine.start_bound_runtime_authority(&mut admitted));
+    engine.apply_runtime_mode_policy(&admitted);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Suggest);
+    assert!(!engine.session.allow_shell);
+    assert!(engine.session.ask_on_guardrail);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Suggest
+    );
+    assert!(!engine.apply_pending_runtime_authority().await);
+
+    // A guardrail-only update is not a request to apply the different
+    // standing mode to the running admitted message.
+    handle.try_set_runtime_guardrail_arming(false).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert!(!engine.session.ask_on_guardrail);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Suggest);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+    // Republishing the applied arming must leave the active turn's authority
+    // unchanged, otherwise the turn loop rejects an already-approved tool.
+    handle.try_set_runtime_guardrail_arming(false).unwrap();
+    assert!(!engine.apply_pending_runtime_authority().await);
+
+    // A full publication after the bound start remains a normal live change.
+    handle
+        .try_send(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Auto,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(false),
+        })
+        .unwrap();
+    // A later arming-only publication must not erase the pending full mode.
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Auto
+    );
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Auto);
+    assert!(!engine.session.allow_shell);
+    assert!(engine.session.ask_on_guardrail);
+    assert_eq!(engine.api_config.sandbox_mode, None);
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Auto
+    );
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_keeps_route_sandbox_across_publication_timing() {
+    use crate::sandbox::SandboxPolicy;
+    use crate::tui::approval::ApprovalMode;
+
+    for published_before_route in [true, false] {
+        let workspace = tempdir().expect("workspace");
+        let config = deterministic_engine_config(workspace.path());
+        let (mut engine, handle) = Engine::new(config, &Config::default());
+        let standing_edit = || Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(true),
+        };
+        if published_before_route {
+            handle.try_send(standing_edit()).unwrap();
+            assert!(engine.apply_pending_runtime_authority().await);
+        }
+
+        engine.bound_permission_revision = Some(handle.permission_revision());
+        engine.api_config.sandbox_mode = Some("read-only".to_string());
+        if !published_before_route {
+            handle.try_send(standing_edit()).unwrap();
+        }
+        let mut admitted = TurnAuthority::from_effective_fields(
+            AppMode::Agent,
+            true,
+            false,
+            false,
+            ApprovalMode::Suggest,
+        );
+        assert!(engine.start_bound_runtime_authority(&mut admitted));
+        engine.apply_runtime_mode_policy(&admitted);
+
+        let registry = ToolRegistryBuilder::new()
+            .build(engine.build_tool_context(engine.current_mode, engine.session.auto_approve));
+        let context = engine.live_tool_context(Some(&registry)).unwrap();
+        assert!(matches!(
+            context.elevated_sandbox_policy,
+            Some(SandboxPolicy::ReadOnly)
+        ));
+        assert!(engine.session.ask_on_guardrail);
+    }
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_keeps_resolved_sandbox_and_does_not_elevate_on_arming() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    // The installed resolved-route Config may be more restrictive than the
+    // earlier standing default, even with no runtime setting publication.
+    engine.api_config.sandbox_mode = Some("read-only".to_string());
+    let mut admitted = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        true,
+        ApprovalMode::Bypass,
+    );
+    assert!(engine.start_bound_runtime_authority(&mut admitted));
+    engine.apply_runtime_mode_policy(&admitted);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+
+    // Simulate a separate preparing Auto turn while the standing mode is
+    // Yolo. A guardrail-only edit after start may not elevate it.
+    engine.bound_permission_revision = None;
+    {
+        let mut state = engine.live_runtime_authority.lock().unwrap();
+        state.bound_authority = None;
+    }
+    let yolo = || Op::ChangeMode {
+        mode: AppMode::Agent,
+        allow_shell: true,
+        trust_mode: false,
+        auto_approve: true,
+        approval_mode: ApprovalMode::Bypass,
+        configured_sandbox_mode: None,
+        ask_on_guardrail: Some(false),
+    };
+    handle.try_send(yolo()).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    let mut admitted = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        false,
+        ApprovalMode::Auto,
+    );
+    assert!(engine.start_bound_runtime_authority(&mut admitted));
+    engine.apply_runtime_mode_policy(&admitted);
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Auto
+    );
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Auto);
+    assert!(engine.session.ask_on_guardrail);
+
+    // Explicit re-selection of the same standing mode is still a live edit.
+    handle.try_send(yolo()).unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Bypass
+    );
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
+    assert!(!engine.session.ask_on_guardrail);
+}
+
+#[tokio::test]
 async fn live_runtime_authority_applies_latest_posture_and_sandbox_before_tools() {
     use crate::sandbox::SandboxPolicy;
     use crate::tui::approval::ApprovalMode;
@@ -22001,7 +22711,6 @@ async fn edit_last_turn_preserves_current_mode() {
     };
     let (engine, handle) = Engine::new(config, &api_config);
 
-    let run = tokio::spawn(engine.run());
     let seeded_messages = vec![
         Message {
             role: Role::User,
@@ -22050,6 +22759,10 @@ async fn edit_last_turn_preserves_current_mode() {
         })
         .await
         .expect("send edit");
+    // Drive the real mailbox with all three operations already queued. The
+    // first operation can consume the latest live mode before installing its
+    // session, so the explicit mode wake must preserve the latest edit.
+    let run = tokio::spawn(engine.run());
     // The replacement turn the edit replays must echo the edit's own
     // correlation token, not the one of any earlier turn.
     {
@@ -22095,6 +22808,441 @@ async fn edit_last_turn_preserves_current_mode() {
     );
     handle.send(Op::Shutdown).await.expect("shutdown engine");
     run.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn forkguard_arming_wake_does_not_replace_synced_session_mode() {
+    let workspace = tempdir().expect("workspace");
+    let (engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    assert_eq!(engine.current_mode, AppMode::Agent);
+    handle
+        .send(Op::SyncSession {
+            session_id: Some("arming-sync-test".to_string()),
+            messages: Vec::new(),
+            system_prompt: None,
+            system_prompt_override: false,
+            model: "deepseek-v4-pro".to_string(),
+            workspace: workspace.path().to_path_buf(),
+            workspace_roots: Vec::new(),
+            mode: AppMode::Plan,
+        })
+        .await
+        .unwrap();
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle
+        .send(Op::GetSessionSnapshot {
+            tx: std::sync::Arc::new(std::sync::Mutex::new(Some(tx))),
+        })
+        .await
+        .unwrap();
+    let run = tokio::spawn(engine.run());
+    let snapshot = tokio::time::timeout(model_turn_event_timeout(), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.mode, "plan");
+    {
+        let state = handle.live_runtime_authority.lock().unwrap();
+        assert_eq!(state.authority.ask_on_guardrail, Some(true));
+        assert_eq!(state.applied_revision, state.revision);
+        assert!(!state.full_mode_pending);
+    }
+    handle.send(Op::Shutdown).await.unwrap();
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn forkguard_sync_then_mode_then_arming_preserves_last_explicit_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let observed_revision = handle
+        .live_runtime_authority
+        .lock()
+        .unwrap()
+        .explicit_mode_revision;
+    handle
+        .try_send(Op::ChangeMode {
+            mode: AppMode::Plan,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(false),
+        })
+        .unwrap();
+    // Explicit mode may be drained before the earlier sync finishes.
+    assert!(engine.apply_pending_runtime_authority().await);
+    engine
+        .apply_synced_session(
+            Some("mode-arming-order".to_string()),
+            Vec::new(),
+            None,
+            false,
+            engine.session.model.clone(),
+            workspace.path().to_path_buf(),
+            Vec::new(),
+            AppMode::Agent,
+            Some(observed_revision),
+        )
+        .await;
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, AppMode::Plan);
+    assert!(engine.session.ask_on_guardrail);
+    assert_eq!(engine.runtime_authority_snapshot().mode, AppMode::Plan);
+    assert_eq!(
+        engine.runtime_authority_snapshot().ask_on_guardrail,
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn forkguard_sync_cannot_overtake_an_explicit_mode_publication() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().unwrap();
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let model = engine.session.model.clone();
+    let sync = || Op::SyncSession {
+        session_id: None,
+        messages: Vec::new(),
+        system_prompt: None,
+        system_prompt_override: false,
+        model: model.clone(),
+        workspace: workspace.path().to_owned(),
+        workspace_roots: Vec::new(),
+        mode: AppMode::Agent,
+    };
+    let mode = || Op::ChangeMode {
+        mode: AppMode::Plan,
+        allow_shell: false,
+        trust_mode: false,
+        auto_approve: false,
+        approval_mode: ApprovalMode::Suggest,
+        configured_sandbox_mode: None,
+        ask_on_guardrail: None,
+    };
+    let permit = handle.tx_op.reserve().await.unwrap();
+    let selected = LiveRuntimeAuthority::from_fields(
+        AppMode::Plan,
+        false,
+        false,
+        false,
+        ApprovalMode::Suggest,
+        None,
+        None,
+    );
+    handle.publish_mode_and_wake(selected, true, || {
+        // Another sender queues a restore between live publication and wake.
+        handle.try_send(sync()).unwrap();
+        permit.send(mode());
+    });
+    assert!(engine.apply_pending_runtime_authority().await);
+    let Op::SessionSyncModeObservation(first) = engine.rx_op.try_recv().unwrap() else {
+        panic!("restore should precede the wake");
+    };
+    engine
+        .apply_synced_session(
+            None,
+            Vec::new(),
+            None,
+            false,
+            model.clone(),
+            workspace.path().to_owned(),
+            Vec::new(),
+            AppMode::Agent,
+            Some(first.into_parts().1),
+        )
+        .await;
+    assert_eq!(engine.current_mode, AppMode::Plan);
+    assert!(matches!(engine.rx_op.try_recv(), Ok(Op::ChangeMode { .. })));
+
+    // A genuinely later restore may still choose its own mode.
+    handle.send(sync()).await.unwrap();
+    let Op::SessionSyncModeObservation(later) = engine.rx_op.try_recv().unwrap() else {
+        panic!("missing later restore");
+    };
+    engine
+        .apply_synced_session(
+            None,
+            Vec::new(),
+            None,
+            false,
+            model.clone(),
+            workspace.path().to_owned(),
+            Vec::new(),
+            AppMode::Agent,
+            Some(later.into_parts().1),
+        )
+        .await;
+    assert_eq!(engine.current_mode, AppMode::Agent);
+}
+
+#[tokio::test]
+async fn forkguard_sync_observes_the_mode_before_waiting_for_mailbox_capacity() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let later_mode = if engine.current_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    while handle.try_send(Op::ListSubAgents).is_ok() {}
+    let mut sync = Box::pin(handle.send(Op::SyncSession {
+        session_id: None,
+        messages: Vec::new(),
+        system_prompt: None,
+        system_prompt_override: false,
+        model: engine.session.model.clone(),
+        workspace: workspace.path().to_path_buf(),
+        workspace_roots: Vec::new(),
+        mode: engine.current_mode,
+    }));
+    assert!(futures_util::poll!(sync.as_mut()).is_pending());
+    // A full mailbox still allows the explicit change to publish its authority.
+    assert!(
+        handle
+            .try_send(Op::ChangeMode {
+                mode: later_mode,
+                allow_shell: false,
+                trust_mode: false,
+                auto_approve: false,
+                approval_mode: ApprovalMode::Suggest,
+                configured_sandbox_mode: None,
+                ask_on_guardrail: None,
+            })
+            .is_err()
+    );
+    engine.rx_op.recv().await.expect("release one mailbox slot");
+    sync.await.unwrap();
+    let mut observed = None;
+    while let Ok(op) = engine.rx_op.try_recv() {
+        if let Op::SessionSyncModeObservation(observation) = op {
+            observed = Some(observation.into_parts().1);
+        }
+    }
+    assert_eq!(observed, Some(0));
+    assert_ne!(
+        handle
+            .live_runtime_authority
+            .lock()
+            .unwrap()
+            .explicit_mode_revision,
+        0
+    );
+}
+
+#[tokio::test]
+async fn forkguard_sync_keeps_restored_mode_when_only_permission_posture_changed() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let mode = if engine.current_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    handle
+        .try_send_with_mode_intent(
+            Op::ChangeMode {
+                mode: engine.current_mode,
+                allow_shell: false,
+                trust_mode: false,
+                auto_approve: false,
+                approval_mode: ApprovalMode::Never,
+                configured_sandbox_mode: None,
+                ask_on_guardrail: None,
+            },
+            false,
+        )
+        .unwrap();
+    engine
+        .apply_synced_session(
+            Some("restored-mode".to_owned()),
+            Vec::new(),
+            None,
+            false,
+            engine.session.model.clone(),
+            workspace.path().to_path_buf(),
+            Vec::new(),
+            mode,
+            Some(0),
+        )
+        .await;
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, mode);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
+}
+
+#[tokio::test]
+async fn forkguard_sync_does_not_replace_a_reselected_standing_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let standing_mode = engine.current_mode;
+    let restored_mode = if standing_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    handle
+        .send(Op::SyncSession {
+            session_id: Some("pending-restore".to_owned()),
+            messages: Vec::new(),
+            system_prompt: None,
+            system_prompt_override: false,
+            model: engine.session.model.clone(),
+            workspace: workspace.path().to_path_buf(),
+            workspace_roots: Vec::new(),
+            mode: restored_mode,
+        })
+        .await
+        .unwrap();
+    handle
+        .try_send(Op::ChangeMode {
+            mode: standing_mode,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: None,
+        })
+        .unwrap();
+    handle.publish_turn_authority(
+        restored_mode,
+        false,
+        false,
+        false,
+        ApprovalMode::Never,
+        None,
+        None,
+    );
+    let Op::SessionSyncModeObservation(observation) = engine.rx_op.recv().await.unwrap() else {
+        panic!("session sync must preserve its observation");
+    };
+    let (sync, revision) = observation.into_parts();
+    let Op::SyncSession {
+        session_id,
+        messages,
+        system_prompt,
+        system_prompt_override,
+        model,
+        workspace,
+        workspace_roots,
+        mode,
+    } = sync
+    else {
+        panic!("expected a session sync");
+    };
+    engine
+        .apply_synced_session(
+            session_id,
+            messages,
+            system_prompt,
+            system_prompt_override,
+            model,
+            workspace,
+            workspace_roots,
+            mode,
+            Some(revision),
+        )
+        .await;
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, standing_mode);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
+}
+
+#[tokio::test]
+async fn forkguard_permission_publish_cannot_restore_an_old_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    assert!(handle.try_update_runtime_permissions(Op::Shutdown).is_err());
+    assert!(matches!(
+        engine.rx_op.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let old_mode = engine.current_mode;
+    let selected_mode = if old_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    let update = |mode, approval_mode| Op::ChangeMode {
+        mode,
+        approval_mode,
+        allow_shell: false,
+        trust_mode: false,
+        auto_approve: false,
+        configured_sandbox_mode: None,
+        ask_on_guardrail: None,
+    };
+
+    handle
+        .try_send(update(selected_mode, ApprovalMode::Suggest))
+        .unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    handle
+        .try_update_runtime_permissions(update(old_mode, ApprovalMode::Never))
+        .unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, selected_mode);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
+
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    assert!(
+        engine.start_bound_runtime_authority(&mut TurnAuthority::from_effective_fields(
+            old_mode,
+            false,
+            false,
+            false,
+            ApprovalMode::Never,
+        ))
+    );
+    handle
+        .try_update_runtime_permissions(update(selected_mode, ApprovalMode::Suggest))
+        .unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(
+        engine.current_mode, old_mode,
+        "the admitted turn still owns its mode"
+    );
+    assert_eq!(
+        engine.runtime_authority_snapshot().mode,
+        selected_mode,
+        "the independent standing mode remains available after the turn"
+    );
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -32441,7 +33589,7 @@ fn engine_handle_try_send_does_not_block_when_op_channel_is_full() {
     use tokio::sync::mpsc;
 
     // Create a channel with the smallest possible capacity.
-    let (tx_op, _rx_op) = mpsc::channel::<Op>(1);
+    let (tx_op, rx_op) = mpsc::channel::<Op>(1);
 
     // Construct a minimal EngineHandle with the tiny channel.
     let cancel_token = CancellationToken::new();
@@ -32483,6 +33631,25 @@ fn engine_handle_try_send_does_not_block_when_op_channel_is_full() {
         .tx_op
         .try_send(Op::ListSubAgents)
         .expect("first send should succeed");
+    let sync_op = || Op::SyncSession {
+        session_id: Some("sync-full-mailbox".to_string()),
+        messages: Vec::new(),
+        system_prompt: None,
+        system_prompt_override: false,
+        model: "test-model".to_string(),
+        workspace: PathBuf::new(),
+        workspace_roots: Vec::new(),
+        mode: AppMode::Plan,
+    };
+    for operation in [Op::ListSubAgents, sync_op()] {
+        let error = handle.try_send(operation).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<mpsc::error::TrySendError<Op>>(),
+            Some(mpsc::error::TrySendError::Full(
+                Op::ListSubAgents | Op::SyncSession { .. }
+            ))
+        ));
+    }
 
     // A live posture update must publish immediately even though its wake-up
     // cannot fit. The already-queued operation will wake the engine, which
@@ -32496,7 +33663,12 @@ fn engine_handle_try_send_does_not_block_when_op_channel_is_full() {
         configured_sandbox_mode: None,
         ask_on_guardrail: None,
     });
-    assert!(result.is_err(), "try_send should fail when channel is full");
+    assert!(matches!(
+        result
+            .unwrap_err()
+            .downcast_ref::<mpsc::error::TrySendError<Op>>(),
+        Some(mpsc::error::TrySendError::Full(Op::ChangeMode { .. }))
+    ));
     let authority = handle.runtime_permission_authority();
     assert_eq!(
         authority.approval_mode,
@@ -32516,6 +33688,16 @@ fn engine_handle_try_send_does_not_block_when_op_channel_is_full() {
             .is_none(),
         "cancellation authority remains visible even when its wake-up op cannot fit"
     );
+    drop(rx_op);
+    for operation in [Op::ListSubAgents, sync_op()] {
+        let error = handle.try_send(operation).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<mpsc::error::TrySendError<Op>>(),
+            Some(mpsc::error::TrySendError::Closed(
+                Op::ListSubAgents | Op::SyncSession { .. }
+            ))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -38796,6 +39978,7 @@ async fn forkguard_sync_session_clears_the_recorded_turn_meta_posture() {
             workspace.path().to_path_buf(),
             Vec::new(),
             AppMode::Agent,
+            None,
         )
         .await;
     assert_eq!(
