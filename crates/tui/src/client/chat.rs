@@ -4083,7 +4083,7 @@ fn emit_chat_tool_results(
             ));
             continue;
         };
-        let (image, omitted) =
+        let (images, omitted) =
             crate::image_attach::provider_tool_result_image_refs(Some(&content_blocks));
         let content = crate::image_attach::tool_result_text_with_omission(&content, omitted);
         let wire_result = compact_tool_result_for_wire(
@@ -4107,7 +4107,7 @@ fn emit_chat_tool_results(
             });
         }
         out.push(tool_msg);
-        if let Some((mime_type, data)) = image {
+        for (mime_type, data) in images {
             deferred_tool_result_images.push(json!({
                 "type": "text",
                 "text": format!(
@@ -14379,11 +14379,19 @@ mod image_block_wire_tests {
                     tool_use_id: "call_image_1".to_string(),
                     content: "screenshot captured".to_string(),
                     is_error: Some(false),
-                    content_blocks: Some(vec![serde_json::json!({
-                        "type": "image",
-                        "mime_type": "image/png",
-                        "data": "QUJD",
-                    })]),
+                    content_blocks: Some(vec![
+                        serde_json::json!({
+                            "type": "image",
+                            "mime_type": "image/png",
+                            "data": "QUJD",
+                        }),
+                        serde_json::json!({
+                            "type": "image",
+                            "mime_type": "image/png",
+                            "data": "REVG",
+                            "artifact_path": "/fixture/local-only.png",
+                        }),
+                    ]),
                 }],
             },
         ];
@@ -14413,6 +14421,8 @@ mod image_block_wire_tests {
                 .as_str()
                 .is_some_and(|text| text.contains("read") && text.contains("call_image_1"))
         );
+        assert_eq!(parts[3]["image_url"]["url"], "data:image/png;base64,REVG");
+        assert!(!body.body.to_string().contains("local-only.png"));
     }
 
     #[test]

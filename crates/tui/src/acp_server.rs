@@ -506,6 +506,16 @@ where
                                 write_session_update(writer, session_id, text.to_string()).await?;
                             }
                         match event {
+                            StreamEvent::LegacyReplayImagesOmitted => {
+                                // ACP clients receive the notice as a display chunk. Keep it
+                                // out of the assistant history accumulated for model replay.
+                                let settings = crate::settings::Settings::load().unwrap_or_default();
+                                let message = crate::localization::tr(
+                                    crate::localization::resolve_locale(&settings.locale),
+                                    crate::localization::MessageId::LegacyReplayImageOmitted,
+                                );
+                                write_session_update(writer, session_id, format!("{message}\n\n")).await?;
+                            }
                             StreamEvent::ContentBlockStart {
                                 index,
                                 content_block: ContentBlockStart::ToolUse { id, name, input, ..},
@@ -5046,6 +5056,53 @@ mod tests {
         assert!(lines.iter().any(|v| v["params"]["update"]["sessionUpdate"]
             == "agent_message_chunk"
             && v["params"]["update"]["content"]["text"] == "The version is 9.9.9"));
+    }
+
+    #[tokio::test]
+    async fn acp_first_round_refusal_streams_text_without_committing_a_partial_turn() {
+        let (_dir, registry) = workspace_registry();
+        let events = [
+            Ok(text_delta("Visible before refusal.")),
+            Err(crate::client::responses::tool_continuation_unverified()),
+        ];
+        let scripted = ScriptedStreams::new(vec![Box::pin(futures_util::stream::iter(events))]);
+        let mut reader = lines_from("");
+        let mut out = Vec::new();
+        let error = run_agentic_prompt_turn(
+            AcpTurnContext {
+                config: &Config::default(),
+                model: "test-model",
+                session_id: "sess_1",
+                tool_registry: &registry,
+                response_id_policy: JsonRpcResponseIdPolicy::Preserve,
+            },
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Check this".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            &mut reader,
+            &mut out,
+            |_msgs| scripted.next(),
+        )
+        .await
+        .expect_err("first round refuses the tool");
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Visible before refusal.")
+        );
+        assert!(error.partial_messages.is_none());
+        assert_eq!(
+            error
+                .source
+                .downcast_ref::<crate::error_taxonomy::ErrorEnvelope>()
+                .unwrap()
+                .code,
+            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+        );
     }
 
     #[tokio::test]

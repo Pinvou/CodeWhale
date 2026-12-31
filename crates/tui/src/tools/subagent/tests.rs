@@ -18944,6 +18944,94 @@ async fn tool_call_then_invalid_request_chat_client() -> (DeepSeekClient, Arc<At
     (client, calls)
 }
 #[tokio::test]
+async fn responses_child_refusal_keeps_usage_and_prefix_without_a_resume_handle() {
+    use crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    let server = MockServer::start().await;
+    let frames = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_child\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_child\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Child prefix only.\"}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"id\":\"fc_child\"}],\"usage\":{\"input_tokens\":13,\"output_tokens\":2}}}\n\n",
+    );
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(frames),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempdir().unwrap();
+    let id = "agent_refusal";
+    let mut runtime = stub_runtime();
+    runtime.model = "gpt-6-sol".to_owned();
+    runtime.context = ToolContext::new(tmp.path());
+    runtime.manager = new_shared_subagent_manager(tmp.path().to_owned(), 1);
+    runtime
+        .manager
+        .write()
+        .await
+        .register_worker(make_worker_spec(id, tmp.path().to_owned()));
+    {
+        let _env_lock = crate::test_support::lock_test_env();
+        let config = crate::test_support::custom_named_table_config(
+            "pinvou_responses",
+            Some("responses"),
+            &format!("{}/v1", server.uri()),
+            "fixture-key",
+            &runtime.model,
+        );
+        runtime.client = DeepSeekClient::new(&config).unwrap();
+        runtime.api_config = Some(Arc::new(config));
+    }
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut code = None;
+    let result = run_subagent(
+        &runtime,
+        id.to_owned(),
+        FleetRole::Worker,
+        "Check the current state".to_owned(),
+        make_assignment(),
+        None,
+        false,
+        Instant::now(),
+        2,
+        None,
+        None,
+        rx,
+        &mut code,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        code.as_deref(),
+        Some(RESPONSES_TOOL_CONTINUATION_UNVERIFIED)
+    );
+    let SubAgentStatus::Failed(reason) = &result.status else {
+        panic!("unexpected child status: {:?}", result.status);
+    };
+    assert_eq!(reason.matches("[error]").count(), 1);
+    assert_eq!(result.result.as_ref(), Some(reason));
+    assert!(!reason.contains("Child prefix only."));
+    assert!(result.checkpoint.is_none() && result.needs_input.is_none());
+    let manager = runtime.manager.read().await;
+    let usage = &manager.worker_records[id].usage;
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (Some(13), Some(2), Some(15))
+    );
+    let messages = load_subagent_transcript_artifact(&manager.state_root, id).unwrap();
+    assert!(matches!(messages.last(), Some(Message {
+        role: Role::InterruptedAssistant, content
+    }) if matches!(content.as_slice(), [ContentBlock::Text { text, .. }] if text == "Child prefix only.")));
+}
+
+#[tokio::test]
 async fn fatal_provider_failure_mid_run_parks_a_continuable_checkpoint() {
     // R4 (finish-operator 2026-08-02): the Fatal arm used to return bare
     // Err — no checkpoint, no transcript — stranding every completed step

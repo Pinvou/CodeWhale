@@ -9316,6 +9316,7 @@ impl RuntimeThreadManager {
                 && matches!(
                     &event,
                     EngineEvent::Status { .. }
+                        | EngineEvent::LegacyReplayImageOmitted { .. }
                         | EngineEvent::McpSessionBoot { .. }
                         | EngineEvent::SessionUpdated { .. }
                         | EngineEvent::AgentList { .. }
@@ -10348,7 +10349,8 @@ impl RuntimeThreadManager {
                     }
                     drop(projection);
                 }
-                EngineEvent::Status { message } => {
+                EngineEvent::Status { message }
+                | EngineEvent::LegacyReplayImageOmitted { message } => {
                     let item = TurnItemRecord {
                         schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,
                         id: format!("item_{}", &Uuid::new_v4().to_string()[..8]),

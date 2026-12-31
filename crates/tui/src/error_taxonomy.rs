@@ -4,6 +4,26 @@ use std::fmt;
 use crate::llm_client::LlmError;
 use crate::tools::spec::ToolError;
 
+pub(crate) const RESPONSES_TOOL_CONTINUATION_UNVERIFIED: &str =
+    "responses_tool_continuation_unverified";
+
+/// Extra context for a continuation refusal that keeps the public error code.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "[error] {}: Tool call skipped because this Responses route has no replay scope. Check the endpoint or host replay policy.",
+    RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+)]
+pub(crate) struct ResponsesReplayScopeMissing;
+
+/// Completed usage and visible text from a refusal that never released tools.
+#[derive(Debug, thiserror::Error)]
+#[error("Responses tool continuation was refused after receiving a partial response")]
+pub(crate) struct ResponsesRefusalReceipt {
+    pub(crate) id: String,
+    pub(crate) visible_text: Vec<crate::models::ContentBlock>,
+    pub(crate) usage: crate::models::Usage,
+}
+
 /// Broad category for typed error handling and policy decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,6 +295,13 @@ pub fn envelope_for_llm_error(error: anyhow::Error, display_message: String) -> 
 }
 
 pub(crate) fn structured_llm_error_code(error: anyhow::Error) -> Option<String> {
+    // The Responses adapter produces this envelope directly. Retain its
+    // identity when a caller reports model failures outside the turn loop.
+    if let Some(envelope) = error.downcast_ref::<ErrorEnvelope>()
+        && envelope.code == RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+    {
+        return Some(envelope.code.clone());
+    }
     if error.is::<ProviderStreamError>() || error.is::<LlmError>() {
         Some(envelope_for_llm_error(error, String::new()).code)
     } else {
@@ -691,6 +718,21 @@ mod quota_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_refusal_keeps_its_structured_model_error_code() {
+        let refusal = crate::client::responses::tool_continuation_unverified;
+        for error in [refusal(), refusal().context(ResponsesReplayScopeMissing)] {
+            assert_eq!(
+                structured_llm_error_code(error).as_deref(),
+                Some(RESPONSES_TOOL_CONTINUATION_UNVERIFIED)
+            );
+        }
+        assert!(
+            structured_llm_error_code(anyhow::anyhow!(RESPONSES_TOOL_CONTINUATION_UNVERIFIED))
+                .is_none()
+        );
+    }
 
     #[test]
     fn forkguard_provider_stream_frames_keep_error_identity_and_display() {

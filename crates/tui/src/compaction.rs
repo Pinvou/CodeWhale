@@ -510,10 +510,20 @@ pub(crate) fn restore_compaction_checkpoint(
 }
 
 pub(crate) fn estimate_tokens_for_message(message: &Message, include_thinking: bool) -> usize {
+    estimate_message_tokens(message, include_thinking, false, None)
+}
+
+fn estimate_message_tokens(
+    message: &Message,
+    include_thinking: bool,
+    bound_last_round: bool,
+    pruned_tool_results: Option<&HashMap<usize, &str>>,
+) -> usize {
     message
         .content
         .iter()
-        .map(|c| match c {
+        .enumerate()
+        .map(|(block_index, c)| match c {
             ContentBlock::Text { text, .. } => text.len() / 4,
             ContentBlock::Thinking {
                 thinking,
@@ -530,7 +540,18 @@ pub(crate) fn estimate_tokens_for_message(message: &Message, include_thinking: b
                 // `reasoning_details` entries all go back verbatim. Counting
                 // all of it errs high on providers that drop a subset, which
                 // compacts slightly early rather than overflowing.
-                let bytes = thinking.len()
+                let thinking_bytes = if bound_last_round && signature.is_none() {
+                    retained_block_truncation(
+                        "thinking block",
+                        thinking,
+                        last_round::LAST_ROUND_THINKING_MAX_CHARS,
+                    )
+                    .as_ref()
+                    .map_or(thinking.len(), String::len)
+                } else {
+                    thinking.len()
+                };
+                let bytes = thinking_bytes
                     + signature.as_deref().map_or(0, str::len)
                     + state.as_ref().map_or(0, |s| s.encrypted_content.len())
                     + redacted_data.as_deref().map_or(0, str::len)
@@ -562,15 +583,35 @@ pub(crate) fn estimate_tokens_for_message(message: &Message, include_thinking: b
                 content_blocks,
                 ..
             } => {
-                let images = content_blocks.as_ref().map_or(0, |blocks| {
-                    blocks
-                        .iter()
-                        .filter(|block| {
-                            block.get("type").and_then(serde_json::Value::as_str) == Some("image")
-                        })
-                        .count()
-                });
-                content.len() / 4 + images * IMAGE_TOKEN_ESTIMATE
+                let (content, content_blocks) =
+                    match pruned_tool_results.and_then(|results| results.get(&block_index)) {
+                        Some(summary) => (*summary, None),
+                        None => (content.as_str(), content_blocks.as_ref()),
+                    };
+                let bounded = if bound_last_round {
+                    retained_block_truncation(
+                        "tool result",
+                        content,
+                        last_round::LAST_ROUND_TOOL_RESULT_MAX_CHARS,
+                    )
+                } else {
+                    None
+                };
+                let images = if bounded.is_some() {
+                    0
+                } else {
+                    content_blocks.map_or(0, |blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| {
+                                block.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("image")
+                            })
+                            .count()
+                    })
+                };
+                bounded.as_ref().map_or(content.len(), String::len) / 4
+                    + images * IMAGE_TOKEN_ESTIMATE
             }
             // An inline image is real input the model pays for; estimating it
             // at 0 undercounts the budget and risks overflow in image-heavy
@@ -583,6 +624,27 @@ pub(crate) fn estimate_tokens_for_message(message: &Message, include_thinking: b
             | ContentBlock::CodeExecutionToolResult { .. } => 0,
         })
         .sum::<usize>()
+}
+
+fn mixed_witness_tokens(message: &Message) -> usize {
+    let replay_bytes = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Thinking {
+                state: Some(state), ..
+            } => Some(crate::client::mixed_responses_replay_bytes(state)),
+            _ => None,
+        })
+        .fold(0usize, usize::saturating_add);
+    replay_bytes.div_ceil(4)
+}
+
+fn estimate_message_tokens_for_pressure(message: &Message) -> usize {
+    // Count the approximate wire size of the retained assistant output,
+    // excluding the storage envelope. Actual outbound budgeting adds only
+    // the verified replay items selected for the route.
+    estimate_tokens_for_message(message, true).max(mixed_witness_tokens(message))
 }
 
 /// Conservative flat token estimate for an inline image (`ContentBlock::ImageUrl`).
@@ -633,7 +695,8 @@ pub fn estimate_input_tokens_conservative(
         .saturating_add(framing_overhead)
 }
 
-/// Best-effort estimate of real request input tokens, without the 1.5×
+/// Estimate of compaction pressure, including persisted mixed-response
+/// witnesses, without the 1.5×
 /// safety inflation used by overflow math.
 ///
 /// Compaction *pressure* compares against a threshold whose percentage means
@@ -647,7 +710,10 @@ pub fn estimate_input_tokens_for_pressure(
     messages: &[Message],
     system: Option<&SystemPrompt>,
 ) -> usize {
-    let message_tokens = estimate_tokens(messages);
+    let message_tokens = messages
+        .iter()
+        .map(estimate_message_tokens_for_pressure)
+        .fold(0usize, usize::saturating_add);
     let system_tokens = estimate_system_tokens_conservative(system);
     let framing_overhead = messages.len().saturating_mul(12).saturating_add(48);
     message_tokens
@@ -659,15 +725,60 @@ fn estimate_retained_floor_conservative(
     messages: &[Message],
     system_prompt: Option<&SystemPrompt>,
     prepared: &PreparedCompactionEnvelope,
+    prune_plan: &[PlannedPrune],
 ) -> usize {
     let config = &prepared.config;
+    let checkpoints = crate::history_recognition::CheckpointEra::of_history(messages);
+    let (round_start, round_end) = last_round::last_round_range(messages);
+    let round = &messages[round_start..round_end];
+    let has_retained_witness = round
+        .iter()
+        .any(|message| !checkpoints.is_checkpoint(message) && mixed_witness_tokens(message) > 0);
+    // A persisted mixed witness can make the whole bounded last round
+    // unreclaimable. For that case, mirror the summary's retained prefix
+    // and last-round split instead of charging user text twice. Estimate
+    // bounded blocks directly so large witness state is never cloned.
     let retained = retained_user_messages(
-        crate::history_recognition::CheckpointEra::of_history(messages),
-        messages,
+        checkpoints,
+        if has_retained_witness {
+            &messages[..round_start]
+        } else {
+            messages
+        },
         COMPACT_RETAINED_USER_MESSAGE_MAX_TOKENS,
     );
-    let retained_tokens = estimate_tokens(&retained).saturating_mul(3).div_ceil(2);
-    let framing = retained.len().saturating_mul(12).saturating_add(48);
+    let mut retained_tokens = estimate_tokens(&retained).saturating_mul(3).div_ceil(2);
+    let mut retained_count = retained.len();
+    if has_retained_witness {
+        // If pruning alone cannot clear pressure, the actual summarizer
+        // runs after the complete prune plan. Project the affected results
+        // into this floor, without cloning the rest of the retained round.
+        let mut pruned_results: HashMap<usize, HashMap<usize, &str>> = HashMap::new();
+        for prune in prune_plan
+            .iter()
+            .filter(|prune| (round_start..round_end).contains(&prune.message_idx))
+        {
+            pruned_results
+                .entry(prune.message_idx)
+                .or_default()
+                .insert(prune.block_idx, prune.summary.as_str());
+        }
+        for (offset, message) in round.iter().enumerate() {
+            if checkpoints.is_checkpoint(message) {
+                continue;
+            }
+            let pressure = estimate_message_tokens(
+                message,
+                true,
+                true,
+                pruned_results.get(&(round_start + offset)),
+            )
+            .max(mixed_witness_tokens(message));
+            retained_tokens = retained_tokens.saturating_add(pressure);
+            retained_count = retained_count.saturating_add(1);
+        }
+    }
+    let framing = retained_count.saturating_mul(12).saturating_add(48);
     let anchors = user_anchors_section(config.workspace.as_deref());
     let summary_scaffolding_tokens =
         estimate_text_tokens_conservative(&build_compaction_summary_block_text("", &anchors));
@@ -844,7 +955,8 @@ pub fn compaction_decision_with_billed(
     // (system prompt + retained user messages + summary allowance)
     // cannot get below the trigger, or a large stable prefix would cause
     // auto-compaction on every tool step.
-    let floor = estimate_retained_floor_conservative(messages, system_prompt, prepared);
+    let floor =
+        estimate_retained_floor_conservative(messages, system_prompt, prepared, &prune_plan);
     if floor >= config.token_threshold {
         return CompactionDecision::Refused(CompactionRefusal::RetainedFloor {
             floor,
@@ -1107,19 +1219,27 @@ fn plan_tool_result_prunes(messages: &[Message], protected_window: usize) -> Vec
     plan
 }
 
-fn truncate_retained_block(label: &str, content: &mut String, max_chars: usize) -> bool {
+fn retained_block_truncation(label: &str, content: &str, max_chars: usize) -> Option<String> {
     let char_count = content.chars().count();
     if char_count <= max_chars {
-        return false;
+        return None;
     }
 
     let snippet_budget = max_chars.saturating_sub(256).max(1024);
     let head_chars = snippet_budget / 2;
     let tail_chars_budget = snippet_budget.saturating_sub(head_chars);
-    let head = truncate_chars(content, head_chars).to_string();
+    let head = truncate_chars(content, head_chars);
     let tail = tail_chars(content, tail_chars_budget);
-    *content =
-        format!("[{label} retained-history truncated from {char_count} chars]\n{head}\n…\n{tail}");
+    Some(format!(
+        "[{label} retained-history truncated from {char_count} chars]\n{head}\n…\n{tail}"
+    ))
+}
+
+fn truncate_retained_block(label: &str, content: &mut String, max_chars: usize) -> bool {
+    let Some(truncated) = retained_block_truncation(label, content, max_chars) else {
+        return false;
+    };
+    *content = truncated;
     true
 }
 
@@ -3149,6 +3269,41 @@ mod tests {
         }];
         let tokens = estimate_tokens(&messages);
         assert!(tokens > 0 && tokens < 10);
+    }
+
+    #[test]
+    fn bounded_round_estimate_matches_retained_projection() {
+        let thinking = |signature| ContentBlock::Thinking {
+            thinking: "review notes あ ".repeat(1024),
+            signature,
+            state: None,
+            redacted_data: None,
+            reasoning_details: None,
+        };
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![thinking(None), thinking(Some("fixture-signature".into()))],
+        };
+        let mut result = tool_result("fixture", &"ordinary result あ ".repeat(1024));
+        let ContentBlock::ToolResult { content_blocks, .. } = &mut result.content[0] else {
+            unreachable!();
+        };
+        *content_blocks = Some(vec![serde_json::json!({"type": "image"})]);
+        let messages = vec![
+            msg("user", "Review fixture."),
+            assistant,
+            result,
+            tool_result("next", "short result"),
+        ];
+        let checkpoints = crate::history_recognition::CheckpointEra::of_history(&messages);
+        let bounded = last_round::bound_last_round(checkpoints, &messages);
+        assert_eq!(messages.len(), bounded.len());
+        for (original, retained) in messages.iter().zip(&bounded) {
+            assert_eq!(
+                estimate_message_tokens(original, true, true, None),
+                estimate_tokens_for_message(retained, true),
+            );
+        }
     }
 
     #[test]

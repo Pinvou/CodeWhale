@@ -7284,13 +7284,15 @@ impl Engine {
         &mut self,
         client: &dyn crate::core::model_client::ModelClient,
         reason: &str,
+        reserved_input_tokens: usize,
     ) -> bool {
         let Some(target_budget) = context_input_budget_for_route(
             self.api_provider,
             &self.session.model,
             self.active_route_limits,
-            0,
-        ) else {
+            reserved_input_tokens,
+        )
+        .filter(|budget| *budget > 0) else {
             return false;
         };
 

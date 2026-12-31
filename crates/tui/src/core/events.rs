@@ -519,6 +519,11 @@ pub enum Event {
         recoverable: bool,
     },
 
+    /// Request replay omitted an older image whose source is unknown.
+    LegacyReplayImageOmitted {
+        message: String,
+    },
+
     /// Status message for UI display
     Status {
         message: String,
