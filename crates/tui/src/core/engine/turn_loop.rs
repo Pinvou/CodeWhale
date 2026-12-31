@@ -92,13 +92,6 @@ pub(super) fn fresh_fallback_tool_id(parsed_id: &str) -> String {
     )
 }
 
-/// Most images a single tool result may attach to its message.
-///
-/// Each image rides the request body as a base64 data URL, so an uncapped
-/// `metadata.images` array would let one tool result blow up the turn's token
-/// budget. Two covers the computer-use case (a before/after screenshot pair)
-/// with headroom.
-
 fn preserve_tool_output_for_context(
     provider: ApiProvider,
     model: &str,

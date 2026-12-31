@@ -108,6 +108,7 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     let _legacy_access = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
     let account = uuid::Uuid::new_v4().to_string();
     let _extra_ca = crate::test_support::EnvVarGuard::remove("SSL_CERT_FILE");
+    let _extra_ca_dir = crate::test_support::EnvVarGuard::remove("SSL_CERT_DIR");
     let write_credentials = |token_label: &str, account_id: &str| {
         std::fs::write(
             &auth_path,
@@ -289,6 +290,15 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     policy_config.model_http_policy = Some(Arc::new(ScopeGateNoPolicy));
     let host_policy = DeepSeekClient::new(&policy_config).unwrap();
     assert!(!host_policy.allows_codex_stream_output(&official, true, true));
+
+    {
+        let ca_dir = directory.path().join("roots");
+        std::fs::create_dir(&ca_dir).unwrap();
+        let _roots = crate::test_support::EnvVarGuard::set("SSL_CERT_DIR", &ca_dir);
+        let custom_dir = DeepSeekClient::new(&config).unwrap();
+        assert!(custom_dir.reasoning_scope.is_some());
+        assert!(!custom_dir.allows_codex_stream_output(&official, true, true));
+    }
 
     let cert = rcgen::generate_simple_self_signed(vec!["other.invalid".into()]).unwrap();
     let cert_path = directory.path().join("fixture-ca.pem");

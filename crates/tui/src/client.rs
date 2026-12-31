@@ -2377,7 +2377,9 @@ impl DeepSeekClient {
             official_codex_stream_output: account_scoped
                 && !insecure_skip_tls_verify
                 && http_headers.is_empty()
-                && std::env::var_os("SSL_CERT_FILE").is_none_or(|path| path.is_empty()),
+                && ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                    .iter()
+                    .all(|key| std::env::var_os(key).is_none_or(|path| path.is_empty())),
             api_key,
             model_bound_secret_values,
             base_url,
