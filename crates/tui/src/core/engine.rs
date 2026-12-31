@@ -3200,10 +3200,10 @@ impl Engine {
         // Keep the installed route's sandbox for the admitted turn. Guardrail
         // arming is independent of that route and may change during preparation.
         // Consume this publication under the same lock so a later one stays live.
-        if state.revision != state.applied_revision {
-            if let Some(armed) = state.authority.ask_on_guardrail {
-                self.session.ask_on_guardrail = armed;
-            }
+        if state.revision != state.applied_revision
+            && let Some(armed) = state.authority.ask_on_guardrail
+        {
+            self.session.ask_on_guardrail = armed;
         }
         let mut admitted = LiveRuntimeAuthority::from_turn_authority(
             authority,
