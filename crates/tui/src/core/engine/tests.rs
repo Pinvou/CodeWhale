@@ -8783,15 +8783,14 @@ fn off_turn_subagent_runtime_seeds_both_operator_deny_ledgers() {
 /// The in-turn construction (`build_turn_tool_registry_and_catalog`) is the
 /// path every model-spawned child takes, and the off-turn pin above cannot
 /// reach its seeding line: the built registry exposes no handle to the
-/// runtime it was handed. Both engine construction sites seed through the
-/// same call, so every `SubAgentRuntime::new` in engine.rs must be followed
-/// by that call before the next construction — a source pin, in the shape
+/// runtime it was handed. Both sites pass the configured deny list to the
+/// parent profile builder. Check each construction separately so one site
+/// cannot cover for another — a source pin, in the shape
 /// of `composer_bang_ask_rule_site_forwards_session_workspace_roots`.
 #[test]
 fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
     let src = include_str!("../engine.rs");
     let cut = &src[..src.find("mod tests").unwrap_or(src.len())];
-    let seed = ".seed_operator_denies(self.config.disallowed_tools.as_deref())";
     let sites: Vec<usize> = cut
         .match_indices("SubAgentRuntime::new(")
         .map(|(at, _)| at)
@@ -8805,7 +8804,15 @@ fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
     let unseeded: Vec<usize> = sites
         .iter()
         .zip(bounds.skip(1))
-        .filter(|(start, end)| !cut[**start..*end].contains(seed))
+        .filter(|(start, end)| {
+            !cut[**start..*end].lines().any(|line| {
+                matches!(
+                    line.trim(),
+                    ".with_engine_parent_mode(input_policy.mode, self.config.disallowed_tools.as_deref())"
+                        | ".with_engine_parent_mode(mode, self.config.disallowed_tools.as_deref())"
+                )
+            })
+        })
         .map(|(start, _)| cut[..*start].matches('\n').count() + 1)
         .collect();
     assert!(
