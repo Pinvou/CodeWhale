@@ -3029,7 +3029,10 @@ pub(crate) fn provider_wire_format_for_config(
             .and_then(|cfg| cfg.provider.as_deref())
             .unwrap_or("custom")
     } else {
-        api_provider.as_str()
+        api_provider.kind().map_or_else(
+            || api_provider.as_str(),
+            |kind| kind.provider().provider_config_key(),
+        )
     };
     if let Some(kind) = api_provider.kind()
         && let Some(override_wire) =

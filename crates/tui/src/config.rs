@@ -715,8 +715,11 @@ pub fn provider_capability_with_wire(
     // compatibility report matches the payload the client will actually
     // speak. The shared mapping owns the kind list and accepted dialect.
     if let Some(kind) = provider.kind()
-        && let Some(override_wire) =
-            codewhale_config::provider::provider_wire_override_for(kind, provider.as_str(), wire)
+        && let Some(override_wire) = codewhale_config::provider::provider_wire_override_for(
+            kind,
+            kind.provider().provider_config_key(),
+            wire,
+        )
     {
         // Fixed dual-wire families on the Messages wire are the vendor's
         // Anthropic-compatible endpoint: use the same conservative Anthropic

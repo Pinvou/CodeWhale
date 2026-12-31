@@ -3110,7 +3110,7 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
         } else {
             app.status_message = Some(
                 app.tr(MessageId::ProviderKeyNotSavedGuidedSetupUnavailable)
-                    .replace("{provider}", provider.as_str()),
+                    .replace("{provider}", &identity.key),
             );
         }
         app.needs_redraw = true;

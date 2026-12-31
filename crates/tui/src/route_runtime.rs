@@ -505,7 +505,7 @@ pub(crate) fn route_wire_override_for(
     let kind = provider.kind()?;
     codewhale_config::provider::provider_wire_override_for(
         kind,
-        provider.as_str(),
+        kind.provider().provider_config_key(),
         config.provider_wire_dialect(provider),
     )
 }

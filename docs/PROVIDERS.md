@@ -1181,6 +1181,14 @@ search for the family, so its search capability stays unknown.
 | Hugging Face Inference Providers V4 model IDs | 131,072 | unknown (no documented maximum) | yes | no | not documented in code |
 | Other recognized DeepSeek model IDs | 128,000 unless the model name carries an explicit `Nk` hint | unknown (no documented maximum) | no unless V4/reasoner logic matches | DeepSeek/NIM only | DeepSeek beta only |
 
+For the Fixed dual-wire families (MiniMax and Model Studio Token/Coding Plan),
+models the static catalogue does not describe use the conservative
+Anthropic-family fallback floors on **both** wires: a 200,000-token context
+fallback and a 64,000-token output bound (the output floor is labelled
+`unverified` in budget receipts). Catalogued rows stay authoritative. This is a
+deliberate change for the Chat identities, which previously fell back to
+128,000 context / 8,192 output for uncatalogued models.
+
 MiniMax M3 uses input-length and service tiers. Codewhale omits
 `service_tier`, so requests use the standard tier and cost estimates select the
 correct standard rate from total input usage. Priority rates are listed to keep

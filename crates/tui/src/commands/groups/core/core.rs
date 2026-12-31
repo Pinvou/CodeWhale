@@ -324,18 +324,41 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             // membership/direct plan selection.
             // A configured-but-missing file is treated like a load failure:
             // `Config::load` synthesizes `Ok(default)` and would otherwise
-            // overwrite a live custom/wire-selected endpoint with the
-            // descriptor default.
-            let config_file_missing = app.config_path.as_ref().is_some_and(|path| !path.exists());
+            // overwrite a live wire-selected/non-default endpoint with the
+            // descriptor default. Resolve the effective path first so a
+            // missing default config (no explicit `--config` path) is guarded
+            // too, not only an explicitly configured path. The default-path
+            // guard applies to non-Chat live routes, where synthesizing a
+            // default would downgrade the protocol; a missing default file on
+            // a plain Chat route keeps its historical synthesized-default
+            // behavior.
+            let resolved_config_path =
+                crate::config::resolve_load_config_path(app.config_path.clone());
+            let config_file_missing =
+                match &resolved_config_path {
+                    Ok(Some(path)) => !path.exists()
+                        && (app.config_path.is_some()
+                            || app.active_route_protocol.is_some_and(|protocol| {
+                                protocol != codewhale_config::provider::WireFormat::ChatCompletions
+                            })),
+                    Err(_) => true,
+                    Ok(None) => false,
+                };
             let loaded_config = if config_file_missing {
                 None
             } else {
-                crate::config::Config::load(app.config_path.clone(), app.config_profile.as_deref())
+                match resolved_config_path {
+                    Ok(resolved) => crate::config::Config::load(
+                        resolved.or_else(|| app.config_path.clone()),
+                        app.config_profile.as_deref(),
+                    )
                     .ok()
                     .map(|mut config| {
                         config.provider = Some(app.provider_identity_for_persistence().to_string());
                         config
-                    })
+                    }),
+                    Err(_) => None,
+                }
             };
             let wire_override = match loaded_config.as_ref() {
                 Some(config) => {
@@ -1348,6 +1371,25 @@ model = "MiniMax-M3"
             app.active_route_protocol,
             Some(codewhale_config::provider::WireFormat::AnthropicMessages),
             "a missing config file must keep the live wire protocol"
+        );
+
+        // The resolved default config path (no explicit `--config` path) is
+        // guarded the same way: `Config::load(None)` also synthesizes defaults
+        // when the effective file is missing.
+        app.config_path = None;
+        app.active_route_base_url = crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string();
+        app.active_route_protocol = Some(codewhale_config::provider::WireFormat::AnthropicMessages);
+        let result = model(&mut app, Some("MiniMax-M2.7"));
+        assert!(!result.is_error, "/model should resolve: {result:?}");
+        assert_eq!(
+            app.active_route_base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+            "a missing default config path must keep the live wire-selected endpoint"
+        );
+        assert_eq!(
+            app.active_route_protocol,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages),
+            "a missing default config path must keep the live wire protocol"
         );
     }
 

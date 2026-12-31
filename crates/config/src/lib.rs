@@ -3412,7 +3412,7 @@ impl ConfigToml {
                 "custom".to_string()
             }
         } else {
-            provider.as_str().to_string()
+            provider.provider().provider_config_key().to_string()
         };
         let route = crate::route::RouteResolver::new()
             .resolve(&crate::route::RouteRequest {

@@ -623,6 +623,8 @@ Moonshot 请求整形只覆盖 OpenAI 兼容 Chat Completions。有两块共享�
 | Hugging Face Inference Providers V4 模型 ID | 131,072 | 未知（无文档化上限） | 是 | 否 | 代码中未记录 |
 | 其他已识别的 DeepSeek 模型 ID | 128,000，除非模型名带显式 `Nk` 提示 | 未知（无文档化上限） | 除非 V4/reasoner 逻辑匹配，否则否 | 仅 DeepSeek/NIM | 仅 DeepSeek beta |
 
+对于 Fixed dual-wire 家族（MiniMax、Model Studio Token/Coding Plan），静态模型目录未收录的模型**在两种 wire 上**都使用保守的 Anthropic 家族回退下限：上下文回退 200,000，输出上限 64,000（输出下限在预算回执中标记为 `unverified`）。目录中已收录的行仍为准。这是针对 Chat 身份的有意行为变更：此前未收录模型回退为 128,000 上下文 / 8,192 输出。
+
 MiniMax M3 使用输入长度和服务层级。Codewhale 省略 `service_tier`，因此请求使用标准层级，成本估算从总输入用量中选择正确的标准费率。优先费率被列出以保持官方层级结构可见。价格为每百万 token 的美元。
 
 | 模型 / 服务层级 | 输入长度 | 输入 | 输出 | 缓存读取 | 缓存写入 |
