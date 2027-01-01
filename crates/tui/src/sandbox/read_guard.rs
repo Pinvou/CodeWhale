@@ -108,8 +108,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 #[cfg(not(windows))]
 use codewhale_execpolicy::sensitive_paths::SENSITIVE_ABSOLUTE_PREFIXES;
 use codewhale_execpolicy::sensitive_paths::{
-    ParsedPath, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES, SENSITIVE_PATH_TAILS,
-    parse_containment_path,
+    ParsedPath, RULESET_KEEP_READABLE_TAILS, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES,
+    SENSITIVE_PATH_TAILS, parse_containment_path,
 };
 
 /// Why a read was refused, so callers can render one clear message.
@@ -181,9 +181,10 @@ pub enum DenyRule {
         /// Normalized absolute path, as configured.
         path: PathBuf,
         /// The parsed literal spelling, cached at build time. `check` compares
-        /// parsed forms instead of re-parsing both sides of every
-        /// (candidate × rule × spelling) pair — with the default rule set that
-        /// loop re-parsed paths ~90 times per read. The parse is pure, so a
+        /// parsed forms instead of re-folding both sides of every
+        /// (candidate × rule × spelling) pair — the base folded inside that
+        /// loop, hundreds of small allocations per read across the default
+        /// rule set. The parse is pure, so a
         /// spelling that parses here parses identically later. Boxed to keep
         /// `ReadDenial` (which embeds a rule) under clippy's
         /// `result_large_err` threshold; the Box is allocated once at build
@@ -602,9 +603,63 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
     };
     let h = |rel: &str| home.join(rel);
 
+    // Home-rooted generic extras not expressed by the shared inventory
+    // constants, and read-guard-specific credential stores. Declared before
+    // the tail derivation so the covered-by-face check can see their
+    // installed faces: a tail under an extras face (`.config/chromium/Local
+    // State` under the Chromium profile rule) must not install ahead of the
+    // specific face and steal its label with the generic one.
+    const EXTRA_FACES: &[(&str, &str)] = &[
+        // --- Cloud provider credentials ---
+        (".oci", "Oracle Cloud credentials (~/.oci)"),
+        (
+            ".config/doctl",
+            "DigitalOcean credentials (~/.config/doctl)",
+        ),
+        (".config/fly", "Fly.io credentials (~/.config/fly)"),
+        (".vercel", "Vercel credentials (~/.vercel)"),
+        (
+            ".wrangler/config",
+            "Cloudflare credentials (~/.wrangler/config)",
+        ),
+        (".config/glab-cli", "GitLab CLI tokens (~/.config/glab-cli)"),
+        // --- Package-registry and network credential files ---
+        ("_netrc", "netrc credentials (~/_netrc)"),
+        (".my.cnf", "MySQL credentials (~/.my.cnf)"),
+        (".pypirc", "PyPI auth tokens (~/.pypirc)"),
+        (
+            ".cargo/credentials",
+            "crates.io token (~/.cargo/credentials)",
+        ),
+        (
+            ".cargo/credentials.toml",
+            "crates.io token (~/.cargo/credentials.toml)",
+        ),
+        (".m2/settings-security.xml", "Maven master password (~/.m2)"),
+        // --- Codewhale's own credential stores ---
+        // Duplicated with `tools::file::is_codewhale_credential_path` on
+        // purpose: that guard is scoped to the *active* config, this one is
+        // unconditional, and neither should depend on the other still
+        // existing.
+        (
+            ".codewhale/secrets",
+            "Codewhale secret store (~/.codewhale/secrets)",
+        ),
+        (
+            ".deepseek/secrets",
+            "Codewhale secret store (~/.deepseek/secrets)",
+        ),
+        // --- Browser profiles (cookies, saved passwords, session tokens) ---
+        (".mozilla", "Firefox profile (~/.mozilla)"),
+        (".config/chromium", "Chromium profile (~/.config/chromium)"),
+        (
+            ".config/BraveSoftware",
+            "Brave profile (~/.config/BraveSoftware)",
+        ),
+    ];
+
     // The generic directory/file/tail inventory is the single source for the
-    // shared home faces; home-rooted generic extras not expressed by those
-    // constants and read-guard-specific credential stores are appended below.
+    // shared home faces; the extras above complete the home defaults.
     let mut out = Vec::new();
     for dir in SENSITIVE_DIRECTORY_NAMES {
         // read_guard deliberately denies only `~/.docker/config.json`, not
@@ -623,86 +678,37 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
         out.push((h(file), shared_home_label(file)));
     }
     for tail in SENSITIVE_PATH_TAILS {
-        // The keep-readable configuration carve-out mirrors
-        // `RULESET_KEEP_READABLE_TAILS` in the ruleset builder: git reads its
-        // config constantly, and this is configuration, not credentials.
-        if *tail == [".config", "git", "config"] {
+        // The keep-readable configuration carve-out is the shared
+        // `RULESET_KEEP_READABLE_TAILS` table: the ruleset builder and this
+        // derivation skip the same tail through one source of truth (git
+        // reads its config constantly, and this is configuration, not
+        // credentials).
+        if RULESET_KEEP_READABLE_TAILS.contains(tail) {
             continue;
         }
         let rel = tail.join("/");
-        // A tail already covered by an installed directory/file face (e.g.
-        // `.config/google-chrome/Local State` under the chrome directory
-        // rule) does not need its own rule; the first matching default wins
-        // attribution either way.
+        // A tail already covered by an installed directory/file face —
+        // shared-inventory (`.config/google-chrome/Local State` under the
+        // chrome directory rule) or extras (`.config/chromium/Local State`
+        // under the Chromium profile rule) — does not need its own rule; the
+        // first matching default wins attribution either way.
         let covered_by_face = SENSITIVE_DIRECTORY_NAMES
             .iter()
             .filter(|dir| **dir != ".docker")
             .any(|dir| {
                 rel.len() > dir.len() && rel.starts_with(dir) && rel[dir.len()..].starts_with('/')
             })
-            || SENSITIVE_FILE_NAMES.contains(&rel.as_str());
+            || SENSITIVE_FILE_NAMES.contains(&rel.as_str())
+            || EXTRA_FACES.iter().any(|(dir, _)| {
+                rel.len() > dir.len() && rel.starts_with(dir) && rel[dir.len()..].starts_with('/')
+            });
         if covered_by_face {
             continue;
         }
         out.push((h(&rel), shared_home_label(&rel)));
     }
 
-    out.extend([
-        // --- Cloud provider credentials (read-guard extras) ---
-        (h(".oci"), "Oracle Cloud credentials (~/.oci)"),
-        (
-            h(".config/doctl"),
-            "DigitalOcean credentials (~/.config/doctl)",
-        ),
-        (h(".config/fly"), "Fly.io credentials (~/.config/fly)"),
-        (h(".vercel"), "Vercel credentials (~/.vercel)"),
-        (
-            h(".wrangler/config"),
-            "Cloudflare credentials (~/.wrangler/config)",
-        ),
-        (
-            h(".config/glab-cli"),
-            "GitLab CLI tokens (~/.config/glab-cli)",
-        ),
-        // --- Package-registry and network credential files (extras) ---
-        (h("_netrc"), "netrc credentials (~/_netrc)"),
-        (h(".my.cnf"), "MySQL credentials (~/.my.cnf)"),
-        (h(".pypirc"), "PyPI auth tokens (~/.pypirc)"),
-        (
-            h(".cargo/credentials"),
-            "crates.io token (~/.cargo/credentials)",
-        ),
-        (
-            h(".cargo/credentials.toml"),
-            "crates.io token (~/.cargo/credentials.toml)",
-        ),
-        (
-            h(".m2/settings-security.xml"),
-            "Maven master password (~/.m2)",
-        ),
-        // --- Codewhale's own credential stores ---
-        // Duplicated with `tools::file::is_codewhale_credential_path` on
-        // purpose: that guard is scoped to the *active* config, this one is
-        // unconditional, and neither should depend on the other still existing.
-        (
-            h(".codewhale/secrets"),
-            "Codewhale secret store (~/.codewhale/secrets)",
-        ),
-        (
-            h(".deepseek/secrets"),
-            "Codewhale secret store (~/.deepseek/secrets)",
-        ),
-        // --- Browser profiles (cookies, saved passwords, session tokens) ---
-        (h(".mozilla"), "Firefox profile (~/.mozilla)"),
-        (
-            h(".config/chromium"),
-            "Chromium profile (~/.config/chromium)",
-        ),
-        (
-            h(".config/BraveSoftware"),
-            "Brave profile (~/.config/BraveSoftware)",
-        ),
-    ]);
+    out.extend(EXTRA_FACES.iter().map(|(rel, label)| (h(rel), *label)));
 
     if cfg!(target_os = "macos") {
         out.extend([
@@ -2080,16 +2086,27 @@ mod tests {
         let defaults = default_denied_subtrees_for_home(Some(home.clone()));
         for tail in codewhale_execpolicy::sensitive_paths::SENSITIVE_PATH_TAILS {
             let rel = PathBuf::from(tail.join("/"));
-            let installed = defaults.iter().any(|(path, _)| path.ends_with(&rel));
-            if *tail == [".config", "git", "config"] {
+            if codewhale_execpolicy::sensitive_paths::RULESET_KEEP_READABLE_TAILS.contains(tail) {
                 assert!(
-                    !installed,
+                    !defaults.iter().any(|(path, _)| path.ends_with(&rel)),
                     "the ~/.config/git/config keep-readable carve-out must not install"
                 );
                 continue;
             }
+            // A tail is satisfied when its own rule installs, or when an
+            // installed face (a shared-inventory directory/file rule or an
+            // extras face) already covers it as a component prefix — the
+            // file is denied either way, and the covering face keeps its
+            // specific refusal label. `Path::starts_with` is component-wise,
+            // so a sibling directory (`~/.config/chromium-extra`) never
+            // counts as coverage.
+            let absolute = home.join(&rel);
+            let installed = defaults.iter().any(|(path, _)| path.ends_with(&rel));
+            let covered = defaults
+                .iter()
+                .any(|(path, _)| absolute != *path && absolute.starts_with(path));
             assert!(
-                installed,
+                installed || covered,
                 "inventory tail {rel:?} is not denied by the read-guard defaults; \
                  the exec token channel denies what the read guard must too"
             );
@@ -2133,6 +2150,13 @@ mod tests {
     /// `~/.ssh` default — and nothing else. The two halves (fold equality,
     /// equal-spelling subtraction) are pinned separately in execpolicy and
     /// above; this pins the composition.
+    ///
+    /// The alias must be built from RELATIVE components joined onto the
+    /// alias prefix: `PathBuf::join` with an absolute argument REPLACES the
+    /// receiver, so joining the absolute `home` directly would silently
+    /// build the plain `/Users/<u>/.ssh` spelling and the test would pass
+    /// vacuously (round-10 fixture fix; the precondition assert below makes
+    /// any such drift fail loudly instead).
     #[cfg(target_os = "macos")]
     #[test]
     fn firmlink_spelled_exemption_subtracts_the_matching_plain_default() {
@@ -2140,8 +2164,12 @@ mod tests {
             return;
         };
         let alias = PathBuf::from("/System/Volumes/Data")
-            .join(&home)
+            .join(home.strip_prefix("/").expect("home is absolute"))
             .join(".ssh");
+        assert!(
+            alias.starts_with("/System/Volumes/Data"),
+            "fixture drift: the exemption must keep the firmlink alias prefix, got {alias:?}"
+        );
         let list = ReadDenylist::build(true, &[], &[alias]);
         list.check(&home.join(".ssh/id_rsa"))
             .expect("a firmlink-spelled exemption of ~/.ssh must subtract the plain default");

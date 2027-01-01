@@ -1967,7 +1967,8 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     and friends), and the credential-file tails (`~/.config/gh/hosts.yml`,
     `~/.gradle/gradle.properties`, `~/.config/sops/age/keys.txt`,
     `~/.m2/settings.xml`, `~/.config/containers/auth.json`,
-    `~/.android/debug.keystore`; `~/.config/git/config` stays readable —
+    `~/.android/debug.keystore`, `~/.config/git/credentials`;
+    `~/.config/git/config` stays readable —
     configuration, not credentials). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
     `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers` and its
     `-`/`.bak`/`~` backups plus `/etc/sudoers.d/`, `/etc/ssh/`, `/root/`,

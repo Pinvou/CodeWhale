@@ -54,7 +54,16 @@ impl ExecPolicyConfig {
         // Only the deny loop is widened. The allow loop below still matches the
         // command as written, so a broader expansion can never turn into a
         // broader auto-approval.
-        let deny_targets = codewhale_execpolicy::shell_expand::expanded_commands(command);
+        let (deny_targets, expansion_truncated) =
+            codewhale_execpolicy::shell_expand::expanded_commands_checked(command);
+        // Under-emitting is a bypass by construction: when the expansion cap
+        // dropped part of the command, refuse it outright instead of
+        // evaluating the truncated candidate list.
+        if expansion_truncated {
+            return ExecPolicyDecision::Deny(
+                "execpolicy: command nesting exceeded the expansion safety cap".to_string(),
+            );
+        }
         for (group, rules) in &self.rules {
             for pattern in &rules.deny {
                 if deny_targets

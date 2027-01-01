@@ -584,7 +584,24 @@ impl ExecPolicyEngine {
         // Deny rules match positional tokens at a word boundary: the command
         // must equal the rule or continue past it, so "rm" blocks "rm -rf /"
         // but NOT "rmdir" or "rmview". See `denied_prefix_matches`.
-        let deny_targets = deny_scan_targets(ctx.command);
+        let (deny_targets, expansion_truncated) = deny_scan_targets(ctx.command);
+        // Under-emitting is a bypass by construction: when the expansion cap
+        // dropped part of the command, no candidate list can be trusted, so
+        // the command is refused outright rather than evaluated against the
+        // truncated set.
+        if expansion_truncated {
+            return Ok(ExecPolicyDecision {
+                allow: false,
+                requires_approval: false,
+                matched_rule: None,
+                matched_action: None,
+                requirement: ExecApprovalRequirement::Forbidden {
+                    reason:
+                        "Command nesting exceeded the expansion safety cap; refusing to evaluate"
+                            .to_string(),
+                },
+            });
+        }
         if let Some(rule) = denied_prefixes.iter().find(|rule| {
             // Match the whole command OR any command the shell would actually
             // run for it — chained segments, command-substitution bodies, and
@@ -811,18 +828,24 @@ impl ExecPolicyEngine {
 /// over-splits (it ignores quoting), and for deny matching over-splitting is
 /// the safe direction, so keeping it costs nothing and cannot regress a rule
 /// that used to fire.
-fn deny_scan_targets(command: &str) -> Vec<String> {
+/// Returns the deny-scan targets plus whether the shell expansion hit a
+/// safety cap (nesting depth or command-line budget). A truncated expansion
+/// under-emits by construction — the dropped bodies never reach the list —
+/// so the caller must refuse the command outright instead of trusting the
+/// returned targets.
+fn deny_scan_targets(command: &str) -> (Vec<String>, bool) {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
+    let (expanded, truncated) = shell_expand::expanded_commands_checked(command);
     for target in std::iter::once(command.trim().to_string())
         .chain(command_segments(command))
-        .chain(shell_expand::expanded_commands(command))
+        .chain(expanded)
     {
         if !target.is_empty() && seen.insert(target.clone()) {
             targets.push(target);
         }
     }
-    targets
+    (targets, truncated)
 }
 
 /// Split a shell command into its top-level segments on the chaining/pipe
@@ -1031,7 +1054,11 @@ fn sanitize_shell_wrappers(token: &str) -> &str {
         token = rest;
     }
     token = token.trim_start_matches(['(', '{']);
-    token.trim_end_matches([')', '}', ';'])
+    // A trailing backtick is stripped alongside `)`/`}`/`;`: a raw
+    // backtick-substitution token must not keep a wrapper byte that prevents
+    // its body from matching the same rule the body matches when typed
+    // bare (`cat /etc/shadow` vs `` `cat /etc/shadow` ``).
+    token.trim_end_matches([')', '}', ';', '`'])
 }
 
 fn normalize_command(value: &str) -> String {

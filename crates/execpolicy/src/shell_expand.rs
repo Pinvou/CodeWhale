@@ -30,6 +30,22 @@
 //! substitution whose output is a path *fragment* spliced between literals
 //! (`cat $(echo /etc)/shadow`) emits the tail fragment alone. Fidelity to
 //! shell semantics is the point in both directions.
+//!
+//! Two approximations close the boundary faces that need no value
+//! evaluation. An operator form (`${x:-lit}`, `${x:+lit}`, `${x:=lit}`,
+//! `${x:?lit}`, and the bare `-`/`+`/`=`/`?` twins) puts its literal word
+//! into argv whenever the operator fires (`${x:+…}` whenever the variable
+//! is set — `${HOME:+…}` always does), so the literal contributes to the
+//! glued candidate; and every other substitution contributes an empty
+//! value to the glued candidate, so a spelling written across an expansion
+//! boundary (`/etc/shado${W}w` with `W` unset) is still emitted as the one
+//! token bash would execute. A decoded NUL (`$'\0'`, `\x00`, `\u0000`,
+//! `\c@`) truncates the word the way bash truncates an argv element at its
+//! first NUL byte, so the emitted spelling equals the executed argv. And
+//! when the depth or command-line budget caps drop part of the expansion,
+//! [`expanded_commands_checked`] reports the truncation so deny callers can
+//! refuse the command outright: a cap-truncated candidate list cannot be
+//! trusted, because under-emitting is a bypass.
 
 use std::collections::HashSet;
 
@@ -66,9 +82,18 @@ const SHELL_NAMES: &[&str] = &[
 /// process substitutions, grouping, and wrapper payloads. Results are
 /// de-duplicated and order-stable.
 pub fn expanded_commands(command: &str) -> Vec<String> {
+    expanded_commands_checked(command).0
+}
+
+/// Like [`expanded_commands`], but also reports whether a safety cap dropped
+/// part of the expansion. Under-emitting is a bypass by construction, so a
+/// deny caller that receives `truncated == true` must refuse the command
+/// outright instead of evaluating it against the truncated candidate list.
+pub fn expanded_commands_checked(command: &str) -> (Vec<String>, bool) {
     let mut expander = Expander {
         out: Vec::new(),
         seen: HashSet::new(),
+        truncated: false,
     };
     let trimmed = command.trim();
     if !trimmed.is_empty() {
@@ -76,17 +101,22 @@ pub fn expanded_commands(command: &str) -> Vec<String> {
         expander.out.push(trimmed.to_string());
     }
     expander.expand(command, 0);
-    expander.out
+    (expander.out, expander.truncated)
 }
 
 struct Expander {
     out: Vec<String>,
     seen: HashSet<String>,
+    /// Set when the depth or command-line budget caps dropped bodies that a
+    /// shell would run (or would run into an argv element). The output list
+    /// is then incomplete by construction.
+    truncated: bool,
 }
 
 impl Expander {
     fn emit(&mut self, tokens: &[String]) {
         if self.out.len() >= MAX_COMMANDS {
+            self.truncated = true;
             return;
         }
         let joined = tokens
@@ -105,8 +135,23 @@ impl Expander {
 
     /// Word-split `input` into command lines and record each one, recursing
     /// into every nested command text found along the way.
+    ///
+    /// A parallel *glued* word is accumulated alongside each split word: it
+    /// is the literals-concatenated shape of the word with every
+    /// substitution replaced by its candidate value (the literal word of an
+    /// operator form, nothing otherwise). bash glues an unquoted expansion's
+    /// result onto the flanking literals, so `/etc/shado${W}w` and
+    /// `${x:-/etc/shadow}` reach argv as one token; the glued variant
+    /// over-approximates that token without value evaluation, and
+    /// over-emission only ever adds deny candidates.
     fn expand(&mut self, input: &str, depth: usize) {
-        if depth > MAX_DEPTH || self.out.len() >= MAX_COMMANDS {
+        if depth > MAX_DEPTH {
+            // A body past the depth budget never reaches the output.
+            self.truncated = true;
+            return;
+        }
+        if self.out.len() >= MAX_COMMANDS {
+            self.truncated = true;
             return;
         }
         let chars: Vec<char> = input.chars().collect();
@@ -117,6 +162,14 @@ impl Expander {
         let mut word = String::new();
         let mut started = false;
         let mut nested: Vec<String> = Vec::new();
+        let mut gcommands: Vec<Vec<String>> = Vec::new();
+        let mut gwords: Vec<String> = Vec::new();
+        let mut gword = String::new();
+        let mut gstarted = false;
+        // Set when a decoded NUL (or a raw NUL byte) truncates the current
+        // word the way bash truncates an argv element at its first NUL byte:
+        // the rest of the word is dropped from the emitted spelling.
+        let mut nul_truncated = false;
 
         while i < n {
             let c = chars[i];
@@ -127,20 +180,36 @@ impl Expander {
                 '\\' => {
                     if i + 1 < n {
                         if chars[i + 1] != '\n' {
-                            word.push(chars[i + 1]);
+                            if !nul_truncated {
+                                word.push(chars[i + 1]);
+                                gword.push(chars[i + 1]);
+                            }
                             started = true;
+                            gstarted = true;
                         }
                         i += 2;
                     } else {
+                        // A trailing lone backslash reaches argv as a literal
+                        // backslash; dropping it would shorten the word.
+                        if !nul_truncated {
+                            word.push('\\');
+                            gword.push('\\');
+                        }
+                        started = true;
+                        gstarted = true;
                         i += 1;
                     }
                 }
                 // Single quotes are fully literal: no substitution, no escapes.
                 '\'' => {
                     started = true;
+                    gstarted = true;
                     i += 1;
                     while i < n && chars[i] != '\'' {
-                        word.push(chars[i]);
+                        if !nul_truncated {
+                            word.push(chars[i]);
+                            gword.push(chars[i]);
+                        }
                         i += 1;
                     }
                     i = (i + 1).min(n);
@@ -148,6 +217,7 @@ impl Expander {
                 // Double quotes suppress word splitting but NOT substitution.
                 '"' => {
                     started = true;
+                    gstarted = true;
                     i += 1;
                     while i < n && chars[i] != '"' {
                         match chars[i] {
@@ -159,8 +229,26 @@ impl Expander {
                             '\\' if i + 1 < n && chars[i + 1] == '\n' => {
                                 i += 2;
                             }
+                            // bash folds a backslash inside double quotes only
+                            // before `$`, a backtick, `"`, and `\`; any other
+                            // `\X` keeps BOTH characters (`"/etc/shado\w"`
+                            // executes `/etc/shado\w`). Folding unconditionally
+                            // would shorten the emitted word past the executed
+                            // argv — a false deny, and a broken fidelity claim.
+                            '\\' if i + 1 < n && matches!(chars[i + 1], '$' | '`' | '"' | '\\') => {
+                                if !nul_truncated {
+                                    word.push(chars[i + 1]);
+                                    gword.push(chars[i + 1]);
+                                }
+                                i += 2;
+                            }
                             '\\' if i + 1 < n => {
-                                word.push(chars[i + 1]);
+                                if !nul_truncated {
+                                    word.push('\\');
+                                    gword.push('\\');
+                                    word.push(chars[i + 1]);
+                                    gword.push(chars[i + 1]);
+                                }
                                 i += 2;
                             }
                             // Substitutions inside quotes contribute no text
@@ -184,7 +272,10 @@ impl Expander {
                                 i = next;
                             }
                             ch => {
-                                word.push(ch);
+                                if !nul_truncated {
+                                    word.push(ch);
+                                    gword.push(ch);
+                                }
                                 i += 1;
                             }
                         }
@@ -200,12 +291,25 @@ impl Expander {
                 // `$'…'` (ANSI-C quoting) is literal text with C escapes.
                 '$' if i + 1 < n && chars[i + 1] == '\'' => {
                     started = true;
+                    gstarted = true;
                     i += 2;
                     while i < n && chars[i] != '\'' {
                         if chars[i] == '\\' {
-                            i = push_ansi_c_escape(&chars, i, &mut word);
+                            let (next, text, hit_nul) = decode_ansi_c_escape(&chars, i);
+                            i = next;
+                            if hit_nul {
+                                // bash truncates the argv element at the
+                                // decoded NUL; drop the rest of this word.
+                                nul_truncated = true;
+                            } else if !nul_truncated {
+                                word.push_str(&text);
+                                gword.push_str(&text);
+                            }
                         } else {
-                            word.push(chars[i]);
+                            if !nul_truncated {
+                                word.push(chars[i]);
+                                gword.push(chars[i]);
+                            }
                             i += 1;
                         }
                     }
@@ -223,6 +327,10 @@ impl Expander {
                 // literals, e.g. `cat $(echo /etc)/shadow`) needs value
                 // evaluation and stays a disclosed limit.
                 '`' => {
+                    // The split word flushes (unquoted expansion results are
+                    // word-split); the glued word does NOT — an unknown value
+                    // glues the flanking literals the way an empty result
+                    // would, so `a`x`b` also emits `axb`.
                     flush_word(&mut words, &mut word, &mut started);
                     let (inner, next) = read_backtick(&chars, i);
                     nested.push(inner);
@@ -240,8 +348,20 @@ impl Expander {
                 '$' if i + 1 < n && chars[i + 1] == '{' => {
                     flush_word(&mut words, &mut word, &mut started);
                     let (inner, next) = read_delimited(&chars, i + 1, '{', '}');
+                    // Operator forms put their literal word into argv with no
+                    // value evaluation: `${x:-lit}` when `x` is unset, and
+                    // `${x:+lit}` whenever it is set (`${HOME:+…}` always
+                    // fires). Contribute that literal to the glued word so
+                    // `cat ${x:-/etc/shadow}` emits `cat /etc/shadow`. A word
+                    // that itself embeds a substitution needs value evaluation
+                    // and contributes nothing, like every other form.
+                    let default_value = parameter_default_value(&inner);
                     nested.push(inner);
                     i = next;
+                    if !nul_truncated && let Some(value) = default_value {
+                        gword.push_str(&value);
+                        gstarted = true;
+                    }
                 }
                 // Process substitution `<(…)` / `>(…)` also runs its body.
                 '<' | '>' if i + 1 < n && chars[i + 1] == '(' => {
@@ -251,6 +371,8 @@ impl Expander {
                 }
                 ' ' | '\t' => {
                     flush_word(&mut words, &mut word, &mut started);
+                    flush_word(&mut gwords, &mut gword, &mut gstarted);
+                    nul_truncated = false;
                     i += 1;
                 }
                 // A subshell boundary. `$(`, `<(` and `>(` were consumed by the
@@ -259,6 +381,9 @@ impl Expander {
                 '(' | ')' => {
                     flush_word(&mut words, &mut word, &mut started);
                     end_command(&mut commands, &mut words);
+                    flush_word(&mut gwords, &mut gword, &mut gstarted);
+                    end_command(&mut gcommands, &mut gwords);
+                    nul_truncated = false;
                     i += 1;
                 }
                 // Control operators end the current command line. `&&`, `||`,
@@ -266,22 +391,37 @@ impl Expander {
                 '\n' | '\r' | ';' | '&' | '|' => {
                     flush_word(&mut words, &mut word, &mut started);
                     end_command(&mut commands, &mut words);
-                    i += 1;
+                    flush_word(&mut gwords, &mut gword, &mut gstarted);
+                    end_command(&mut gcommands, &mut gwords);
+                    nul_truncated = false;
                     while i < n && matches!(chars[i], '\n' | '\r' | ';' | '&' | '|') {
                         i += 1;
                     }
                 }
                 _ => {
-                    word.push(c);
+                    // A raw NUL byte truncates the argv element at this point,
+                    // exactly like a decoded one.
+                    if c == '\0' {
+                        nul_truncated = true;
+                    } else if !nul_truncated {
+                        word.push(c);
+                        gword.push(c);
+                    }
                     started = true;
+                    gstarted = true;
                     i += 1;
                 }
             }
         }
         flush_word(&mut words, &mut word, &mut started);
         end_command(&mut commands, &mut words);
+        flush_word(&mut gwords, &mut gword, &mut gstarted);
+        end_command(&mut gcommands, &mut gwords);
 
         for tokens in &commands {
+            self.record(tokens, depth);
+        }
+        for tokens in &gcommands {
             self.record(tokens, depth);
         }
         for inner in nested {
@@ -336,79 +476,59 @@ fn end_command(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>) {
 }
 
 /// Decode one ANSI-C escape (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn`, `\cX`,
-/// or a single-character escape) starting at the backslash index, appending
-/// the decoded character to `word` and returning the index just past the
-/// escape. Unrecognized escapes keep the backslash the way bash does
-/// (`$'\q'` hands `\q` to exec), so a spelling is never shortened past what
-/// the shell would pass along; the dropped-backslash form would only ever
-/// have manufactured a token that matches a deny rule more often (a
-/// safe-direction over-block), but fidelity here keeps the emitted candidates
-/// equal to the executed argv.
-fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize {
+/// or a single-character escape) starting at the backslash index. Returns
+/// the index just past the escape, the text the decoded escape contributes
+/// to the word (empty when it decodes to a NUL), and whether that escape
+/// truncates the word: bash cuts an argv element at its first decoded NUL
+/// (`$'/etc/shadow\0junk'` executes `/etc/shadow`), so the caller drops the
+/// rest of the word instead of embedding a token that can never match —
+/// never-matching is precisely the bypass, not inertness. Unrecognized
+/// escapes keep the backslash the way bash does (`$'\q'` hands `\q` to
+/// exec), so a spelling is never shortened past what the shell would pass
+/// along; the dropped-backslash form would only ever have manufactured a
+/// token that matches a deny rule more often (a safe-direction
+/// over-block), but fidelity here keeps the emitted candidates equal to the
+/// executed argv.
+fn decode_ansi_c_escape(chars: &[char], start: usize) -> (usize, String, bool) {
     let n = chars.len();
     if start + 1 >= n {
-        return start + 1;
+        // A trailing lone backslash reaches argv as a literal backslash.
+        return (start + 1, "\\".to_string(), false);
     }
     let kind = chars[start + 1];
+    let single = |decoded: char| (start + 2, decoded.to_string(), decoded == '\0');
     match kind {
-        'a' => {
-            word.push('\u{07}');
-            start + 2
-        }
-        'b' => {
-            word.push('\u{08}');
-            start + 2
-        }
-        'e' | 'E' => {
-            word.push('\u{1b}');
-            start + 2
-        }
-        'f' => {
-            word.push('\u{0c}');
-            start + 2
-        }
-        'n' => {
-            word.push('\n');
-            start + 2
-        }
-        'r' => {
-            word.push('\r');
-            start + 2
-        }
-        't' => {
-            word.push('\t');
-            start + 2
-        }
-        'v' => {
-            word.push('\u{0b}');
-            start + 2
-        }
-        '\\' | '\'' | '"' | '?' => {
-            word.push(kind);
-            start + 2
-        }
+        'a' => single('\u{07}'),
+        'b' => single('\u{08}'),
+        'e' | 'E' => single('\u{1b}'),
+        'f' => single('\u{0c}'),
+        'n' => single('\n'),
+        'r' => single('\r'),
+        't' => single('\t'),
+        'v' => single('\u{0b}'),
+        '\\' | '\'' | '"' | '?' => single(kind),
         'c' => {
-            // `\cX` is the control character `X & 0x1f` (bash also maps
-            // `\c?` to DEL); anything else keeps the backslash. A control
-            // character can never equal an inventory name component, so a
-            // miss here is inert — this arm exists for spelling fidelity.
+            // bash maps `\cX` to the control character `X & 0x1f` for ANY
+            // target — letters, digits, `@` (which yields NUL), punctuation —
+            // except `?`, which becomes DEL. A non-NUL control character can
+            // never equal an inventory name component, so it is inert here;
+            // the NUL face is load-bearing (see the truncation contract in
+            // the fn doc).
             if start + 2 < n {
                 let target = chars[start + 2];
-                let control = match target {
-                    '?' => char::from_u32(0x7f),
-                    ch if ch.is_ascii_alphabetic() => {
-                        char::from_u32((ch.to_ascii_uppercase() as u32) & 0x1f)
-                    }
-                    _ => None,
+                let decoded = if target == '?' {
+                    char::from_u32(0x7f)
+                } else {
+                    char::from_u32((target.to_ascii_uppercase() as u32) & 0x1f)
                 };
-                if let Some(decoded) = control {
-                    word.push(decoded);
-                    return start + 3;
+                if let Some(decoded) = decoded {
+                    if decoded == '\0' {
+                        return (start + 3, String::new(), true);
+                    }
+                    return (start + 3, decoded.to_string(), false);
                 }
             }
-            word.push('\\');
-            word.push('c');
-            start + 2
+            (start + 2, "\\c".to_string(), false)
         }
         'x' | 'u' | 'U' => {
             let max_digits = match kind {
@@ -429,14 +549,12 @@ fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize 
             }
             if digits == 0 {
                 // No valid hex digit: bash keeps the escape verbatim.
-                word.push('\\');
-                word.push(kind);
+                (index, format!("\\{kind}"), false)
             } else if let Some(decoded) = char::from_u32(value) {
-                word.push(decoded);
+                (index, decoded.to_string(), decoded == '\0')
             } else {
-                word.push('\u{fffd}');
+                (index, '\u{fffd}'.to_string(), false)
             }
-            index
         }
         '0'..='7' => {
             let mut index = start + 1;
@@ -451,19 +569,60 @@ fn push_ansi_c_escape(chars: &[char], start: usize, word: &mut String) -> usize 
                 digits += 1;
             }
             if let Some(decoded) = char::from_u32(value) {
-                // bash truncates the word at a `\0`-family NUL rather than
-                // embedding it; the embedded NUL is inert here (no inventory
-                // name contains one, and the token simply never matches).
-                word.push(decoded);
+                if decoded == '\0' {
+                    // See the fn doc: bash truncates the word here, it does
+                    // not embed the NUL and keep the tail.
+                    (index, String::new(), true)
+                } else {
+                    (index, decoded.to_string(), false)
+                }
+            } else {
+                (index, String::new(), false)
             }
-            index
         }
-        other => {
-            word.push('\\');
-            word.push(other);
-            start + 2
-        }
+        other => (start + 2, format!("\\{other}"), false),
     }
+}
+
+/// The literal word of a `${name:-word}` / `${name:+word}` / `${name:=word}`
+/// / `${name:?word}` form (and the bare `-`/`+`/`=`/`?` twins), which bash
+/// puts into argv with no value evaluation whenever the operator fires.
+/// `None` for a plain `${name}`, substring/pattern/case forms, and words
+/// that themselves embed a substitution (those need value evaluation, like
+/// every other substitution form).
+fn parameter_default_value(body: &str) -> Option<String> {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    // Named parameters scan `[A-Za-z_][A-Za-z0-9_]*`; one-character special
+    // parameters (`@ * # ? - $ ! 0` and positionals) are a single character.
+    let mut index = 0usize;
+    if chars[0].is_ascii_alphabetic() || chars[0] == '_' {
+        while index < chars.len() && (chars[index].is_ascii_alphanumeric() || chars[index] == '_') {
+            index += 1;
+        }
+    } else if matches!(chars[0], '@' | '*' | '#' | '?' | '-' | '$' | '!' | '0')
+        || chars[0].is_ascii_digit()
+    {
+        index = 1;
+    } else {
+        return None;
+    }
+    let value = if index + 1 < chars.len()
+        && chars[index] == ':'
+        && matches!(chars[index + 1], '-' | '+' | '=' | '?')
+    {
+        chars[index + 2..].iter().collect::<String>()
+    } else if index < chars.len() && matches!(chars[index], '-' | '+' | '=' | '?') {
+        chars[index + 1..].iter().collect::<String>()
+    } else {
+        return None;
+    };
+    if value.contains('$') || value.contains('`') {
+        return None;
+    }
+    Some(value)
 }
 
 /// Read a backtick substitution. `start` indexes the opening backtick; returns
@@ -802,7 +961,10 @@ mod tests {
             let mut index = 0usize;
             while index < chars.len() {
                 if chars[index] == '\\' {
-                    index = push_ansi_c_escape(&chars, index, &mut word);
+                    let (next, text, hit_nul) = decode_ansi_c_escape(&chars, index);
+                    assert!(!hit_nul, "unexpected NUL decode in {input:?}");
+                    word.push_str(&text);
+                    index = next;
                 } else {
                     word.push(chars[index]);
                     index += 1;
@@ -813,8 +975,16 @@ mod tests {
         assert_eq!(decoded("a\\cAb"), "a\u{01}b");
         assert_eq!(decoded("\\cz"), "\u{1a}");
         assert_eq!(decoded("\\c?"), "\u{7f}");
-        // Unknown \c targets and zero-digit hex/u forms keep the backslash.
-        assert_eq!(decoded("\\c1"), "\\c1");
+        // bash maps ANY `\c` target through `X & 0x1f` — digits included
+        // (host-verified: `$'\c1'` embeds byte 0x11) — and `@` yields NUL,
+        // which the decoder reports as a truncation instead of text.
+        assert_eq!(decoded("\\c1"), "\u{11}");
+        let chars: Vec<char> = "x\\c@".chars().collect();
+        let (next, text, hit_nul) = decode_ansi_c_escape(&chars, 1);
+        assert!(hit_nul);
+        assert_eq!(text, "");
+        assert_eq!(next, 4);
+        // Zero-digit hex/u forms keep the backslash; other unknown escapes too.
         assert_eq!(decoded("\\q"), "\\q");
         assert_eq!(decoded("\\xq"), "\\xq");
         assert_eq!(decoded("\\uQ"), "\\uQ");
@@ -822,6 +992,18 @@ mod tests {
         assert_eq!(decoded("\\x41"), "A");
         assert_eq!(decoded("\\u0041"), "A");
         assert_eq!(decoded("\\U00000041"), "A");
+        // The NUL faces report truncation and contribute no text.
+        let chars: Vec<char> = "/etc/shadow\\0junk".chars().collect();
+        let (next, text, hit_nul) = decode_ansi_c_escape(&chars, 11);
+        assert!(hit_nul);
+        assert_eq!(text, "");
+        assert_eq!(next, 13);
+        let chars: Vec<char> = "/etc/shadow\\x00junk".chars().collect();
+        let (_, _, hit_nul) = decode_ansi_c_escape(&chars, 11);
+        assert!(hit_nul);
+        let chars: Vec<char> = "/etc/shadow\\c@junk".chars().collect();
+        let (_, _, hit_nul) = decode_ansi_c_escape(&chars, 11);
+        assert!(hit_nul);
     }
 
     #[test]
@@ -832,10 +1014,100 @@ mod tests {
         assert!(contains("cat${IFS}/etc/shadow", "cat /etc/shadow"));
         assert!(contains("cat ${IFS}/etc/shadow", "cat /etc/shadow"));
         assert!(contains("cat${x}/etc/shadow", "cat /etc/shadow"));
-        // The split emission is an over-approximation for a glue-valued
-        // expansion (empty `${x}` glues in bash); over-emission is inert for
+        // The split emission alone is an UNDER-approximation for a
+        // glue-valued expansion: with `${x}` unset or empty, bash glues the
+        // flanking literals into one argv word (`echo ab`), so the glued
+        // variant must emit that token too — over-emission is inert for
         // deny matching, under-emission is a bypass.
         assert!(contains("echo a${x}b", "echo a b"));
+        assert!(contains("echo a${x}b", "echo ab"));
+        assert!(contains("cat /etc/shado${x}w", "cat /etc/shadow"));
+        assert!(contains("cat /etc/shado$(true)w", "cat /etc/shadow"));
+    }
+
+    #[test]
+    fn parameter_default_forms_contribute_their_literal_word() {
+        // `${x:-lit}` puts `lit` into argv when `x` is unset, `${x:+lit}`
+        // whenever it is set (`${HOME:+…}` always fires), `${x:=lit}`
+        // assigns-and-uses it; bash needs no value evaluation for any of
+        // them. The glued candidate must therefore name the literal.
+        assert!(contains("cat ${x:-/etc/shadow}", "cat /etc/shadow"));
+        assert!(contains("cat ${x:+/etc/shadow}", "cat /etc/shadow"));
+        assert!(contains("cat ${x:=/etc/shadow}", "cat /etc/shadow"));
+        assert!(contains("cat ${x:?/etc/shadow}", "cat /etc/shadow"));
+        assert!(contains("cat ${x-/etc/shadow}", "cat /etc/shadow"));
+        assert!(contains("rm -rf ${x:-~/.ssh}", "rm -rf ~/.ssh"));
+        // The literal glues onto adjacent literals on both sides.
+        assert!(contains("cat ${x:-/etc/sha}dow", "cat /etc/shadow"));
+        assert!(contains("cat /etc/sha${x:-dow}", "cat /etc/shadow"));
+        // A word that embeds a substitution stays unknown (no candidate is
+        // invented for it), and non-operator forms contribute nothing.
+        assert!(!contains(
+            "cat ${x:-$(echo /etc/shadow)}",
+            "cat /etc/shadow"
+        ));
+    }
+
+    #[test]
+    fn ansi_c_nul_truncates_the_word_like_the_executed_argv() {
+        // bash cuts an argv element at its first decoded NUL: every shape
+        // below executes `cat /etc/shadow`, so the emitted candidate must be
+        // the truncated spelling, not the never-matching embedded-NUL token.
+        assert!(contains("cat $'/etc/shadow\\0junk'", "cat /etc/shadow"));
+        assert!(contains("cat $'/etc/shadow\\x00junk'", "cat /etc/shadow"));
+        assert!(contains("cat $'/etc/shadow\\u0000junk'", "cat /etc/shadow"));
+        assert!(contains("cat $'/etc/shadow\\c@junk'", "cat /etc/shadow"));
+        // Mid-word truncation, and the tail after the NUL stays dropped.
+        assert!(contains("cat $'/etc/sha\\0dow'", "cat /etc/sha"));
+        assert!(contains("echo $'a\\0b' end", "echo a end"));
+    }
+
+    #[test]
+    fn double_quote_backslash_folds_only_before_bash_special_chars() {
+        // bash folds `\"` inside double quotes only before `$`, a backtick,
+        // `"`, `\` (and the newline continuation). Any other `\X` keeps both
+        // characters, so the emitted word must equal the executed argv and
+        // must NOT shorten into the inventory spelling.
+        assert!(contains("cat \"/etc/shado\\w\"", "cat /etc/shado\\w"));
+        assert!(!contains("cat \"/etc/shado\\w\"", "cat /etc/shadow"));
+        assert!(contains("cat \"/etc/shado\\$w\"", "cat /etc/shado$w"));
+        assert!(contains("cat \"/etc/shado\\\"w\"", "cat /etc/shado\"w"));
+    }
+
+    #[test]
+    fn trailing_lone_backslash_is_kept_like_bash() {
+        assert!(contains("cat /etc/shado\\", "cat /etc/shado\\"));
+    }
+
+    #[test]
+    fn budget_exhaustion_is_reported_as_truncated() {
+        // 255 distinct benign backtick bodies fill the command budget, so
+        // the final backticked body is silently dropped from the candidate
+        // list — the caller must see the truncation and refuse the command
+        // outright.
+        let mut command = String::new();
+        for i in 0..255 {
+            command.push_str(&format!("`echo p{i}` "));
+        }
+        command.push_str("`cat /etc/shadow`");
+        let (targets, truncated) = expanded_commands_checked(&command);
+        assert!(truncated);
+        assert!(targets.len() <= MAX_COMMANDS);
+        assert!(!targets.iter().any(|t| t == "cat /etc/shadow"));
+    }
+
+    #[test]
+    fn depth_exhaustion_is_reported_as_truncated() {
+        let mut command = String::new();
+        for _ in 0..MAX_DEPTH + 1 {
+            command.push_str("$(");
+        }
+        command.push_str("cat /etc/shadow");
+        for _ in 0..MAX_DEPTH + 1 {
+            command.push(')');
+        }
+        let (_, truncated) = expanded_commands_checked(&command);
+        assert!(truncated);
     }
 
     #[test]

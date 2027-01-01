@@ -404,7 +404,12 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// byte-for-byte distinct instead of being merged through lossy UTF-8
 /// conversion, and are not case-folded. A non-Unicode component under a
 /// volume-GUID verbatim path is rejected fail-closed (the Windows canonical
-/// spelling without non-Unicode components is representable). A spelling
+/// spelling without non-Unicode components is representable). A bare
+/// verbatim-UNC share root on the non-Unicode channel (`\\?\UNC\s\share`
+/// with no trailing separator or descendant) is rejected as well: std emits
+/// no root component for that shape, so the wide parser reports it
+/// unrepresentable while the identical UTF-8 spelling parses — a
+/// fail-closed over-block face, disclosed for completeness. A spelling
 /// padded with leading blanks in front of a Windows drive, UNC, or
 /// current-drive-rooted (`\x`) shape is rejected fail-closed: some sources
 /// report Win32 normalization skips the blanks before path classification
@@ -975,10 +980,14 @@ fn parse_non_unicode_windows_path(
                     && wide[5] == u16::from(b':')
                     && wide[6] == u16::from(b'/')))
         {
-            // `Path::components()` treats `/` as a separator even inside a
-            // verbatim path, while `parse_windows_path` keeps forward slashes
-            // literal there. Fail closed instead of letting the two arms parse
-            // the same spelling into different components.
+            // Fail closed on a forward slash inside a verbatim path. std
+            // treats `/` as a LITERAL inside a verbatim path (its components
+            // switch to backslash-only separators there), and so does the
+            // UTF-8 channel; the up-front rejection is therefore a redundant
+            // over-block rather than a divergence guard, kept because the
+            // spelling is unsupported by the wide parser either way (std
+            // declines verbatim recognition when the raw span holds `/`, and
+            // this arm fails closed before that ambiguity can matter).
             return None;
         }
     }
@@ -1212,7 +1221,12 @@ const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
 
 /// Faces the inventory carries as data but [`builtin_safety_ruleset`]
 /// deliberately does NOT install: `~/.config/git/config` (tail face).
-const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]];
+///
+/// Public because the read deny-list is the second consumer of the same
+/// policy: [`crate::sensitive_paths`]'s builder and `read_guard`'s default
+/// derivation both skip this tail through this exact table, so the two
+/// channels cannot drift apart the way duplicated literals would.
+pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]];
 
 /// Builds the builtin-default safety ruleset from the inventory.
 ///
@@ -1276,13 +1290,20 @@ const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]]
 /// substitution-spliced fragments (a substitution whose output is a path
 /// piece between literals, `cat $(echo /etc)/shadow` — the expander emits
 /// the flanking words as separate tokens so whitespace-valued results like
-/// `${IFS}` split correctly, but the spliced value itself needs evaluation);
+/// `${IFS}` split correctly, emits the glued empty-value shape so unset or
+/// empty results (`cat /etc/shado${W}w`) and operator-form literals
+/// (`cat ${x:-/etc/shadow}`) still match, and discloses the residual
+/// value-evaluation-dependent splice); redirect-substitution reads
+/// (`cat $(</etc/shadow)` — bash reads the file into the substitution
+/// output); locale translation of `$"…"` strings (a `.mo` catalog can swap
+/// the translated text into argv);
 /// cwd-relative composition (`cd /etc && cat shadow`, `tar -C /etc -cf
 /// x.tar shadow` — no token ever names an inventory spelling); and aliased
 /// home spellings (`cat ~root/.bashrc`, and the `~+`/`~-` forms — their
 /// expansions are inventory faces, but no rule names the alias). Command-native reads with no path
 /// token at all (`getent shadow`) are outside a path inventory's scope
-/// entirely. The crate's path parsing folds the first family, so callers
+/// entirely. The crate's path parsing folds the kernel-normalized members it
+/// accepts (the `..` member is rejected instead of folded), so callers
 /// holding real paths via [`contains`] are covered; closing the rest on the
 /// token channel is rule-evaluation work, not inventory work.
 ///
@@ -1610,8 +1631,10 @@ mod tests {
     }
 
     /// The wide-char twin of the verbatim forward-slash rejection: `/` inside
-    /// a `\\?\` spelling must fail closed instead of splitting differently
-    /// between the `Path::components()` and verbatim parsers.
+    /// a `\\?\` spelling fails closed as a redundant over-block (std treats
+    /// `/` as a literal inside verbatim paths, backslash-only separators, and
+    /// the UTF-8 channel agrees; the raw span with `/` is simply not a
+    /// supported spelling for the wide parser).
     #[test]
     #[cfg(windows)]
     fn wide_char_verbatim_forward_slash_fails_closed() {
@@ -1993,13 +2016,19 @@ mod tests {
         );
         // Containment does not trim surrounding whitespace (the rule channel
         // does): a trailing-blank leaf is an ordinary name byte, not the
-        // unpadded spelling, in either direction.
+        // unpadded spelling, in either direction. Drive-rooted spellings run
+        // through the Windows-channel parser on every host, so the pin is
+        // portable — the Windows parser must keep the trailing blank as an
+        // ordinary leaf byte too (Win32's trailing-strip normalization is a
+        // canonicalize-both-sides matter, not a parse-layer trim), which
+        // keeps the invariant executed on Linux CI instead of panicking on a
+        // Windows developer machine.
         assert!(
-            !contains_with_case(Path::new("/etc/shadow"), Path::new("/etc/shadow "), false)
+            !contains_with_case(Path::new("C:/keys/file"), Path::new("C:/keys/file "), false)
                 .unwrap()
         );
         assert!(
-            !contains_with_case(Path::new("/etc/shadow "), Path::new("/etc/shadow"), false)
+            !contains_with_case(Path::new("C:/keys/file "), Path::new("C:/keys/file"), false)
                 .unwrap()
         );
     }
@@ -2413,6 +2442,11 @@ mod tests {
             // not credentials.
             "cat ~/.gitconfig",
             "cat ~/.config/git/config",
+            // bash keeps `\w` inside double quotes, so this benign spelling
+            // opens a different file than the inventory name and the emitted
+            // candidates must equal the executed argv (round-10: the `"`
+            // face folds a backslash only before the bash-special set).
+            "cat \"/etc/shado\\w\"",
         ] {
             let decision = engine.check(ctx(command)).unwrap();
             assert!(
@@ -2420,6 +2454,59 @@ mod tests {
                 "{command} must run cleanly: {decision:?}"
             );
         }
+    }
+
+    #[test]
+    fn expansion_boundary_and_nul_truncation_spellings_are_denied() {
+        // Round-10 bypass faces, closed in the expander: an operator form
+        // (`${x:-lit}` / `${x:+lit}` / `${x:=lit}`) puts its literal word
+        // into argv with no value evaluation, an unset-or-empty substitution
+        // glues the flanking literals into one argv word, and a decoded NUL
+        // truncates the argv element into the inventory spelling. Each
+        // command below executes a read of `/etc/shadow` (or `~/.ssh`) in a
+        // real bash, so the deny scan must match it.
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in [
+            "cat ${x:-/etc/shadow}",
+            "cat ${x:+/etc/shadow}",
+            "cat ${x:=/etc/shadow}",
+            "cat ${x:-/etc/sha}dow",
+            "cat /etc/shado${W}w",
+            "cat $'/etc/shadow\\0junk'",
+            "cat $'/etc/shadow\\x00junk'",
+            "cat $'/etc/shadow\\c@junk'",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "{command} must be Forbidden: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expansion_cap_exhaustion_fails_closed_without_a_rule_match() {
+        // 255 distinct benign backtick bodies fill the emission budget, so
+        // the final backticked body is dropped from the candidate list — the
+        // deny scan must refuse the command outright (truncation reported by
+        // the expander) instead of evaluating the truncated list and allowing.
+        let mut command = String::new();
+        for i in 0..255 {
+            command.push_str(&format!("`echo p{i}` "));
+        }
+        command.push_str("`cat /etc/shadow`");
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        let decision = engine.check(ctx(&command)).unwrap();
+        assert!(
+            matches!(
+                decision.requirement,
+                ExecApprovalRequirement::Forbidden { .. }
+            ),
+            "a cap-truncated command must be refused outright: {decision:?}"
+        );
     }
     #[test]
     fn macos_firmlink_alias_ancestors_contain_folded_descendants() {
