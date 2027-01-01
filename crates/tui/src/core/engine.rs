@@ -2232,6 +2232,12 @@ impl Engine {
         self.config.model.clone_from(&self.session.model);
         self.config.workspace = workspace.clone();
         self.config.workspace_roots = self.session.workspace_roots.clone();
+        self.refresh_protected_state_scope();
+        {
+            let state_root = Self::configured_subagent_state_root(&self.config);
+            let mut manager = self.subagent_manager.write().await;
+            manager.rebase_session_roots(self.config.workspace.clone(), state_root);
+        }
         if plugin_workspace_changed {
             self.plugin_registry = self.plugin_registry.rediscover_for_workspace(&workspace);
             self.config.plugin_registry = Some(Arc::clone(&self.plugin_registry));
@@ -2310,10 +2316,9 @@ impl Engine {
     /// prompt (and, in cache-maximal mode, have its raw bytes materialized)
     /// even though every tool walk and direct read refuses it.
     ///
-    /// The boundary is frozen at construction and deliberately survives
-    /// session switches: no `Op` mutates the host projection today, so a
-    /// re-install at sync time would be a no-op. A future per-session
-    /// projection would need to re-run this install on sync.
+    /// Installed from the effective protected scope and re-run whenever
+    /// `Op::SyncSession` changes the workspace/session identity (the default
+    /// scope is derived from those live values).
     fn install_working_set_discovery_boundary(
         session: &mut crate::core::session::Session,
         protected: Option<&std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
@@ -2325,6 +2330,41 @@ impl Engine {
             Some(crate::working_set::WorkingSetDiscoveryBoundary::new(
                 move |path: &std::path::Path| !transcripts.protects(path),
             ));
+    }
+
+    /// The configured default sub-agent state root: an explicit host override
+    /// when supplied, otherwise the live workspace.
+    fn configured_subagent_state_root(config: &EngineConfig) -> std::path::PathBuf {
+        config
+            .subagent_state_root
+            .clone()
+            .unwrap_or_else(|| config.workspace.clone())
+    }
+
+    /// Recompute and reinstall the effective protected sub-agent state scope,
+    /// working-set discovery boundary, shell masks, and materialized state
+    /// files from the live config/session. Called after `Op::SyncSession`
+    /// changes the workspace or session id.
+    fn refresh_protected_state_scope(&mut self) {
+        let state_root = Self::configured_subagent_state_root(&self.config);
+        let scope =
+            Self::effective_protected_transcripts(&self.config, &state_root, &self.session.id);
+        Self::install_working_set_discovery_boundary(&mut self.session, Some(&scope));
+        if let Err(err) = scope.ensure_protected_state_files() {
+            tracing::warn!(
+                target: "subagent",
+                %err,
+                "failed to materialize protected sub-agent state after session sync"
+            );
+        }
+        let denied = Self::shell_denied_read_paths(&self.config, Some(&scope));
+        match self.shell_manager.lock() {
+            Ok(mut manager) => manager.set_denied_read_subpaths(denied),
+            Err(poisoned) => {
+                poisoned.into_inner().set_denied_read_subpaths(denied);
+            }
+        }
+        self.protected_subagent_state = Some(scope);
     }
 
     /// Effective protected sub-agent state scope for this engine: the host
@@ -2495,10 +2535,7 @@ impl Engine {
         config.workspace_roots =
             codewhale_core::normalize_workspace_roots(&config.workspace, &config.workspace_roots);
         session.workspace_roots = config.workspace_roots.clone();
-        let subagent_state_root = config
-            .subagent_state_root
-            .clone()
-            .unwrap_or_else(|| config.workspace.clone());
+        let subagent_state_root = Self::configured_subagent_state_root(&config);
         let protected_subagent_state = Some(Self::effective_protected_transcripts(
             &config,
             &subagent_state_root,
@@ -10568,6 +10605,137 @@ mod working_set_boundary_install_tests {
         assert!(
             !boundary.hides(&ordinary),
             "the constructor-installed boundary must admit ordinary workspace files"
+        );
+    }
+}
+
+#[cfg(test)]
+mod protected_state_regression_tests {
+    use super::*;
+    use crate::dependencies::ExternalTool as _;
+    use crate::tools::shell::LowercaseBashTool;
+    use crate::tools::spec::ToolSpec;
+    use crate::worker_profile::ShellPolicy;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn init_git_repo(dir: &std::path::Path) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+    }
+
+    #[tokio::test]
+    async fn default_engine_readonly_shell_allows_ordinary_commands() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let ws = tempdir().expect("tempdir");
+        init_git_repo(ws.path());
+        fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"ro\"\n")
+            .expect("write Cargo.toml");
+        let config = EngineConfig {
+            workspace: ws.path().to_path_buf(),
+            ..Default::default()
+        };
+        assert!(!config.prefer_bwrap, "default Linux prefer_bwrap is false");
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        let mut ctx = engine.build_tool_context(AppMode::Agent, false);
+        ctx.set_shell_policy(ShellPolicy::ReadOnly);
+        assert!(ctx.protected_subagent_state.is_some());
+
+        for command in ["git status", "ls | head -1", "cat Cargo.toml"] {
+            let result = LowercaseBashTool
+                .execute(json!({"command": command}), &ctx)
+                .await
+                .expect("shell call returns a result");
+            assert!(
+                result.success,
+                "default Engine readonly scope must not refuse `{command}`: {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_session_workspace_change_rebinds_protected_scope() {
+        let wa = tempdir().expect("workspace a");
+        let wb = tempdir().expect("workspace b");
+        let rel_a = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "a".repeat(64)
+        );
+        let rel_b = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "b".repeat(64)
+        );
+        let transcript_a = wa.path().join(&rel_a);
+        let transcript_b = wb.path().join(&rel_b);
+        fs::create_dir_all(transcript_a.parent().expect("parent a")).expect("mkdir a");
+        fs::write(&transcript_a, "SECRET_A").expect("write a");
+        fs::create_dir_all(transcript_b.parent().expect("parent b")).expect("mkdir b");
+        fs::write(&transcript_b, "SECRET_B").expect("write b");
+
+        let config = EngineConfig {
+            workspace: wa.path().to_path_buf(),
+            ..Default::default()
+        };
+        let (mut engine, _handle) = Engine::new(config, &Config::default());
+        let before = engine
+            .build_tool_context(AppMode::Agent, false)
+            .resolve_path(&rel_a);
+        assert!(
+            before.is_err(),
+            "initial workspace transcript must be refused"
+        );
+
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                wb.path().to_path_buf(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+
+        let ctx_b = engine.build_tool_context(AppMode::Agent, false);
+        assert_eq!(ctx_b.workspace, wb.path());
+        let err = ctx_b
+            .resolve_path(&rel_b)
+            .expect_err("new workspace transcript must be refused after sync");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+        assert!(
+            ctx_b
+                .protected_subagent_transcripts()
+                .expect("scope installed")
+                .protects(&transcript_b)
+        );
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("working set boundary reinstalled");
+        assert!(boundary.hides(&transcript_b));
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let archive_b = wb.path().join(".codewhale/state/subagent-transcripts");
+        let archive_b_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive_b);
+        assert!(
+            mask.contains(&archive_b) || mask.contains(&archive_b_canonical),
+            "shell mask must follow the synced workspace, got {mask:?}"
         );
     }
 }

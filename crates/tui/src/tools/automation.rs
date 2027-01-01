@@ -266,14 +266,24 @@ impl AutomationTool {
             .as_ref()
             .ok_or_else(|| ToolError::not_available("AutomationManager is not attached"))?;
         let manager = manager.lock().await;
+        let cwds: Vec<PathBuf> = string_array(input, "cwds")?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        if context.protected_subagent_transcripts().is_some()
+            && cwds
+                .iter()
+                .any(|cwd| crate::utils::workspace_is_strict_ancestor(cwd, &context.workspace))
+        {
+            return Err(ToolError::permission_denied(
+                "automation cwd cannot be an ancestor of the current workspace while protected sub-agent state is active",
+            ));
+        }
         let req = CreateAutomationRequest {
             name: required_str(input, "name")?.to_string(),
             prompt: required_str(input, "prompt")?.to_string(),
             rrule: required_str(input, "rrule")?.to_string(),
-            cwds: string_array(input, "cwds")?
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
+            cwds,
             model: optional_str(input, "model")?.map(ToString::to_string),
             model_provider: optional_str(input, "model_provider")?.map(ToString::to_string),
             model_provider_id: optional_str(input, "model_provider_id")?.map(ToString::to_string),
@@ -359,12 +369,20 @@ impl AutomationTool {
             prompt: optional_str(input, "prompt")?.map(ToString::to_string),
             rrule: optional_str(input, "rrule")?.map(ToString::to_string),
             cwds: if input.get("cwds").is_some() {
-                Some(
-                    string_array(input, "cwds")?
-                        .into_iter()
-                        .map(PathBuf::from)
-                        .collect(),
-                )
+                let cwds: Vec<PathBuf> = string_array(input, "cwds")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                if context.protected_subagent_transcripts().is_some()
+                    && cwds.iter().any(|cwd| {
+                        crate::utils::workspace_is_strict_ancestor(cwd, &context.workspace)
+                    })
+                {
+                    return Err(ToolError::permission_denied(
+                        "automation cwd cannot be an ancestor of the current workspace while protected sub-agent state is active",
+                    ));
+                }
+                Some(cwds)
             } else {
                 None
             },

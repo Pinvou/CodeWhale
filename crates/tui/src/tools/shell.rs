@@ -7641,6 +7641,74 @@ fn readonly_git_dir_for(
     }
 }
 
+/// For model-facing Git tools: discover the armed repository content-filter
+/// drivers at `working_dir` so `run_git_command` can pin their conversion
+/// helpers inert before spawning git. Mirrors the read-only shell lane's
+/// discovery without needing the shell's root set; a miss here would let a
+/// repo-local `.gitattributes` + `filter.<name>.clean` execute in the host
+/// process outside every path guard.
+pub(crate) fn repository_filter_pin_tuples(
+    working_dir: &std::path::Path,
+) -> Result<Vec<(String, bool, bool, bool)>, String> {
+    let mut dir = working_dir.to_path_buf();
+    loop {
+        let candidate = dir.join(".git");
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.is_dir() => {
+                let pins = readonly_git_config_filter_names(&candidate, &dir)?;
+                return Ok(pins
+                    .into_iter()
+                    .map(|pin| (pin.name, pin.clean, pin.smudge, pin.process))
+                    .collect());
+            }
+            Ok(metadata) if metadata.is_file() => {
+                let Some(bytes) =
+                    read_bounded_regular_file(&candidate, READONLY_GIT_META_SCAN_CAP)?
+                else {
+                    return Err(format!(
+                        "the .git link at {} vanished before it could be read",
+                        candidate.display()
+                    ));
+                };
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    format!(
+                        "the .git link at {} holds bytes this lane does not decode",
+                        candidate.display()
+                    )
+                })?;
+                let stripped = text.trim_end_matches(['\n', '\r']);
+                let Some(target) = stripped.strip_prefix("gitdir: ") else {
+                    return Err(format!(
+                        "the .git link at {} is not a spelling git accepts",
+                        candidate.display()
+                    ));
+                };
+                if target.is_empty() {
+                    return Err("the .git link names an empty gitdir".to_string());
+                }
+                let gitdir = if std::path::Path::new(target).is_absolute() {
+                    PathBuf::from(target)
+                } else {
+                    dir.join(target)
+                };
+                let pins = readonly_git_config_filter_names(&gitdir, &dir)?;
+                return Ok(pins
+                    .into_iter()
+                    .map(|pin| (pin.name, pin.clean, pin.smudge, pin.process))
+                    .collect());
+            }
+            _ => {}
+        }
+        let Some(parent) = dir.parent() else {
+            return Ok(Vec::new());
+        };
+        if parent == dir {
+            return Ok(Vec::new());
+        }
+        dir = parent.to_path_buf();
+    }
+}
+
 /// Filter declarations armed by one git directory's config files: its own
 /// `config` plus the shared config a linked worktree points at through
 /// `commondir`. Both the pointer files and the config are read bounded on
@@ -9788,17 +9856,28 @@ async fn execute_foreground_via_background(
     let readonly_roots = direct_argv.then(|| {
         codewhale_core::normalize_workspace_roots(&context.workspace, &context.workspace_roots)
     });
-    let protected_transcripts = context.protected_subagent_transcripts();
     let readonly_scope = readonly_roots.as_deref().map(|roots| ReadonlyShellScope {
         roots,
-        archive: protected_transcripts.as_deref().and_then(|archive| {
-            let denylist = archive.read_denylist();
-            // Binding the owner's session to a project can move its workspace
-            // away from its archive. The archive still needs launch protection.
-            (archive.belongs_to_session(&context.state_namespace)
-                || roots.iter().any(|root| denylist.intersects_subtree(root)))
-            .then_some(denylist)
-        }),
+        // The read-only operand gate is for host-projected transcript scopes
+        // on hosts without an OS read mask. An engine-default scope must not
+        // arm it: on default Linux/Windows (no Seatbelt/bwrap) it would reject
+        // every command outside the tiny known-safe argv set (`git status`,
+        // `rg`, pipelines) even when the command never touches the archive.
+        // Default-on protection still applies to tools, git, prompts, and
+        // OS-masked shells; unsandboxed shells remain the disclosed platform
+        // limitation.
+        archive: context
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.as_ref())
+            .and_then(|archive| {
+                let denylist = archive.read_denylist();
+                // Binding the owner's session to a project can move its workspace
+                // away from its archive. The archive still needs launch protection.
+                (archive.belongs_to_session(&context.state_namespace)
+                    || roots.iter().any(|root| denylist.intersects_subtree(root)))
+                .then_some(denylist)
+            }),
     });
     let spawned = {
         let mut manager = context

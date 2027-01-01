@@ -129,6 +129,43 @@ pub fn is_state_transcript_path(path: &Path) -> bool {
     crate::tools::subagent::is_protected_subagent_state_path(path)
 }
 
+/// Read a workspace-local prompt artifact (`.codewhale/handoff.md`,
+/// `.codewhale/anchors.md`) without following symlinks into protected state or
+/// outside the workspace. Used by system-prompt/compaction readers that run in
+/// the host process outside the tool boundary.
+/// True when `candidate` resolves to a strict ancestor of `workspace`.
+/// Approving a durable-task/automation workspace at an ancestor would give the
+/// child a workspace boundary that contains the parent's protected sub-agent
+/// state (whose dynamic scope only covers the child's own root).
+pub(crate) fn workspace_is_strict_ancestor(candidate: &Path, workspace: &Path) -> bool {
+    let candidate = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace.join(candidate)
+    };
+    let candidate = crate::sandbox::read_guard::canonicalize_for_check(&candidate);
+    let workspace = crate::sandbox::read_guard::canonicalize_for_check(workspace);
+    candidate != workspace
+        && crate::sandbox::read_guard::path_is_within_for_check(&workspace, &candidate)
+}
+
+pub(crate) fn read_workspace_prompt_file(workspace: &Path, relative: &str) -> Option<String> {
+    let workspace_canon = workspace.canonicalize().ok()?;
+    let path = workspace.join(relative);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(&workspace_canon)
+        || is_state_transcript_path(&canonical)
+        || is_state_transcript_path(&path)
+    {
+        return None;
+    }
+    std::fs::read_to_string(&canonical).ok()
+}
+
 /// Generate a high-level summary of the project based on key files.
 ///
 /// Output is byte-stable across calls: `WalkBuilder` doesn't sort siblings

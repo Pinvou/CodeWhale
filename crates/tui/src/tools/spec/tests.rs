@@ -860,3 +860,35 @@ fn forkguard_read_refusal_uses_the_requested_spelling() {
     assert!(refusal.contains("project-settings"));
     assert!(!refusal.contains(workspace.to_string_lossy().as_ref()));
 }
+
+#[test]
+fn with_default_protected_state_refuses_standalone_context_reads() {
+    let fixture = tempdir().expect("tempdir");
+    let workspace = fixture.path().to_path_buf();
+    let archive = workspace.join(".codewhale/state/subagent-transcripts");
+    std::fs::create_dir_all(&archive).expect("mkdir archive");
+    std::fs::write(archive.join("aaa111.jsonl"), "STANDALONE_SECRET").expect("write transcript");
+    std::fs::write(workspace.join(".codewhale/state/subagents.v1.json"), "{}").expect("ledger");
+    let context = ToolContext::new(workspace.clone()).with_default_protected_state();
+    assert!(context.protected_subagent_transcripts().is_some());
+    for path in [
+        ".codewhale/state/subagents.v1.json",
+        ".codewhale/state/subagent-transcripts/aaa111.jsonl",
+    ] {
+        let err = context
+            .resolve_path(path)
+            .expect_err("standalone default scope must refuse protected state");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+    }
+    let mask = context
+        .shell_manager
+        .lock()
+        .expect("shell manager lock")
+        .denied_read_subpaths_for_test()
+        .to_vec();
+    let archive_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive);
+    assert!(
+        mask.contains(&archive) || mask.contains(&archive_canonical),
+        "standalone shell manager must receive the protected paths: {mask:?}"
+    );
+}

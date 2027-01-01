@@ -340,6 +340,13 @@ impl TasksTool {
         let workspace = optional_str(input, "workspace")?
             .map(PathBuf::from)
             .unwrap_or_else(|| context.workspace.clone());
+        if context.protected_subagent_transcripts().is_some()
+            && crate::utils::workspace_is_strict_ancestor(&workspace, &context.workspace)
+        {
+            return Err(ToolError::permission_denied(
+                "task workspace cannot be an ancestor of the current workspace while protected sub-agent state is active",
+            ));
+        }
         let prompt = required_str(input, "prompt")?.to_string();
         let req = NewTaskRequest {
             prompt: prompt.clone(),

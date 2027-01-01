@@ -309,6 +309,15 @@ async fn execute_schedule(input: &Value, context: &ToolContext) -> Result<ToolRe
                 Some(ws.clone())
             }
         });
+    if context.protected_subagent_transcripts().is_some()
+        && workspace
+            .as_deref()
+            .is_some_and(|ws| crate::utils::workspace_is_strict_ancestor(ws, &context.workspace))
+    {
+        return Err(ToolError::permission_denied(
+            "send_later workspace cannot be an ancestor of the current workspace while protected sub-agent state is active",
+        ));
+    }
 
     let parent_trigger_id = optional_str(input, "parent_trigger_id")?.map(String::from);
 

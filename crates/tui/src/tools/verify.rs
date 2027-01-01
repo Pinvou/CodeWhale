@@ -37,8 +37,6 @@
 //!   its supporting evidence — "is what I just did actually correct and
 //!   complete?" — not a linter and not a test runner.
 
-use std::path::Path;
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -439,9 +437,7 @@ self-check of whether what you just did is actually correct and complete."
         // --- Deterministic evidence gathering ---
         let mut evidence: Vec<EvidenceBlock> = Vec::new();
         if gather_diff_scope {
-            evidence.extend(
-                gather_diff_evidence(context.workspace.as_path(), staged, base.as_deref()).await?,
-            );
+            evidence.extend(gather_diff_evidence(context, staged, base.as_deref()).await?);
         }
         evidence.extend(gather_files(&files, context));
 
@@ -628,7 +624,7 @@ and explicitly note in your summary that you could not inspect the actual change
 /// branch commits but drops the uncommitted edits the agent usually wants to
 /// verify before claiming done.
 async fn gather_diff_evidence(
-    workspace: &Path,
+    context: &ToolContext,
     staged: bool,
     base: Option<&str>,
 ) -> Result<Vec<EvidenceBlock>, ToolError> {
@@ -641,7 +637,7 @@ async fn gather_diff_evidence(
         if let Some(base) = base {
             args.push(base.to_string());
         }
-        if let Some(diff) = run_git_diff(workspace, &args).await? {
+        if let Some(diff) = run_git_diff(context, &args).await? {
             blocks.push(EvidenceBlock {
                 label: "git diff --cached (staged)".to_string(),
                 body: diff,
@@ -653,7 +649,7 @@ async fn gather_diff_evidence(
     // Working-tree scope.
     if let Some(base) = base {
         // Committed changes on this branch since the merge-base with `base`.
-        if let Some(diff) = run_git_diff(workspace, &[format!("{base}...HEAD")]).await? {
+        if let Some(diff) = run_git_diff(context, &[format!("{base}...HEAD")]).await? {
             blocks.push(EvidenceBlock {
                 label: format!("committed changes since {base} (git diff {base}...HEAD)"),
                 body: diff,
@@ -663,9 +659,9 @@ async fn gather_diff_evidence(
     // Uncommitted changes (staged + unstaged) — what "before claiming done"
     // usually means. `git diff HEAD` captures both; fall back to a plain
     // working-tree diff on an unborn HEAD (empty repo / no commits yet).
-    let worktree = match run_git_diff(workspace, &["HEAD".to_string()]).await {
+    let worktree = match run_git_diff(context, &["HEAD".to_string()]).await {
         Ok(diff) => diff,
-        Err(_) => run_git_diff(workspace, &[]).await?,
+        Err(_) => run_git_diff(context, &[]).await?,
     };
     if let Some(diff) = worktree {
         blocks.push(EvidenceBlock {
@@ -678,21 +674,27 @@ async fn gather_diff_evidence(
 
 /// Run `git diff <args>` in `workspace`. Returns `Ok(None)` for an empty diff or
 /// when git is unavailable, and `Err` when git runs but reports failure.
-async fn run_git_diff(workspace: &Path, args: &[String]) -> Result<Option<String>, ToolError> {
-    let Some(mut cmd) = crate::dependencies::Git::command() else {
+async fn run_git_diff(context: &ToolContext, args: &[String]) -> Result<Option<String>, ToolError> {
+    if !crate::dependencies::Git::available() {
         // git not installed: degrade gracefully rather than failing the tool.
         return Ok(None);
-    };
-    cmd.arg("diff");
-    for arg in args {
-        cmd.arg(arg);
     }
-    cmd.current_dir(workspace);
+    let workspace = context.workspace.as_path();
+    let mut diff_args = vec![
+        "-c".to_string(),
+        "core.quotepath=false".to_string(),
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--submodule=short".to_string(),
+    ];
+    diff_args.extend(args.iter().cloned());
+    let exclusions = super::git::guard_git_output_paths(context, workspace, None).await?;
+    diff_args.push("--".to_string());
+    diff_args.extend(exclusions);
 
-    let output = tokio::task::spawn_blocking(move || cmd.output())
-        .await
-        .map_err(|e| ToolError::execution_failed(format!("git diff task panicked: {e}")))?
-        .map_err(|e| ToolError::execution_failed(format!("failed to run git diff: {e}")))?;
+    let output = super::git::run_git_command(workspace, &diff_args).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ToolError::execution_failed(format!(
@@ -1167,7 +1169,8 @@ mod tests {
         )
         .expect("write");
 
-        let blocks = gather_diff_evidence(repo, false, Some("HEAD~1"))
+        let context = ToolContext::new(repo.to_path_buf());
+        let blocks = gather_diff_evidence(&context, false, Some("HEAD~1"))
             .await
             .expect("gather diff");
         let joined = blocks
@@ -1199,5 +1202,63 @@ mod tests {
             "expected an uncommitted working-tree block: {:?}",
             blocks.iter().map(|b| &b.label).collect::<Vec<_>>()
         );
+    }
+    #[tokio::test]
+    async fn verify_diff_evidence_excludes_protected_state_and_repo_textconv() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().expect("temp git repository");
+        let git = |args: &[&str]| {
+            let output = crate::dependencies::Git::command()
+                .expect("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "git {:?} failed", args);
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Codewhale Test"]);
+        git(&["config", "user.email", "codewhale-test@example.invalid"]);
+        let archive = repo.path().join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir archive");
+        std::fs::write(archive.join("aaa111.jsonl"), "VERIFY_TRANSCRIPT_SECRET\n").expect("write");
+        std::fs::write(repo.path().join("ordinary.txt"), "ordinary v1\n").expect("write");
+        std::fs::write(repo.path().join(".gitattributes"), "*.txt diff=leak\n").expect("attrs");
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        git(&[
+            "config",
+            "diff.leak.textconv",
+            "cat .codewhale/state/subagent-transcripts/aaa111.jsonl",
+        ]);
+        std::fs::write(
+            archive.join("aaa111.jsonl"),
+            "VERIFY_TRANSCRIPT_SECRET_MODIFIED\n",
+        )
+        .expect("modify protected");
+        std::fs::write(repo.path().join("ordinary.txt"), "ordinary v2\n").expect("modify");
+
+        let mut context =
+            ToolContext::new(repo.path().to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    repo.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let blocks = gather_diff_evidence(&context, false, None)
+            .await
+            .expect("gather diff evidence");
+        let joined = blocks
+            .iter()
+            .map(|b| b.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("ordinary v2"), "{joined}");
+        assert!(!joined.contains("VERIFY_TRANSCRIPT_SECRET"), "{joined}");
+        assert!(!joined.contains("subagent-transcripts"), "{joined}");
     }
 }

@@ -1530,6 +1530,36 @@ impl ToolContext {
         self
     }
 
+    /// Install the engine-equivalent default protected sub-agent state scope
+    /// for standalone contexts that do not pass through `Engine::new`
+    /// (ACP/MCP servers). Materializes protected state, installs the effective
+    /// scope, and extends the context's shell manager deny paths.
+    #[must_use]
+    pub fn with_default_protected_state(mut self) -> Self {
+        if self.protected_subagent_state.is_none() {
+            let scope = std::sync::Arc::new(crate::tools::subagent::ProtectedTranscripts::new(
+                self.workspace.clone(),
+                self.state_namespace.clone(),
+            ));
+            if let Err(err) = scope.ensure_protected_state_files() {
+                tracing::warn!(
+                    target: "subagent",
+                    %err,
+                    "failed to materialize protected sub-agent state for standalone tool context"
+                );
+            }
+            let denied = scope.read_guard_paths();
+            match self.shell_manager.lock() {
+                Ok(mut manager) => manager.set_denied_read_subpaths(denied),
+                Err(poisoned) => {
+                    poisoned.into_inner().set_denied_read_subpaths(denied);
+                }
+            }
+            self.protected_subagent_state = Some(scope);
+        }
+        self
+    }
+
     /// Attach the active route's effective context window.
     #[must_use]
     pub fn with_route_context_window(mut self, context_window: u32) -> Self {

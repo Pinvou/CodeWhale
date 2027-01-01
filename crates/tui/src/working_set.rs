@@ -1115,11 +1115,7 @@ impl WorkingSet {
                 // listed into the prompt (and, in cache-maximal mode, must
                 // never be materialized as resident content) even when the
                 // text that seeded the entry came from a by-design receipt.
-                if self
-                    .discovery_filter
-                    .as_ref()
-                    .is_some_and(|filter| filter.hides(&absolute))
-                {
+                if is_hidden_working_set_path(&absolute, self.discovery_filter.as_ref()) {
                     return None;
                 }
                 let metadata = fs::metadata(absolute).ok()?;
@@ -1209,9 +1205,15 @@ impl WorkingSet {
 
             let abs = workspace.join(&entry.path);
             // Entries arrive here already filtered by the discovery boundary
-            // in `summary_block`; the sandbox read guard independently denies
-            // built-in sensitive files and subtrees (`.env`, `~/.aws/...`) at
-            // materialization, exactly as it does for tool reads.
+            // in `summary_block`; keep the static protected-state fallback
+            // here too so a deserialized/boundary-less WorkingSet cannot
+            // materialize the raw ledger or archive into the prompt.
+            if is_hidden_working_set_path(&abs, self.discovery_filter.as_ref()) {
+                continue;
+            }
+            // The sandbox read guard independently denies built-in sensitive
+            // files and subtrees (`.env`, `~/.aws/...`) at materialization,
+            // exactly as it does for tool reads.
             if crate::sandbox::read_guard::active().check(&abs).is_err() {
                 continue;
             }
@@ -1283,11 +1285,7 @@ impl WorkingSet {
             else {
                 continue;
             };
-            if self
-                .discovery_filter
-                .as_ref()
-                .is_some_and(|filter| filter.hides(&workspace.join(&rel)))
-            {
+            if is_hidden_working_set_path(&workspace.join(&rel), self.discovery_filter.as_ref()) {
                 continue;
             }
             self.record_path(rel, exists, is_dir, source);
@@ -2741,5 +2739,21 @@ mod tests {
             !block.contains("subagents.v1.json"),
             "protected ledger must not be rendered: {block}"
         );
+    }
+    #[test]
+    fn boundaryless_working_set_still_hides_static_protected_state_in_prompt_and_cache() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "STATIC_SECRET").expect("write transcript");
+        let mut ws = WorkingSet::default();
+        ws.config.cache_maximal = true;
+        ws.record_path(
+            ".codewhale/state/subagent-transcripts/abc123.jsonl".to_string(),
+            true,
+            false,
+            WorkingSetSource::ToolOutput,
+        );
+        assert!(ws.summary_block(tmp.path()).is_none());
     }
 }

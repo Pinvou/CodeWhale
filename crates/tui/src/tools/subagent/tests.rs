@@ -29609,9 +29609,10 @@ fn protected_status_filter_fails_closed_on_misaligned_root_and_passes_outside_ar
 
 #[cfg(unix)]
 #[test]
-fn protected_status_filter_resolves_symlinked_archive_leaf() {
-    // A symlink at the final `subagent-transcripts` leaf must be resolved so
-    // status output naming the target directory is dropped.
+fn protected_status_filter_blocks_symlinked_archive_leaf_alias_without_escalating_target() {
+    // A leaf symlink must protect the archive alias path itself, but not turn
+    // its (workspace-controlled) target into a protected directory: a symlink
+    // to the repo root or an ordinary data dir must not hide that target.
     let repo = tempdir().expect("repo");
     let state = repo.path().join(".codewhale/state");
     std::fs::create_dir_all(&state).expect("mkdir");
@@ -29621,13 +29622,22 @@ fn protected_status_filter_resolves_symlinked_archive_leaf() {
         .expect("symlink archive leaf");
     let scope = ProtectedTranscripts::new(repo.path().to_path_buf(), "host-session".into());
 
-    let output = "## main\n?? data/abc.jsonl\n?? notes.txt\n";
+    let output = concat!(
+        "## main\n",
+        "?? .codewhale/state/subagent-transcripts/\n",
+        "?? data/abc.jsonl\n",
+        "?? notes.txt\n",
+    );
     let filtered = scope
         .filter_git_status_output(output, repo.path())
         .expect("archive prefixes resolve");
     assert!(
-        !filtered.contains("data/abc.jsonl"),
-        "target of a symlinked archive leaf is protected: {filtered}"
+        !filtered.contains(".codewhale/state/subagent-transcripts"),
+        "the archive alias entry must be dropped: {filtered}"
+    );
+    assert!(
+        filtered.contains("data/abc.jsonl"),
+        "the symlink target outside the state directory must not be protected: {filtered}"
     );
     assert!(filtered.contains("?? notes.txt"), "{filtered}");
     assert!(!scope.archive_is_outside_repo(repo.path()));
@@ -29635,7 +29645,7 @@ fn protected_status_filter_resolves_symlinked_archive_leaf() {
 
 #[cfg(unix)]
 #[test]
-fn protected_status_filter_resolves_symlinked_archive_leaf_below_subdirectory() {
+fn protected_status_filter_blocks_symlinked_archive_leaf_below_subdirectory() {
     let repo = tempdir().expect("repo");
     let workspace = repo.path().join("workspace");
     let state = workspace.join(".codewhale/state");
@@ -29649,19 +29659,27 @@ fn protected_status_filter_resolves_symlinked_archive_leaf_below_subdirectory() 
 
     let output = concat!(
         "## main\n",
+        "?? workspace/.codewhale/state/subagent-transcripts/\n",
         "?? workspace/data/abc.jsonl\n",
         "?? data/keep.txt\n",
     );
     let filtered = scope
         .filter_git_status_output(output, repo.path())
         .expect("archive prefixes resolve");
-    assert!(!filtered.contains("abc.jsonl"), "{filtered}");
+    assert!(
+        !filtered.contains(".codewhale/state/subagent-transcripts"),
+        "{filtered}"
+    );
+    assert!(
+        filtered.contains("workspace/data/abc.jsonl"),
+        "target dir outside state must stay unprotected: {filtered}"
+    );
     assert!(filtered.contains("?? data/keep.txt"), "{filtered}");
 }
 
 #[cfg(unix)]
 #[test]
-fn archive_is_outside_repo_is_false_when_outside_archive_symlinks_into_repo() {
+fn outside_archive_symlink_into_repo_does_not_escalate_target() {
     let repo = tempdir().expect("repo");
     let repo_data = repo.path().join("data");
     std::fs::create_dir_all(&repo_data).expect("mkdir");
@@ -29673,14 +29691,14 @@ fn archive_is_outside_repo_is_false_when_outside_archive_symlinks_into_repo() {
     let scope = ProtectedTranscripts::new(outside.path().to_path_buf(), "host-session".into());
 
     assert!(
-        !scope.archive_is_outside_repo(repo.path()),
-        "an archive symlink resolving into the repository must not be treated as outside"
+        scope.archive_is_outside_repo(repo.path()),
+        "an archive leaf symlink outside the state dir must not drag its repo target into protection"
     );
-    let filtered = scope
-        .filter_git_status_output("?? data/abc.jsonl\n?? notes.txt\n", repo.path())
-        .expect("prefixes resolve");
-    assert!(!filtered.contains("data/abc.jsonl"), "{filtered}");
-    assert!(filtered.contains("?? notes.txt"), "{filtered}");
+    let raw = "?? data/abc.jsonl\n?? notes.txt\n";
+    assert_eq!(
+        scope.filter_git_status_output(raw, repo.path()),
+        Some(raw.to_string())
+    );
 }
 
 #[test]
@@ -30024,7 +30042,8 @@ fn write_json_atomic_stages_inside_protected_staging_directory() {
 #[test]
 fn resident_file_refuses_protected_state_and_host_reserved_paths() {
     let root = tempdir().expect("workspace");
-    let workspace = root.path();
+    let workspace_buf = root.path().canonicalize().expect("canonical workspace");
+    let workspace = workspace_buf.as_path();
     std::fs::create_dir_all(workspace.join(".codewhale/state")).expect("mkdir");
     let ledger = workspace.join(".codewhale/state/subagents.v1.json");
     std::fs::write(&ledger, "LEDGER_SECRET").expect("write ledger");
@@ -30062,7 +30081,7 @@ fn resident_file_refuses_protected_state_and_host_reserved_paths() {
     );
 
     let reserved = workspace.join("reserved.txt");
-    let policy_context = ToolContext::new(workspace.to_path_buf())
+    let policy_context = ToolContext::new(workspace_buf.clone())
         .with_state_namespace("host-session")
         .with_host_path_policy(crate::tools::spec::HostPathPolicy::new(move |path| {
             path != reserved
@@ -30071,4 +30090,104 @@ fn resident_file_refuses_protected_state_and_host_reserved_paths() {
         .expect_err("host-reserved path must be refused");
     assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
     assert!(err.to_string().contains("reserved for the host"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_permissions_cover_new_ledger_and_preserve_existing_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempdir().expect("state root");
+    let staging = root.path().join(".codewhale/state/subagent-state-staging");
+    std::fs::create_dir_all(&staging).expect("mkdir staging");
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+        .expect("existing mode");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    scope.ensure_protected_state_files().expect("materialize");
+
+    let archive = root.path().join(".codewhale/state/subagent-transcripts");
+    let ledger = root.path().join(".codewhale/state/subagents.v1.json");
+    assert_eq!(
+        std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&ledger).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "pre-existing staging directory must not be re-permissioned"
+    );
+
+    // A second ledger write must not chmod the existing staging dir either.
+    write_json_atomic(root.path(), &ledger, &PersistedSubAgentState::default())
+        .expect("write ledger");
+    assert_eq!(
+        std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[test]
+fn legacy_ledger_created_after_scope_construction_is_protected() {
+    let root = tempdir().expect("state root");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let legacy = root.path().join(".deepseek/state/subagents.v1.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).expect("mkdir");
+    std::fs::write(&legacy, "LATE_LEGACY_SECRET").expect("write");
+    assert!(scope.protects(&legacy));
+    assert!(is_protected_subagent_state_path(&legacy));
+}
+
+#[test]
+fn preupgrade_ledger_temp_files_are_protected() {
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let temp = state.join("subagents.v1.1234.7.tmp");
+    std::fs::write(&temp, "OLD_TEMP_LEDGER_SECRET").expect("write");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    assert!(scope.protects(&temp));
+    assert!(is_protected_subagent_state_path(&temp));
+}
+
+#[cfg(unix)]
+#[test]
+fn leaf_symlink_outside_state_dir_does_not_escalate_protection() {
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::os::unix::fs::symlink("../..", state.join("subagent-transcripts"))
+        .expect("symlink to workspace root");
+    let ordinary = root.path().join("ordinary.txt");
+    std::fs::write(&ordinary, "ordinary").expect("write");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    assert!(
+        !scope.protects(&ordinary),
+        "leaf symlink target must not widen protection to the workspace"
+    );
+    let paths = scope.read_guard_paths();
+    assert!(
+        !paths
+            .iter()
+            .any(|path| path == root.path() || path == std::path::Path::new("/")),
+        "OS mask paths must not contain the symlink target root: {paths:?}"
+    );
+}
+
+#[test]
+fn workspace_rooted_inside_state_dir_protects_the_real_leaves() {
+    let root = tempdir().expect("workspace");
+    let state_dir = root.path().join(".codewhale/state");
+    let archive = state_dir.join("subagent-transcripts");
+    std::fs::create_dir_all(&archive).expect("mkdir archive");
+    let transcript = archive.join(format!("{}.jsonl", "a".repeat(64)));
+    std::fs::write(&transcript, "STATE_DIR_WORKSPACE_SECRET").expect("write");
+    let scope = ProtectedTranscripts::new(state_dir.clone(), "host-session".into());
+    assert!(
+        scope.protects(&transcript),
+        "workspace rooted at the state dir must protect the direct archive leaf"
+    );
+    assert!(scope.protects(&state_dir.join("subagents.v1.json")));
 }

@@ -373,8 +373,16 @@ impl ToolSpec for GitBlameTool {
         let porcelain = optional_bool(&input, "porcelain", false)?;
 
         let mut args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "blame".to_string(),
             "--date=iso".to_string(),
+            // Repo-configured textconv must not inject protected transcript
+            // bytes through an ordinary blamed file, matching diff/show.
+            "--no-textconv".to_string(),
+            // Do not print historical filenames from before a rename out of
+            // the protected archive (e.g. `^abc .codewhale/state/... (…)`).
+            "--no-follow".to_string(),
             format!("-L{start_line},{end_line}"),
         ];
         if porcelain {

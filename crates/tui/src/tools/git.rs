@@ -424,7 +424,28 @@ pub(super) async fn guard_git_output_paths(
                     return Err(transcript_permission_error());
                 }
             }
-            RevColonPath::Path(_) | RevColonPath::NoPath => {}
+            RevColonPath::Path(_) => {}
+            RevColonPath::NoPath => {
+                // A rev with no `:<path>` can still name a tree or blob
+                // directly (raw OID, or a tag pointing at one); git ignores
+                // pathspec exclusions when showing such an object, so require
+                // the rev to peel to a commit when protected state is active.
+                if !rev.starts_with(":/") {
+                    let peel = vec![
+                        "rev-parse".to_string(),
+                        "--verify".to_string(),
+                        "--quiet".to_string(),
+                        "--end-of-options".to_string(),
+                        format!("{rev}^{{commit}}"),
+                    ];
+                    let output = run_git_command(working_dir, &peel).await?;
+                    if !output.status.success() {
+                        return Err(ToolError::permission_denied(
+                            "git show accepts only commit/tag revisions while protected sub-agent state is active.",
+                        ));
+                    }
+                }
+            }
             RevColonPath::Ambiguous => {
                 return Err(ToolError::invalid_input(
                     "Git revision brace or escape syntax is ambiguous; refusing to resolve `<rev>:<path>`.",
@@ -452,9 +473,14 @@ pub(super) async fn guard_git_output_paths(
             "git diff/show could not be filtered: protected path mapping failed",
         ));
     }
+    let magic = if cfg!(any(target_os = "macos", target_os = "windows")) {
+        ":(icase,top,exclude,literal)"
+    } else {
+        ":(top,exclude,literal)"
+    };
     Ok(prefixes
         .into_iter()
-        .map(|prefix| format!(":(top,exclude,literal){prefix}"))
+        .map(|prefix| format!("{magic}{prefix}"))
         .collect())
 }
 
@@ -588,6 +614,43 @@ pub(super) async fn run_git_command(
             "git is not installed or not in PATH",
         ));
     };
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let inert_git_helper = if cfg!(windows) {
+        "cmd.exe /d /c exit 1"
+    } else {
+        "/usr/bin/false"
+    };
+    // Repository-configured helpers (`core.fsmonitor`, hooks, content
+    // `filter.*` drivers) run in the host process while git performs a
+    // nominal read like status/diff; pin them inert before every invocation.
+    // `--no-textconv`/`--no-ext-diff` cover their own seams on the callers
+    // that take them, but do not cover these.
+    let mut config_pins: Vec<String> = vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        "-c".to_string(),
+        format!("core.hooksPath={null_device}"),
+        "-c".to_string(),
+        "log.showSignature=false".to_string(),
+    ];
+    let filter_pins =
+        super::shell::repository_filter_pin_tuples(working_dir).map_err(|reason| {
+            ToolError::permission_denied(format!(
+                "Git repository configuration could not be safely neutralized: {reason}"
+            ))
+        })?;
+    for (name, clean, smudge, process) in filter_pins {
+        for (armed, key, value) in [
+            (clean, "clean", "cat".to_string()),
+            (smudge, "smudge", "cat".to_string()),
+            (process, "process", inert_git_helper.to_string()),
+        ] {
+            if armed {
+                config_pins.push("-c".to_string());
+                config_pins.push(format!("filter.{name}.{key}={value}"));
+            }
+        }
+    }
     // Mirror `Git::command`'s `GIT_OPTIONAL_LOCKS=0`; the tokio builder default
     // does not set it, and git status/diff opportunistically refresh the index,
     // which would take `.git/index.lock` out from under the user's own git
@@ -612,7 +675,13 @@ pub(super) async fn run_git_command(
     // `Command::output()` runs the child with a null stdin; keep that
     // semantics so git never reads (or waits on) our own stdin.
     cmd.stdin(Stdio::null());
-    cmd.args(args).current_dir(working_dir);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", null_device);
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
+    cmd.env_remove("GIT_CONFIG_PARAMETERS");
+    cmd.env_remove("GIT_CONFIG_COUNT");
+    cmd.env_remove("GIT_EXTERNAL_DIFF");
+    cmd.args(&config_pins).args(args).current_dir(working_dir);
     super::process::run_bounded_child(&mut cmd, None, GIT_COMMAND_BUDGET, "git").await
 }
 

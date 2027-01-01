@@ -124,7 +124,7 @@ impl McpServer {
             builder = builder.with_shell_tools();
         }
 
-        let context = ToolContext::new(workspace.clone());
+        let context = ToolContext::new(workspace.clone()).with_default_protected_state();
         let registry = builder.build(context);
 
         Ok(Self {

@@ -276,6 +276,32 @@ impl ReadDenylist {
         }
     }
 
+    /// Deny subtrees for the host's protected sub-agent state paths. Unlike
+    /// `build`, the rule paths are matched literally and never symlink-resolved:
+    /// a workspace-controlled leaf symlink (e.g. `subagent-transcripts -> /`)
+    /// must protect only the alias path, not turn its target into a global
+    /// deny rule.
+    #[must_use]
+    pub(crate) fn build_literal_subtrees(extra: &[PathBuf]) -> Self {
+        let mut subtrees = Vec::new();
+        for raw in extra {
+            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            subtrees.push(DenyRule::Subtree {
+                path,
+                resolved: None,
+                label: "protected sub-agent state",
+                exemptible: false,
+            });
+        }
+        Self {
+            subtrees,
+            deny_env_files: false,
+        }
+    }
+
     /// True when nothing is denied — i.e. the posture really does grant read of
     /// every file on disk.
     #[must_use]

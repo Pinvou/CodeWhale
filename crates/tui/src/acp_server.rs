@@ -2226,7 +2226,8 @@ fn build_acp_tool_registry(
     let mut context = ToolContext::new(workspace)
         .with_workspace_roots(workspace_roots.to_vec())
         .with_shell_policy(shell_policy)
-        .with_elevated_sandbox_policy(sandbox_policy);
+        .with_elevated_sandbox_policy(sandbox_policy)
+        .with_default_protected_state();
     if acp_mode(config) == crate::tui::app::AppMode::Plan {
         // Use the shared headless authority cap for file/Git dispatch too:
         // an OS shell sandbox alone cannot prevent in-process tool writes.

@@ -70,15 +70,49 @@ pub fn anchor(app: &mut App, content: Option<&str>) -> CommandResult {
 
 fn anchors_path(app: &App) -> std::path::PathBuf {
     let primary = app.workspace.join(".codewhale").join("anchors.md");
-    if primary.exists() {
+    if std::fs::symlink_metadata(&primary).is_ok() {
         return primary;
     }
     app.workspace.join(".deepseek").join("anchors.md")
 }
 
+fn validate_anchors_path(app: &App, path: &std::path::Path) -> Result<(), String> {
+    let workspace = app
+        .workspace
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve workspace: {e}"))?;
+    if let Some(parent) = path.parent()
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err("Anchors directory must not be a symlink or non-directory".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Anchors file must not be a symlink".to_string());
+        }
+        if !meta.is_file() {
+            return Err("Anchors path is not a regular file".to_string());
+        }
+    }
+    if crate::utils::is_state_transcript_path(path) {
+        return Err("Anchors path is reserved for the host".to_string());
+    }
+    if let Ok(canonical) = path.canonicalize()
+        && (!canonical.starts_with(&workspace)
+            || crate::utils::is_state_transcript_path(&canonical))
+    {
+        return Err("Anchors path escapes the workspace or is reserved for the host".to_string());
+    }
+    Ok(())
+}
+
 /// Read and split anchors from the file. Each anchor is separated by "\n---\n".
 fn read_anchors(app: &App) -> Vec<String> {
     let path = anchors_path(app);
+    if validate_anchors_path(app, &path).is_err() {
+        return Vec::new();
+    }
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
@@ -94,6 +128,7 @@ fn read_anchors(app: &App) -> Vec<String> {
 /// Write anchors back to the file, joined by "\n---\n".
 fn write_anchors(app: &App, anchors: &[String]) -> Result<(), String> {
     let path = anchors_path(app);
+    validate_anchors_path(app, &path)?;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -106,6 +141,9 @@ fn write_anchors(app: &App, anchors: &[String]) -> Result<(), String> {
 
 fn add_anchor(app: &mut App, text: &str) -> CommandResult {
     let path = anchors_path(app);
+    if let Err(err) = validate_anchors_path(app, &path) {
+        return CommandResult::error(err);
+    }
 
     // Ensure parent directory exists.
     if let Some(parent) = path.parent()
@@ -288,5 +326,23 @@ mod tests {
         let result = anchor(&mut app, Some("remove abc"));
         assert!(result.is_error);
         assert!(result.message.unwrap().contains("Invalid index"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn anchor_rejects_symlink_into_protected_state() {
+        let tmpdir = TempDir::new().unwrap();
+        let mut app = create_test_app_with_tmpdir(&tmpdir);
+        let state = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ledger = state.join("subagents.v1.json");
+        std::fs::write(&ledger, "LEDGER_SECRET").unwrap();
+        std::os::unix::fs::symlink(
+            "state/subagents.v1.json",
+            tmpdir.path().join(".codewhale/anchors.md"),
+        )
+        .unwrap();
+        let result = anchor(&mut app, Some("injected"));
+        assert!(result.is_error, "{:?}", result.message);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), "LEDGER_SECRET");
     }
 }

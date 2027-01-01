@@ -71,6 +71,15 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
     };
 
     let gitignore = git_root.join(".gitignore");
+    if std::fs::symlink_metadata(&gitignore)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        // Never follow a symlinked `.gitignore`: a workspace can point it at
+        // protected host state (the ledger) and turn this append into
+        // protected-state corruption.
+        return;
+    }
     let entries = [
         "**/.codewhale/*",
         "!**/.codewhale/constitution.json",

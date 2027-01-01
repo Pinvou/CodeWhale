@@ -3362,8 +3362,15 @@ pub const COORDINATION_LOCK_TIMEOUT_MARKER: &str =
 impl CoordinationProcessLock {
     fn acquire(state_root: &Path) -> Result<Self> {
         let requested_root = normalize_subagent_workspace(state_root);
+        let requested_lock_path =
+            subagent_state_directory(&requested_root).join(SUBAGENT_STATE_LOCK_FILE);
+        // Check for an existing symlinked `.codewhale`/`state` parent BEFORE
+        // creating directories: creating first would follow a workspace
+        // symlink and create state outside the workspace, defeating the
+        // guard below.
+        reject_root_relative_symlinks(&requested_root, &requested_lock_path)?;
         let lock_dir = subagent_state_directory(&requested_root);
-        fs::create_dir_all(&lock_dir)?;
+        create_private_dir_all(&requested_root, &lock_dir)?;
         // Creating a missing root can change its canonical spelling on
         // Windows (for example by adding a `\\?\` prefix). Re-resolve both
         // sides before checking containment.
@@ -4792,6 +4799,49 @@ impl SubAgentManager {
         // Routed through the governor so a rate-limit pause (gate capacity 0)
         // is not silently lifted by a runtime limit change.
         self.governor.set_max_capacity(launch_concurrency);
+    }
+
+    /// Re-anchor the manager after an engine-level workspace/session switch.
+    /// The previous workspace's in-memory fleet belongs to the old session
+    /// boundary; load the new root's persisted state (if any) and re-arm the
+    /// coordination lock against the new state root.
+    pub(crate) fn rebase_session_roots(&mut self, workspace: PathBuf, state_root: PathBuf) {
+        let workspace = normalize_subagent_workspace(&workspace);
+        let state_root = normalize_subagent_workspace(&state_root);
+        if self.workspace == workspace && self.state_root == state_root {
+            return;
+        }
+        self.workspace = workspace;
+        self.state_root = state_root;
+        self.state_path = match default_state_path(&self.state_root) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::warn!(target: "subagent", ?err, "failed to resolve sub-agent state path after session sync");
+                None
+            }
+        };
+        self.agents.clear();
+        self.worker_records.clear();
+        self.coordination = CoordinationLedger::default();
+        self.persist_sequence
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.coordination_process_lock = std::sync::Mutex::new(None);
+        if self.coordination_process_lock_required {
+            match CoordinationProcessLock::acquire(&self.state_root) {
+                Ok(lock) => {
+                    *self
+                        .coordination_process_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "subagent", %error, "this session cannot append to the shared coordination ledger after session sync");
+                }
+            }
+        }
+        if let Err(err) = self.load_state() {
+            tracing::warn!(target: "subagent", ?err, "failed to load sub-agent state after session sync");
+        }
     }
 
     /// Build the [`PersistedSubAgentState`] snapshot from the current fleet.
@@ -9307,11 +9357,29 @@ fn subagent_transcript_directory(state_root: &Path) -> PathBuf {
 /// so a workspace opened through a symlink or `..` alias into the state tree
 /// cannot bypass the static `/init` filter.
 pub(crate) fn is_protected_subagent_state_path(path: &Path) -> bool {
-    if is_protected_state_components(path) {
+    let lexical = crate::sandbox::read_guard::normalize_lexically_for_check(path);
+    if is_protected_state_components(&lexical) {
         return true;
     }
     let canonical = crate::sandbox::read_guard::canonicalize_for_check(path);
     canonical != path && is_protected_state_components(&canonical)
+}
+
+fn is_protected_state_leaf(component: &std::ffi::OsStr) -> bool {
+    if subagent_state_component_matches(component, SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
+        || subagent_state_component_matches(component, SUBAGENT_STATE_FILE)
+        || subagent_state_component_matches(component, SUBAGENT_STATE_STAGING_DIR)
+    {
+        return true;
+    }
+    component.to_str().is_some_and(|name| {
+        let folded = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        };
+        folded.starts_with("subagents.v1.") && folded.ends_with(".tmp")
+    })
 }
 
 fn is_protected_state_components(path: &Path) -> bool {
@@ -9323,9 +9391,7 @@ fn is_protected_state_components(path: &Path) -> bool {
         (subagent_state_component_matches(window[0], ".codewhale")
             || subagent_state_component_matches(window[0], ".deepseek"))
             && subagent_state_component_matches(window[1], "state")
-            && (subagent_state_component_matches(window[2], SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
-                || subagent_state_component_matches(window[2], SUBAGENT_STATE_FILE)
-                || subagent_state_component_matches(window[2], SUBAGENT_STATE_STAGING_DIR))
+            && is_protected_state_leaf(window[2])
     })
 }
 
@@ -9359,6 +9425,53 @@ fn subagent_transcript_artifact_relative_path(agent_id: &str) -> PathBuf {
     subagent_transcript_directory(Path::new("")).join(format!("{digest}.jsonl"))
 }
 
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn legacy_ledger_temp_files(state_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let folded = if cfg!(any(target_os = "macos", target_os = "windows")) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_string()
+            };
+            (folded.starts_with("subagents.v1.") && folded.ends_with(".tmp")).then(|| entry.path())
+        })
+        .collect()
+}
+
+/// `.codewhale/state` / `.deepseek/state` prefixes appearing in `path` itself
+/// (for workspaces opened at or below a protected state directory).
+fn enclosing_protected_state_directories(path: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let mut current = PathBuf::new();
+    let components: Vec<_> = path.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        let is_namespace = subagent_state_component_matches(component.as_os_str(), ".codewhale")
+            || subagent_state_component_matches(component.as_os_str(), ".deepseek");
+        if is_namespace
+            && let Some(next) = components.get(index + 1)
+            && subagent_state_component_matches(next.as_os_str(), "state")
+        {
+            let mut dir = current.clone();
+            dir.push(next.as_os_str());
+            push_unique(&mut directories, dir);
+        }
+    }
+    directories
+}
+
 #[derive(Clone)]
 pub(crate) struct ProtectedTranscripts {
     state_root: PathBuf,
@@ -9376,6 +9489,9 @@ pub(crate) struct ProtectedTranscripts {
     /// migration loader and therefore protected alongside the canonical state.
     legacy_state_directory_literal: PathBuf,
     legacy_state_directory: PathBuf,
+    /// Additional enclosing `.codewhale/state` / `.deepseek/state` directories
+    /// when the workspace itself is rooted inside a protected state tree.
+    extra_state_directories: Vec<PathBuf>,
     /// Literal and canonical spellings of every protected state path (archive
     /// directory, persisted state ledger, protected staging directory, and
     /// legacy archive/ledger), deduplicated in archive-then-ledger order and
@@ -9398,9 +9514,7 @@ impl PartialEq for ProtectedTranscripts {
 
 impl ProtectedTranscripts {
     pub(crate) fn new(state_root: PathBuf, owner_session_id: String) -> Self {
-        let state_root = normalize_subagent_workspace(
-            &crate::sandbox::read_guard::expand_home_prefix(state_root),
-        );
+        let state_root = normalize_subagent_workspace(&state_root);
         let state_directory_literal = crate::sandbox::read_guard::normalize_lexically_for_check(
             &subagent_state_directory(&state_root),
         );
@@ -9412,48 +9526,83 @@ impl ProtectedTranscripts {
             );
         let legacy_state_directory =
             crate::sandbox::read_guard::canonicalize_for_check(&legacy_state_directory_literal);
-        let archive_literal = subagent_transcript_directory(&state_root);
-        let state_file_literal = subagent_state_directory(&state_root).join(SUBAGENT_STATE_FILE);
-        let staging_literal =
-            subagent_state_directory(&state_root).join(SUBAGENT_STATE_STAGING_DIR);
-        let legacy_archive_literal =
-            legacy_subagent_state_directory(&state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
-        let legacy_state_file_literal =
-            legacy_subagent_state_directory(&state_root).join(SUBAGENT_STATE_FILE);
-        let mut protected_spellings = Vec::new();
-        for literal in [
-            archive_literal.clone(),
-            state_file_literal.clone(),
-            staging_literal.clone(),
-            legacy_archive_literal.clone(),
-            legacy_state_file_literal.clone(),
-        ] {
+
+        // Primary state directories plus any enclosing `.codewhale/state` /
+        // `.deepseek/state` when the workspace itself is rooted at/below one.
+        let mut state_dir_pairs: Vec<(PathBuf, PathBuf)> = vec![
+            (state_directory_literal.clone(), state_directory.clone()),
+            (
+                legacy_state_directory_literal.clone(),
+                legacy_state_directory.clone(),
+            ),
+        ];
+        let mut extra_state_directories = Vec::new();
+        for enclosing in enclosing_protected_state_directories(&state_root) {
+            let literal = crate::sandbox::read_guard::normalize_lexically_for_check(&enclosing);
+            if state_dir_pairs
+                .iter()
+                .any(|(existing, _)| existing == &literal)
+            {
+                continue;
+            }
             let canonical = crate::sandbox::read_guard::canonicalize_for_check(&literal);
-            if !protected_spellings.contains(&literal) {
-                protected_spellings.push(literal);
+            push_unique(&mut extra_state_directories, literal.clone());
+            if canonical != literal {
+                push_unique(&mut extra_state_directories, canonical.clone());
             }
-            if !protected_spellings.contains(&canonical) {
-                protected_spellings.push(canonical);
+            state_dir_pairs.push((literal, canonical));
+        }
+
+        let mut protected_literals: Vec<PathBuf> = Vec::new();
+        for (state_dir, _) in &state_dir_pairs {
+            for leaf in [
+                SUBAGENT_TRANSCRIPT_ARTIFACT_DIR,
+                SUBAGENT_STATE_FILE,
+                SUBAGENT_STATE_STAGING_DIR,
+            ] {
+                push_unique(&mut protected_literals, state_dir.join(leaf));
+            }
+            for temp in legacy_ledger_temp_files(state_dir) {
+                push_unique(&mut protected_literals, temp);
             }
         }
-        // Canonical archive/ledger/staging paths are always protected.
-        // Legacy `.deepseek` spellings are added only when they exist on disk:
-        // current writers never create them, and an absent path needs no OS
-        // mask (which would otherwise make bubblewrap's existence-gated mask
-        // check treat the whole protected set as unmasked).
-        let mut rule_paths = vec![archive_literal, state_file_literal, staging_literal];
-        for legacy in [legacy_archive_literal, legacy_state_file_literal] {
-            if fs::symlink_metadata(&legacy).is_ok() {
-                rule_paths.push(legacy);
+
+        let safe_canonical = |literal: &PathBuf| -> Option<PathBuf> {
+            let canonical = crate::sandbox::read_guard::canonicalize_for_check(literal);
+            if canonical == *literal {
+                return None;
+            }
+            let safe = state_dir_pairs.iter().any(|(dir_literal, dir_canonical)| {
+                crate::sandbox::read_guard::path_is_within_for_check(&canonical, dir_literal)
+                    || crate::sandbox::read_guard::path_is_within_for_check(
+                        &canonical,
+                        dir_canonical,
+                    )
+            });
+            safe.then_some(canonical)
+        };
+
+        let mut protected_spellings = Vec::new();
+        for literal in &protected_literals {
+            push_unique(&mut protected_spellings, literal.clone());
+            if let Some(canonical) = safe_canonical(literal) {
+                push_unique(&mut protected_spellings, canonical);
             }
         }
-        let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(false, &rule_paths, &[]);
+        // All protected leaves are added unconditionally (including absent
+        // legacy paths); the OS sandbox wrappers skip nonexistent mounts, and
+        // an in-process rule must not miss a legacy path created after
+        // construction. Rules are literal-only so a workspace-controlled leaf
+        // symlink cannot expand the deny set to its (arbitrary) target.
+        let raw_paths =
+            crate::sandbox::read_guard::ReadDenylist::build_literal_subtrees(&protected_literals);
         Self {
             state_root,
             state_directory_literal,
             state_directory,
             legacy_state_directory_literal,
             legacy_state_directory,
+            extra_state_directories,
             protected_spellings,
             owner_session_id,
             raw_paths,
@@ -9543,7 +9692,7 @@ impl ProtectedTranscripts {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        fs::create_dir_all(parent)?;
+        create_private_dir_all(&self.state_root, parent)?;
         ensure_no_symlink_components(&self.state_root, parent)?;
         #[cfg(unix)]
         let builder = {
@@ -9600,7 +9749,7 @@ impl ProtectedTranscripts {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        fs::create_dir_all(parent)?;
+        create_private_dir_all(&self.state_root, parent)?;
         ensure_no_symlink_components(&self.state_root, parent)?;
         let legacy = self.legacy_state_file_literal();
         let legacy_payload = ensure_no_symlink_components(&self.state_root, &legacy)
@@ -9666,7 +9815,10 @@ impl ProtectedTranscripts {
             ) || crate::sandbox::read_guard::path_is_within_for_check(
                 &candidate,
                 &self.legacy_state_directory,
-            )
+            ) || self
+                .extra_state_directories
+                .iter()
+                .any(|dir| crate::sandbox::read_guard::path_is_within_for_check(&candidate, dir))
         })
     }
 
@@ -9779,7 +9931,25 @@ impl ProtectedTranscripts {
     /// the shell sandbox's denied read paths): literal and canonical spellings
     /// of both, deduplicated in archive-then-state-file order.
     pub(crate) fn read_guard_paths(&self) -> Vec<PathBuf> {
+        let safe_roots: Vec<PathBuf> = [
+            self.state_directory_literal.clone(),
+            self.state_directory.clone(),
+            self.legacy_state_directory_literal.clone(),
+            self.legacy_state_directory.clone(),
+        ]
+        .into_iter()
+        .chain(self.extra_state_directories.iter().cloned())
+        .collect();
         self.protected_path_spellings()
+            .into_iter()
+            .filter(|path| {
+                let canonical = crate::sandbox::read_guard::canonicalize_for_check(path);
+                canonical == *path
+                    || safe_roots.iter().any(|root| {
+                        crate::sandbox::read_guard::path_is_within_for_check(&canonical, root)
+                    })
+            })
+            .collect()
     }
 }
 
@@ -10209,11 +10379,12 @@ fn checked_subagent_state_path(state_root: &Path, path: &Path) -> Result<PathBuf
 }
 
 fn normalize_subagent_workspace(workspace: &Path) -> PathBuf {
+    let workspace = crate::sandbox::read_guard::expand_home_prefix(workspace.to_path_buf());
     if let Ok(canonical) = workspace.canonicalize() {
         return canonical;
     }
     let absolute = if workspace.is_absolute() {
-        workspace.to_path_buf()
+        workspace
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -10295,6 +10466,82 @@ fn ensure_no_symlink_components(root: &Path, path: &Path) -> std::io::Result<()>
     Ok(())
 }
 
+/// Create missing directories down to `dir` with mode 0700 on Unix, leaving
+/// every pre-existing directory's mode untouched (the "never re-permissioned"
+/// contract) and refusing symlink components at each step.
+fn create_private_dir_all(root: &Path, dir: &Path) -> std::io::Result<()> {
+    if !root.exists() {
+        fs::create_dir_all(root)?;
+    }
+    let relative = dir.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "protected state path must stay within state root: {}",
+                dir.display()
+            ),
+        )
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "protected state path must not traverse symlinks: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => continue,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "protected state path is not a directory: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    match builder.create(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let metadata = fs::symlink_metadata(&current)?;
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    match fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let metadata = fs::symlink_metadata(&current)?;
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
     let mut file = open_verified_subagent_state_file(state_root, path)?;
     let mut raw = String::new();
@@ -10335,18 +10582,14 @@ fn open_subagent_state_file(path: &Path) -> Result<fs::File> {
 
 fn prepare_subagent_transcript_parent(state_root: &Path, path: &Path) -> Result<()> {
     reject_root_relative_symlinks(state_root, path)?;
+    let normalized_root = normalize_subagent_workspace(state_root);
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("sub-agent transcript artifact must have a parent directory"))?;
-    fs::create_dir_all(parent)?;
+    create_private_dir_all(&normalized_root, parent)?;
     // Re-check after creation so a pre-existing component cannot redirect the
     // private transcript outside the state root.
-    reject_root_relative_symlinks(state_root, path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+    reject_root_relative_symlinks(&normalized_root, path)?;
     Ok(())
 }
 
@@ -10467,22 +10710,27 @@ fn stage_state_payload(state_root: &Path, path: &Path, payload: &[u8]) -> Result
     let state_root = normalize_subagent_workspace(state_root);
     reject_root_relative_symlinks(&state_root, path)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        create_private_dir_all(&state_root, parent)?;
         reject_root_relative_symlinks(&state_root, path)?;
     }
     let staging = subagent_state_directory(&state_root).join(SUBAGENT_STATE_STAGING_DIR);
     reject_root_relative_symlinks(&state_root, &staging)?;
-    fs::create_dir_all(&staging)?;
+    create_private_dir_all(&state_root, &staging)?;
     reject_root_relative_symlinks(&state_root, &staging)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
-    }
     let seq = WRITE_JSON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = staging.join(format!("{}.{seq}.tmp", std::process::id()));
     reject_root_relative_symlinks(&state_root, &tmp_path)?;
-    fs::write(&tmp_path, payload)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    use std::io::Write as _;
+    file.write_all(payload)?;
+    file.sync_all()?;
     Ok(tmp_path)
 }
 

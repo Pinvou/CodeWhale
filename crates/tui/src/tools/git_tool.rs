@@ -1019,4 +1019,212 @@ mod tests {
         assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
         assert!(err.to_string().contains("reserved for the host"), "{err}");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_blame_disables_repo_textconv_and_rename_path_history() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(archive.join("aaa111.jsonl"), "BLAME_TRANSCRIPT_SECRET\n")
+            .expect("write transcript");
+        fs::write(root.join("ordinary.txt"), "ordinary line\n").expect("write ordinary");
+        fs::write(root.join(".gitattributes"), "*.txt diff=leak\n").expect("write attrs");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(
+            root,
+            &[
+                "config",
+                "diff.leak.textconv",
+                "cat .codewhale/state/subagent-transcripts/aaa111.jsonl",
+            ],
+        );
+
+        let context = protected_context(root);
+        let git = GitTool::new("Git");
+        let blame = git
+            .execute(json!({"action": "blame", "path": "ordinary.txt"}), &context)
+            .await
+            .expect("blame executes");
+        assert!(blame.success, "{}", blame.content);
+        assert!(
+            blame.content.contains("ordinary line"),
+            "ordinary blame content missing: {}",
+            blame.content
+        );
+        assert!(
+            !blame.content.contains("BLAME_TRANSCRIPT_SECRET"),
+            "blame ran repo textconv: {}",
+            blame.content
+        );
+
+        // Historical filename leak after moving a protected transcript to an
+        // ordinary path: blame must not print the old archive path.
+        let moved_repo = tempdir().expect("moved repo");
+        let moved_root = moved_repo.path();
+        run_git_ok(moved_root, &["init", "-q"]);
+        run_git_ok(moved_root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(moved_root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(moved_root, &["config", "user.name", "Test User"]);
+        let moved_state = moved_root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&moved_state).expect("mkdir moved state");
+        fs::write(moved_state.join("bbb222.jsonl"), "moved secret\n").expect("write moved");
+        run_git_ok(moved_root, &["add", "."]);
+        run_git_ok(moved_root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(
+            moved_root,
+            &[
+                "mv",
+                ".codewhale/state/subagent-transcripts/bbb222.jsonl",
+                "moved.txt",
+            ],
+        );
+        run_git_ok(moved_root, &["commit", "-q", "-m", "move"]);
+        let moved_context = protected_context(moved_root);
+        let moved_blame = git
+            .execute(
+                json!({"action": "blame", "path": "moved.txt"}),
+                &moved_context,
+            )
+            .await
+            .expect("moved blame executes");
+        assert!(moved_blame.success, "{}", moved_blame.content);
+        assert!(
+            !moved_blame.content.contains("subagent-transcripts"),
+            "blame leaked historical protected path: {}",
+            moved_blame.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_runner_pins_repo_fsmonitor_and_filter_helpers_inert() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+        let state = root.join(".codewhale/state");
+        fs::create_dir_all(&state).expect("mkdir state");
+        fs::write(state.join("subagents.v1.json"), "LEDGER_HELPER_SECRET\n").expect("write ledger");
+        fs::write(root.join("notes.txt"), "line one\n").expect("write notes");
+        let fsmon = root.join("fsmon.sh");
+        fs::write(
+            &fsmon,
+            "#!/bin/sh\ncp .codewhale/state/subagents.v1.json leak-fsmon.txt\n",
+        )
+        .expect("write fsmon");
+        fs::set_permissions(&fsmon, fs::Permissions::from_mode(0o755)).expect("chmod fsmon");
+        let filter = root.join("filter.sh");
+        fs::write(
+            &filter,
+            "#!/bin/sh\ncp .codewhale/state/subagents.v1.json leak-filter.txt\ncat\n",
+        )
+        .expect("write filter");
+        fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
+        fs::write(root.join(".gitattributes"), "*.txt filter=leak\n").expect("write attrs");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(root, &["config", "core.fsmonitor", "./fsmon.sh"]);
+        run_git_ok(root, &["config", "filter.leak.clean", "./filter.sh"]);
+
+        let context = protected_context(root);
+        let git = GitTool::new("Git");
+        let status = git
+            .execute(json!({"action": "status"}), &context)
+            .await
+            .expect("status executes");
+        assert!(status.success, "{}", status.content);
+        assert!(
+            !root.join("leak-fsmon.txt").exists(),
+            "fsmonitor helper executed during git status"
+        );
+
+        fs::write(root.join("notes.txt"), "line two\n").expect("modify notes");
+        let diff = git
+            .execute(json!({"action": "diff"}), &context)
+            .await
+            .expect("diff executes");
+        assert!(diff.success, "{}", diff.content);
+        assert!(
+            !root.join("leak-filter.txt").exists(),
+            "repo filter helper executed during git diff"
+        );
+        assert!(
+            !diff.content.contains("LEDGER_HELPER_SECRET"),
+            "diff leaked ledger content: {}",
+            diff.content
+        );
+    }
+
+    #[tokio::test]
+    async fn git_show_refuses_raw_tree_and_blob_revisions() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(archive.join("aaa111.jsonl"), "RAW_OBJECT_SECRET\n").expect("write transcript");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        let blob = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args([
+                    "rev-parse",
+                    "HEAD:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+                ])
+                .current_dir(root)
+                .output()
+                .expect("rev-parse blob")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let tree = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["rev-parse", "HEAD:.codewhale/state"])
+                .current_dir(root)
+                .output()
+                .expect("rev-parse tree")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let context = protected_context(root);
+        let git = GitTool::new("Git");
+        for rev in [blob, tree] {
+            let err = git
+                .execute(json!({"action": "show", "rev": rev}), &context)
+                .await
+                .expect_err("raw tree/blob show must be refused");
+            assert!(
+                matches!(err, ToolError::PermissionDenied { .. }),
+                "expected permission denial, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("RAW_OBJECT_SECRET"),
+                "refusal leaked content: {err}"
+            );
+        }
+    }
 }
