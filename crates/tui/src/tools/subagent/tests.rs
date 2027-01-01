@@ -29881,12 +29881,16 @@ fn ensure_archive_directory_refuses_existing_symlink_leaf() {
 #[test]
 fn symlinked_state_directory_canonical_target_is_protected() {
     let root = tempdir().expect("state root");
-    let state = root.path().join(".codewhale/state");
-    let real_state = root.path().join("leak/state");
+    // Normalize the tempdir root first (macOS `/var` is a symlink to
+    // `/private/var`), so the expected mask path is the same canonical spelling
+    // the scope records.
+    let root_path = root.path().canonicalize().expect("canonical root");
+    let state = root_path.join(".codewhale/state");
+    let real_state = root_path.join("leak/state");
     std::fs::create_dir_all(real_state.join("subagent-transcripts")).expect("mkdir real");
-    std::fs::create_dir_all(root.path().join(".codewhale")).expect("mkdir namespace");
+    std::fs::create_dir_all(root_path.join(".codewhale")).expect("mkdir namespace");
     std::os::unix::fs::symlink("../leak/state", &state).expect("symlink state");
-    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let scope = ProtectedTranscripts::new(root_path.clone(), "host-session".into());
     let canonical_archive = real_state.join("subagent-transcripts");
     let canonical = canonical_archive.join("aaa111.jsonl");
     assert!(
