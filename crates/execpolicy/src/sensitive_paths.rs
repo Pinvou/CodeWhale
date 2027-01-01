@@ -350,6 +350,12 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// path component, never a string prefix. A path contains itself (equal
 /// paths return true), and trailing separators are irrelevant.
 ///
+/// This relation includes the macOS alias-prefix fallback (`/System`
+/// contains firmlink-folded `/Users` descendants), which is what a deny
+/// root wants. A caller that SUBTRACTS — deny-list exemptions — must use
+/// [`ParsedPath::contains_strict`] instead: an alias-prefix exemption would
+/// otherwise disarm unrelated defaults.
+///
 /// This is the primitive the deny-rule token channel lacks: a token rule can
 /// name `~/.ssh` exactly, but cannot express "anything under `~/.ssh`".
 /// Callers that hold real paths (ingest gates, file-tool checks) use this to
@@ -392,7 +398,14 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// Compatibility spellings that fold to ASCII only via full case folding
 /// (`ﬁ` to `fi`, `ß` to `ss`) also compare distinct here, though a
 /// case-insensitive volume may equate them — again, canonicalizing both sides
-/// covers it, since canonicalization returns the on-disk spelling. Spell both
+/// covers it, since canonicalization returns the on-disk spelling. The
+/// reverse face also exists: full `to_lowercase` merges a few letterlike
+/// pairs NTFS `$UpCase` keeps distinct (U+2126 omega with omega, U+212B
+/// angstrom with a-ring, U+1E9E capital sharp s with sharp s, and İ with
+/// `i` + combining dot), so those variants over-match each other here. The
+/// inventory is pure ASCII, so this can only over-block a deny side; it
+/// matters for an exemption spelled with one variant of such a pair, which
+/// would over-subtract its twin. Spell both
 /// sides from the same normalization (canonicalize both) when this answer
 /// guards a deny. One residual over-block edge is deliberate: a `dir` that
 /// normalizes to no components (`.`) contains every candidate of the same
@@ -409,9 +422,18 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// with no trailing separator or descendant) is rejected as well: std emits
 /// no root component for that shape, so the wide parser reports it
 /// unrepresentable while the identical UTF-8 spelling parses — a
-/// fail-closed over-block face, disclosed for completeness. A spelling
-/// padded with leading blanks in front of a Windows drive, UNC, or
-/// current-drive-rooted (`\x`) shape is rejected fail-closed: some sources
+/// fail-closed over-block face, disclosed for completeness. A lowercase
+/// verbatim-UNC spelling (`\\?\unc\s\share`) is rejected fail-closed on the
+/// non-Unicode channel too: std matches the literal `UNC\` prefix
+/// case-sensitively there, so the spelling parses as a generic verbatim
+/// prefix, while the UTF-8 channel folds the UNC token case-insensitively —
+/// asymmetric with that fold, again a fail-closed over-block, disclosed for
+/// completeness. A spelling
+/// padded with leading blanks in front of a Windows drive, UNC, or a
+/// rooted shape (backslash- or forward-slash-rooted: ` \x`, ` /etc/shadow`)
+/// is rejected fail-closed — the forward-slash forms are ordinary native
+/// relative paths on Unix, so this deliberately over-blocks a relative name
+/// with a leading blank: some sources
 /// report Win32 normalization skips the blanks before path classification
 /// (unverified from a POSIX host — Wine and ReactOS classify the raw
 /// spelling, blanks included), so the padded spelling is treated as
@@ -603,28 +625,57 @@ fn component_matches(component: &OsStr, expected: &str, case_insensitive: bool) 
         .is_some_and(|text| text == folded_string(expected, case_insensitive))
 }
 
-/// The non-Unicode arm compares `expected` bytes verbatim on purpose: the
-/// inventory's only prefix/suffix entries (`".env."`, `".env"`) are pure
-/// ASCII fold-identities, so folding cannot change them. Fold `expected`
-/// here too if a mixed-case prefix or suffix is ever added, or the
-/// non-Unicode channel would silently become case-sensitive while the
-/// UTF-8 channel folds.
+/// The non-Unicode arm compares bytes. Folding matters on the *component*
+/// side even though `expected` is pure ASCII: on a case-insensitive volume a
+/// non-Unicode name spelled `.ENV.` + invalid UTF-8 is the same file as its
+/// `.env.` twin, so a byte-verbatim comparison would let that crafted
+/// spelling escape the `.env`/`.env.*` faces entirely. `expected` is ASCII,
+/// so ASCII-only case-insensitive byte comparison is exactly the fold class
+/// the inventory needs; fold `expected` here too if a mixed-case prefix or
+/// suffix is ever added, or the non-Unicode channel would drift from the
+/// UTF-8 channel's folding.
 fn component_starts_with(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
+    let expected_bytes = expected.as_bytes();
     match component.to_str() {
         Some(text) if case_insensitive => text.starts_with(&folded_string(expected, true)),
         Some(text) => text.starts_with(expected),
-        None => component
-            .as_encoded_bytes()
-            .starts_with(expected.as_bytes()),
+        None => {
+            let bytes = component.as_encoded_bytes();
+            if bytes.len() < expected_bytes.len() {
+                return false;
+            }
+            if case_insensitive {
+                bytes[..expected_bytes.len()]
+                    .iter()
+                    .zip(expected_bytes)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            } else {
+                bytes[..expected_bytes.len()] == *expected_bytes
+            }
+        }
     }
 }
 
-/// See [`component_starts_with`] for the verbatim non-Unicode arm note.
+/// See [`component_starts_with`] for the non-Unicode arm note.
 fn component_ends_with(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
+    let expected_bytes = expected.as_bytes();
     match component.to_str() {
         Some(text) if case_insensitive => text.ends_with(&folded_string(expected, true)),
         Some(text) => text.ends_with(expected),
-        None => component.as_encoded_bytes().ends_with(expected.as_bytes()),
+        None => {
+            let bytes = component.as_encoded_bytes();
+            if bytes.len() < expected_bytes.len() {
+                return false;
+            }
+            let tail = &bytes[bytes.len() - expected_bytes.len()..];
+            if case_insensitive {
+                tail.iter()
+                    .zip(expected_bytes)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            } else {
+                tail == expected_bytes
+            }
+        }
     }
 }
 
@@ -1168,11 +1219,19 @@ fn contains_with_case(dir: &Path, candidate: &Path, case_insensitive: bool) -> R
 /// Unicode normalization, or compatibility
 /// spellings that only full case folding equates (`ﬁ` to `fi`, `ß` to `ss` —
 /// canonicalization returns the on-disk spelling), and non-Unicode components
-/// are not case-folded. Known macOS `/System/Volumes/Data` firmlink roots fold
+/// fold only ASCII-insensitively byte-wise against the pure-ASCII prefix and
+/// suffix faces (the inventory's `.env`/`.env.` entries; the crafted
+/// non-Unicode `.ENV.` + invalid-UTF-8 spelling is NTFS-equal to its `.env.`
+/// twin on a case-insensitive volume and must not escape the face). Known
+/// macOS `/System/Volumes/Data` firmlink roots fold
 /// the same way as [`contains`]. The component lists are a snapshot of the
 /// embedder gate's generic face (see [`SENSITIVE_COMPONENT_NAMES`]); open
 /// wildcard families and embedder-specific stores remain embedder policy.
-/// This predicate covers only the component/tail faces; absolute-prefix and
+/// One component-face member is deliberately NOT carved out at this
+/// predicate: `~/.gitconfig` stays a match here even though the ruleset and
+/// read deny-list keep it readable — policy carve-outs live at consumers, so
+/// an embedder wanting that posture skips the name itself. This predicate
+/// covers only the component/tail faces; absolute-prefix and
 /// home-relative directory/file faces are checked with [`contains`] against
 /// the corresponding inventory roots (e.g. iterate
 /// [`SENSITIVE_ABSOLUTE_PREFIXES`] with [`contains`] for the system face).
@@ -1285,18 +1344,32 @@ pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "confi
 /// shell resolves it); command-side glob expansion (`cat /etc/shado[w]` — a
 /// real shell glob-resolves before exec, the matcher does not);
 /// brace expansion (`cat /etc/{shadow,gshadow}` — expanded by the shell
-/// before exec, never by the expander, so the literal braced token is what
-/// matches — same class as globs);
+/// before exec, never by the expander; purely lexical and enumerable, unlike
+/// globs which additionally need filesystem resolution, but deliberately
+/// unmodeled, so the literal braced token is what matches);
 /// substitution-spliced fragments (a substitution whose output is a path
 /// piece between literals, `cat $(echo /etc)/shadow` — the expander emits
 /// the flanking words as separate tokens so whitespace-valued results like
 /// `${IFS}` split correctly, emits the glued empty-value shape so unset or
-/// empty results (`cat /etc/shado${W}w`) and operator-form literals
-/// (`cat ${x:-/etc/shadow}`) still match, and discloses the residual
-/// value-evaluation-dependent splice); redirect-substitution reads
+/// empty results (`cat /etc/shado${W}w`) and operator-form literals still
+/// match — the unquoted face (`cat ${x:-/etc/shadow}`), the double-quoted
+/// face (`cat "${x:-/etc/shadow}"`), and the quote-removed literal spellings
+/// (`cat ${x:-"/etc/shadow"}`, `cat ${x:-$'/etc/shadow'}`,
+/// `cat ${x:-/etc/sha\/ow}`, a backslash-newline inside the literal, and
+/// the `${x[0]:-…}`/`${10:-…}` twins) — with `${x:?…}` emitted although bash
+/// never puts that literal in argv (the shell aborts; pure over-emission) —
+/// and discloses the residual value-evaluation-dependent splice);
+/// redirect-substitution reads
 /// (`cat $(</etc/shadow)` — bash reads the file into the substitution
 /// output); locale translation of `$"…"` strings (a `.mo` catalog can swap
-/// the translated text into argv);
+/// the translated text into argv); second-parse payloads (`bash <<< 'cat
+/// /etc/sha""dow'` — the here-string text is re-parsed because the sink
+/// shell folds the splice, but `echo 'cat /etc/sha""dow' | bash` and alias
+/// bodies are NOT followed: payload and sink live in different command
+/// segments, and a definition is parse-time data — a disclosed bypass
+/// family for those two faces); heredoc-body mentions (`cat <<EOF` with
+/// `/etc/shadow` in the body — the body line is emitted as its own command
+/// line and denied on mention, per the deny-on-mention posture above);
 /// cwd-relative composition (`cd /etc && cat shadow`, `tar -C /etc -cf
 /// x.tar shadow` — no token ever names an inventory spelling); and aliased
 /// home spellings (`cat ~root/.bashrc`, and the `~+`/`~-` forms — their
@@ -2508,6 +2581,103 @@ mod tests {
             "a cap-truncated command must be refused outright: {decision:?}"
         );
     }
+
+    /// Every operator-form face the round-11 review probed must reach the
+    /// deny scan as the executed spelling: the double-quoted face, the splice
+    /// twins, the always-firing `${HOME:+…}`, the quote-removed literal
+    /// spellings (quoted, ANSI-C, escaped slash), the subscript and
+    /// multi-digit-positional twins, and a decoded-NUL truncation inside a
+    /// quoted operator value.
+    #[test]
+    fn quoted_operator_faces_reach_the_deny_scan_like_their_executed_argv() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in [
+            "cat \"${x:-/etc/shadow}\"",
+            "cat \"${x:-/etc/sha}dow\"",
+            "cat \"${x:-/etc/sha}\"dow",
+            "cat \"${HOME:+/etc/shadow}\"",
+            "cat ${x:-$'/etc/shadow'}",
+            "cat ${x:-\"/etc/shadow\"}",
+            "cat ${x[0]:-/etc/shadow}",
+            "cat ${10:-/etc/shadow}",
+            "cat \"${x:-$'/etc/shadow\\0junk'}\"",
+            // The glued `bash<<<'…'` spelling and the standalone-twin form
+            // both reach a second bash parse that folds the in-payload
+            // splice; the payload must be re-parsed into a candidate.
+            "bash <<< 'cat /etc/sha\"\"dow'",
+            "bash<<<'cat /etc/sha\"\"dow'",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "operator/second-parse face must be Forbidden like its executed argv: \
+                 {command:?} → {decision:?}"
+            );
+        }
+    }
+
+    /// The `${x:?…}` face never puts its literal into argv (bash aborts the
+    /// shell and the word lands on stderr); emitting the glued candidate is
+    /// deliberate over-emission in the deny direction — pin the direction so
+    /// a future fidelity fix cannot silently drop the emission either.
+    #[test]
+    fn abort_operator_face_over_emits_the_glued_candidate() {
+        use crate::shell_expand::expanded_commands_checked;
+        let (commands, _) = expanded_commands_checked("cat ${x:?/etc/shadow}");
+        assert!(
+            commands.iter().any(|line| line == "cat /etc/shadow"),
+            "the :? operator's literal is over-emitted (bash never executes it): {commands:?}"
+        );
+    }
+
+    /// bash quote removal on the operator's word: quoted/escaped/ANSI-C
+    /// spellings inside the literal decode to the executed text, embedded
+    /// substitutions contribute nothing (value evaluation), and an
+    /// unterminated quote is a bash syntax error — no glued candidate.
+    #[test]
+    fn operator_literal_quote_removal_matches_bash() {
+        use crate::shell_expand::expanded_commands_checked;
+        let expand = |command: &str| expanded_commands_checked(command).0;
+        let glued = |command: &str, token: &str| {
+            expand(command)
+                .iter()
+                .any(|line| line.split_whitespace().any(|candidate| candidate == token))
+        };
+        // Quoted-inner space: bash quote removal joins to one word `a b`
+        // (the split shape is the over-emission, the glued joined shape is
+        // what bash executes).
+        assert!(
+            expand("cat ${x:-\"a b\"}")
+                .iter()
+                .any(|line| line == "cat a b")
+        );
+        assert!(
+            glued("cat ${x:-/etc/sha\\/ow}", "/etc/sha/ow"),
+            "escaped slash folds"
+        );
+        assert!(
+            glued("cat ${x:-$'/etc/shadow'}", "/etc/shadow"),
+            "ANSI-C decodes"
+        );
+        assert!(
+            glued("cat ${x:-$\"/etc/shadow\"}", "/etc/shadow"),
+            "locale string parses"
+        );
+        assert!(
+            glued("cat ${x:-/etc/sha\\\ndow}", "/etc/shadow"),
+            "backslash-newline inside the literal is a continuation"
+        );
+        let (commands, _) = expanded_commands_checked("cat ${x:-$'unterminated}");
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.split_whitespace().any(|token| token == "unterminated")),
+            "an unterminated ANSI-C quote is a bash syntax error: {commands:?}"
+        );
+    }
     #[test]
     fn macos_firmlink_alias_ancestors_contain_folded_descendants() {
         let parsed = |path: &str, case_insensitive: bool| ParsedPath {
@@ -2592,6 +2762,45 @@ mod tests {
                 "non-UTF-8 Windows-shaped path must fail closed: {path:?}"
             );
         }
+    }
+
+    /// The non-Unicode prefix/suffix arms must fold ASCII case with the
+    /// active flag: on a case-insensitive volume a crafted `.ENV.` +
+    /// invalid-UTF-8 name is the same file as its `.env.` twin, and a
+    /// byte-verbatim comparison let that spelling escape the `.env` faces.
+    /// The pinned expectations are pure ASCII, so ASCII-insensitive byte
+    /// comparison is exactly the needed fold class.
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_component_faces_fold_ascii_case() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let crafted_prefix = OsStr::from_bytes(b".ENV.\xff");
+        assert!(
+            component_starts_with(crafted_prefix, ".env", true),
+            "case-folded arm must match the non-Unicode .ENV. spelling"
+        );
+        assert!(
+            component_starts_with(crafted_prefix, ".env.", true),
+            "case-folded arm must match the non-Unicode .ENV. prefix spelling"
+        );
+        let crafted_suffix = OsStr::from_bytes(b"\xff.ENV");
+        assert!(
+            component_ends_with(crafted_suffix, ".env", true),
+            "case-folded arm must match the non-Unicode .ENV suffix spelling"
+        );
+        assert!(
+            !component_starts_with(crafted_prefix, ".env.", false),
+            "the exact-case arm stays byte-exact"
+        );
+        assert!(
+            !component_starts_with(OsStr::from_bytes(b".EN"), ".env.", true),
+            "a component shorter than the expectation never matches"
+        );
+        assert!(
+            !component_ends_with(OsStr::from_bytes(b".env"), ".env.", true),
+            "a component shorter than the expectation never matches (suffix)"
+        );
     }
 
     #[test]

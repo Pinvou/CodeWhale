@@ -16,9 +16,13 @@
 //!
 //! Deliberately conservative in the deny direction: when a construct is
 //! ambiguous the expander emits extra candidate command lines rather than
-//! fewer. Over-emitting only makes deny matching stricter — `denied_prefix_matches`
-//! stays anchored at the first positional token, so an extra candidate that no
-//! rule names is inert. Under-emitting is a bypass.
+//! fewer. Over-emitting only makes deny matching stricter — but it is not
+//! *inert*: every builtin rule is `* <path>`, so an extra candidate that
+//! carries a bare path token is denied on sight. A heredoc body emitted as
+//! its own command line denies that way (`cat <<EOF` with `/etc/shadow` in
+//! the body mentions the path as data, and bash never execs it as an
+//! argument) — that is the documented deny-on-mention posture, not an
+//! equivalence claim. Under-emitting is a bypass.
 //!
 //! What it does *not* do is evaluate anything: `$VAR` is left as literal text,
 //! and single-quoted text is never treated as code (`echo '` + "`" + `rm -rf /`" +
@@ -35,17 +39,34 @@
 //! evaluation. An operator form (`${x:-lit}`, `${x:+lit}`, `${x:=lit}`,
 //! `${x:?lit}`, and the bare `-`/`+`/`=`/`?` twins) puts its literal word
 //! into argv whenever the operator fires (`${x:+…}` whenever the variable
-//! is set — `${HOME:+…}` always does), so the literal contributes to the
-//! glued candidate; and every other substitution contributes an empty
-//! value to the glued candidate, so a spelling written across an expansion
-//! boundary (`/etc/shado${W}w` with `W` unset) is still emitted as the one
-//! token bash would execute. A decoded NUL (`$'\0'`, `\x00`, `\u0000`,
+//! is set — `${HOME:+…}` always does; `${x:?…}` in fact never does, since
+//! bash aborts the shell and the word lands on stderr — emitting it is
+//! pure over-emission), so the literal contributes to the glued candidate
+//! in the unquoted face *and* in the double-quoted face: bash applies
+//! quote removal to the operator's word, so `"${x:-"/etc/shadow"}"`,
+//! `${x:-$'/etc/shadow'}`, and the subscript/positional twins
+//! (`${x[0]:-…}`, `${10:-…}`) all reach the same glued token, and a
+//! quoted operator face never splits so the glue lands in the quoted word
+//! alone. Every other substitution contributes an empty value to the
+//! glued candidate, so a spelling written across an expansion boundary
+//! (`/etc/shado${W}w` with `W` unset) is still emitted as the one token
+//! bash would execute. A decoded NUL (`$'\0'`, `\x00`, `\u` zero forms,
 //! `\c@`) truncates the word the way bash truncates an argv element at its
 //! first NUL byte, so the emitted spelling equals the executed argv. And
 //! when the depth or command-line budget caps drop part of the expansion,
 //! [`expanded_commands_checked`] reports the truncation so deny callers can
 //! refuse the command outright: a cap-truncated candidate list cannot be
 //! trusted, because under-emitting is a bypass.
+//!
+//! One second-parse face is followed and one stays a disclosed limit. A
+//! here-string payload (`bash <<< 'cat /etc/sha""dow'`) reaches a second
+//! bash parse that folds splices the outer parse only sees as data, so the
+//! payload text is re-expanded as a command line. Pipe-to-shell sinks
+//! (`echo '…' | bash`) and alias bodies are *not* followed — the payload
+//! word and its sink live in different command segments, and a definition
+//! is data at parse time — so an in-payload quote splice stays an
+//! undisclosed-by-structure but disclosed-by-docs bypass family for those
+//! two faces.
 
 use std::collections::HashSet;
 
@@ -268,8 +289,25 @@ impl Expander {
                             }
                             '$' if i + 1 < n && chars[i + 1] == '{' => {
                                 let (inner, next) = read_delimited(&chars, i + 1, '{', '}');
+                                // Operator forms put their literal word into
+                                // argv inside the quoted word too: bash applies
+                                // quote removal to the operator's word and
+                                // embeds the result without splitting, so
+                                // `cat "${x:-/etc/shadow}"` executes
+                                // `/etc/shadow` as one token. Contribute the
+                                // quote-removed literal to the glued word only
+                                // (a quoted expansion never splits); anything
+                                // embedding a substitution still needs value
+                                // evaluation and contributes nothing.
+                                let default_value = parameter_default_value(&inner);
                                 nested.push(inner);
                                 i = next;
+                                if !nul_truncated && let Some((value, hit_nul)) = default_value {
+                                    gword.push_str(&value);
+                                    if hit_nul {
+                                        nul_truncated = true;
+                                    }
+                                }
                             }
                             ch => {
                                 if !nul_truncated {
@@ -351,16 +389,21 @@ impl Expander {
                     // Operator forms put their literal word into argv with no
                     // value evaluation: `${x:-lit}` when `x` is unset, and
                     // `${x:+lit}` whenever it is set (`${HOME:+…}` always
-                    // fires). Contribute that literal to the glued word so
-                    // `cat ${x:-/etc/shadow}` emits `cat /etc/shadow`. A word
-                    // that itself embeds a substitution needs value evaluation
-                    // and contributes nothing, like every other form.
+                    // fires). Contribute the quote-removed literal to the
+                    // glued word so `cat ${x:-/etc/shadow}` and its quoted,
+                    // ANSI-C, quoted-inner, subscript, and positional twins
+                    // emit `cat /etc/shadow`. A word that itself embeds a
+                    // substitution needs value evaluation and contributes
+                    // nothing, like every other form.
                     let default_value = parameter_default_value(&inner);
                     nested.push(inner);
                     i = next;
-                    if !nul_truncated && let Some(value) = default_value {
+                    if !nul_truncated && let Some((value, hit_nul)) = default_value {
                         gword.push_str(&value);
                         gstarted = true;
+                        if hit_nul {
+                            nul_truncated = true;
+                        }
                     }
                 }
                 // Process substitution `<(…)` / `>(…)` also runs its body.
@@ -454,6 +497,30 @@ impl Expander {
                 self.expand(script, depth + 1);
             }
         }
+
+        // A here-string feeds its word to the command's stdin — and when the
+        // command is a shell, to a second parse that folds quote splices the
+        // outer parse only saw as data (`bash <<< 'cat /etc/sha""dow'`
+        // executes `cat /etc/shadow`). Re-parse the payload text — both the
+        // standalone `<<<`-token form and the glued `bash<<<'…'` spelling,
+        // where the operator lands inside the first token. The over-emission
+        // only adds deny candidates, matching the deny-on-mention posture.
+        // Pipe-to-shell sinks and alias bodies stay the disclosed
+        // second-parse limit (payload and sink live in different command
+        // segments / a definition is data at parse time).
+        for window in tokens.windows(2) {
+            if window[0] == "<<<" {
+                self.expand(&window[1], depth + 1);
+            }
+        }
+        for token in tokens {
+            if let Some(idx) = token.find("<<<") {
+                let payload = &token[idx + 3..];
+                if !payload.is_empty() {
+                    self.expand(payload, depth + 1);
+                }
+            }
+        }
     }
 }
 
@@ -531,6 +598,12 @@ fn decode_ansi_c_escape(chars: &[char], start: usize) -> (usize, String, bool) {
             (start + 2, "\\c".to_string(), false)
         }
         'x' | 'u' | 'U' => {
+            // bash emits a RAW BYTE for `\xff` (argv element bytes), while a
+            // decoded char here re-encodes through UTF-8 (`\377` contributes
+            // the two bytes c3 bf). Inert today — the inventory is pure
+            // ASCII, and the divergence never manufactures or hides an
+            // ASCII name — but worth knowing before any non-ASCII face is
+            // ever added.
             let max_digits = match kind {
                 'x' => 2,
                 'u' => 4,
@@ -586,43 +659,179 @@ fn decode_ansi_c_escape(chars: &[char], start: usize) -> (usize, String, bool) {
 
 /// The literal word of a `${name:-word}` / `${name:+word}` / `${name:=word}`
 /// / `${name:?word}` form (and the bare `-`/`+`/`=`/`?` twins), which bash
-/// puts into argv with no value evaluation whenever the operator fires.
-/// `None` for a plain `${name}`, substring/pattern/case forms, and words
-/// that themselves embed a substitution (those need value evaluation, like
-/// every other substitution form).
-fn parameter_default_value(body: &str) -> Option<String> {
+/// puts into argv with no value evaluation whenever the operator fires,
+/// after applying quote removal to the word. Returns the quote-removed text
+/// plus whether a decoded NUL truncates the whole argv element. `None` for a
+/// plain `${name}`, substring/pattern/case forms, and words that themselves
+/// embed a substitution (those need value evaluation, like every other
+/// substitution form). Positional names may be multi-digit (`${10:-…}`) and
+/// array elements carry a subscript (`${x[0]:-…}` — with the variable unset,
+/// any element is unset, so the literal fires regardless of the subscript's
+/// text; a set array's chosen element is the disclosed value-evaluation
+/// family).
+fn parameter_default_value(body: &str) -> Option<(String, bool)> {
     let chars: Vec<char> = body.chars().collect();
     if chars.is_empty() {
         return None;
     }
     // Named parameters scan `[A-Za-z_][A-Za-z0-9_]*`; one-character special
-    // parameters (`@ * # ? - $ ! 0` and positionals) are a single character.
+    // parameters (`@ * # ? - $ ! 0`) are a single character; positionals may
+    // be multi-digit.
     let mut index = 0usize;
     if chars[0].is_ascii_alphabetic() || chars[0] == '_' {
         while index < chars.len() && (chars[index].is_ascii_alphanumeric() || chars[index] == '_') {
             index += 1;
         }
-    } else if matches!(chars[0], '@' | '*' | '#' | '?' | '-' | '$' | '!' | '0')
-        || chars[0].is_ascii_digit()
-    {
+        // Array element: `${name[sub]:-…}`. The subscript is opaque text up
+        // to the closing bracket — evaluating it cannot change whether the
+        // literal fires when the variable is unset (every element of an
+        // unset variable is unset), so it is scanned, not interpreted.
+        if index < chars.len() && chars[index] == '[' {
+            index += 1;
+            while index < chars.len() && chars[index] != ']' {
+                index += 1;
+            }
+            if index >= chars.len() {
+                return None;
+            }
+            index += 1;
+        }
+    } else if matches!(chars[0], '@' | '*' | '#' | '?' | '-' | '$' | '!' | '0') {
         index = 1;
+    } else if chars[0].is_ascii_digit() {
+        while index < chars.len() && chars[index].is_ascii_digit() {
+            index += 1;
+        }
     } else {
         return None;
     }
-    let value = if index + 1 < chars.len()
+    let value_start = if index + 1 < chars.len()
         && chars[index] == ':'
         && matches!(chars[index + 1], '-' | '+' | '=' | '?')
     {
-        chars[index + 2..].iter().collect::<String>()
+        index + 2
     } else if index < chars.len() && matches!(chars[index], '-' | '+' | '=' | '?') {
-        chars[index + 1..].iter().collect::<String>()
+        index + 1
     } else {
         return None;
     };
-    if value.contains('$') || value.contains('`') {
+    quote_removed_word(&chars[value_start..])
+}
+
+/// bash quote removal on an operator's literal word. An unquoted `\X`
+/// escapes X (a backslash-newline is a continuation), `'…'` is literal,
+/// `"…"` folds a backslash only before `$`, a backtick, `"`, `\`, and the
+/// newline continuation, `$'…'` decodes ANSI-C escapes (a decoded NUL
+/// truncates the whole element the way bash cuts the argv element), and
+/// `$"…"` parses like a double-quoted string (its locale translation stays
+/// the disclosed limit, exactly like the plain `$"…"` face). Returns `None`
+/// for a word embedding any substitution (`$name`, `${…}`, `$(…)`,
+/// backticks) or an unterminated quote — bash never executes such a line
+/// as spelled, so no glued candidate is owed.
+fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut out = String::new();
+    while i < n {
+        match chars[i] {
+            '\\' if i + 1 < n && chars[i + 1] == '\n' => i += 2,
+            '\\' if i + 1 < n => {
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+            '\'' => {
+                i += 1;
+                while i < n && chars[i] != '\'' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                if i >= n {
+                    return None;
+                }
+                i += 1;
+            }
+            '"' => {
+                push_dquote_content(chars, &mut i, &mut out)?;
+                i += 1;
+            }
+            '$' if i + 1 < n && chars[i + 1] == '\'' => {
+                i += 2;
+                while i < n && chars[i] != '\'' {
+                    if chars[i] == '\\' {
+                        let (next, text, hit_nul) = decode_ansi_c_escape(chars, i);
+                        if hit_nul {
+                            // bash truncates the argv element at the decoded
+                            // NUL; everything after it (this value's tail and
+                            // any flanking literals) drops.
+                            return Some((out, true));
+                        }
+                        out.push_str(&text);
+                        i = next;
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if i >= n {
+                    return None;
+                }
+                i += 1;
+            }
+            '$' if i + 1 < n && chars[i + 1] == '"' => {
+                i += 2;
+                push_dquote_content(chars, &mut i, &mut out)?;
+                i += 1;
+            }
+            // A bare `$name`, `${…}`, `$(…)`, or backtick needs value
+            // evaluation: no glued candidate.
+            '$' | '`' => return None,
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    Some((out, false))
+}
+
+/// Consume a double-quoted body starting just past the opening quote into
+/// `out`, stopping at the closing quote (the caller steps past it). Returns
+/// `None` on an unterminated quote or any embedded substitution — bash
+/// never executes such a line as spelled.
+fn push_dquote_content(chars: &[char], i: &mut usize, out: &mut String) -> Option<()> {
+    let n = chars.len();
+    while *i < n && chars[*i] != '"' {
+        match chars[*i] {
+            '\\' if *i + 1 < n && chars[*i + 1] == '\n' => *i += 2,
+            '\\' if *i + 1 < n && matches!(chars[*i + 1], '$' | '`' | '"' | '\\') => {
+                out.push(chars[*i + 1]);
+                *i += 2;
+            }
+            '\\' if *i + 1 < n => {
+                out.push('\\');
+                out.push(chars[*i + 1]);
+                *i += 2;
+            }
+            '`' => return None,
+            '$' if *i + 1 < n && matches!(chars[*i + 1], '{' | '(') => return None,
+            '$' if *i + 1 < n
+                && (chars[*i + 1].is_ascii_alphabetic()
+                    || chars[*i + 1] == '_'
+                    || chars[*i + 1].is_ascii_digit()
+                    || matches!(chars[*i + 1], '@' | '*' | '#' | '?' | '-' | '!')) =>
+            {
+                return None;
+            }
+            other => {
+                out.push(other);
+                *i += 1;
+            }
+        }
+    }
+    if *i >= n {
         return None;
     }
-    Some(value)
+    Some(())
 }
 
 /// Read a backtick substitution. `start` indexes the opening backtick; returns
@@ -1008,9 +1217,11 @@ mod tests {
 
     #[test]
     fn unquoted_substitution_boundaries_split_the_word_like_word_splitting() {
-        // An unquoted `${IFS}` (default value: whitespace) makes bash execute
-        // `cat /etc/shadow` as two words; the expander must emit the split
-        // shape so the deny scan sees the path token, not the glued one.
+        // An unquoted `${IFS}` makes bash execute `cat /etc/shadow` as two
+        // words when IFS holds whitespace (its default; unset IFS leaves the
+        // empty expansion producing one glued `cat/etc/shadow` word that no
+        // rule names) — the expander must emit the split shape so the deny
+        // scan sees the path token either way.
         assert!(contains("cat${IFS}/etc/shadow", "cat /etc/shadow"));
         assert!(contains("cat ${IFS}/etc/shadow", "cat /etc/shadow"));
         assert!(contains("cat${x}/etc/shadow", "cat /etc/shadow"));

@@ -1988,7 +1988,10 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     that points `HOME` *inside* a machine rule, e.g. `HOME=/root/.ssh`, where
     the home-derived faces land one level too deep; controlling the harness
     environment exceeds this module's threat model and the face is disclosed
-    in the read-guard source). Windows has no machine-wide defaults and relies
+    in the read-guard source. The `HOME=/` extreme is the opposite direction
+    and is benign: no machine rule is a prefix of the root home except a
+    bare-`/` rule, which the inventory never installs, so every machine rule
+    still installs there). Windows has no machine-wide defaults and relies
     on its home directories; those home rules are drive-rooted, so
     alternate-volume spellings of the same files (`\\localhost\c$\…` admin
     share, `\\?\UNC\…`, a mapped/`subst` drive letter, or a
@@ -1999,7 +2002,14 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     directories `~/.cargo` and `~/.npm` stay readable so builds and tests
     still work; only the credential files inside them (`~/.cargo/credentials`,
     `~/.cargo/credentials.toml`) and the home-root `~/.npmrc` are denied. Set
-    `false` to restore the pre-0.9.12 full-disk-read behavior.
+    `false` to restore the pre-0.9.12 full-disk-read behavior. The exec
+    command channel is governed separately and stays opt-in: its deny faces
+    are a lexically-scanned token list, not a sandbox, and its
+    shell-expansion bypass families (kernel-normalized spellings, glued
+    tokens, brace/glob expansion, value-evaluation indirection, the
+    pipe-to-shell and alias second-parse payload faces, …) are enumerated in
+    `builtin_safety_ruleset`'s rustdoc
+    (`crates/execpolicy/src/sensitive_paths.rs`) rather than restated here.
   - `sandbox_denied_read_paths` (list of paths): additional denied subpaths.
     `~` expands. These can never be exempted.
   - `sandbox_read_denylist_exempt` (list of paths): subtract a path from the

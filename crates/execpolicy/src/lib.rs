@@ -1057,7 +1057,12 @@ fn sanitize_shell_wrappers(token: &str) -> &str {
     // A trailing backtick is stripped alongside `)`/`}`/`;`: a raw
     // backtick-substitution token must not keep a wrapper byte that prevents
     // its body from matching the same rule the body matches when typed
-    // bare (`cat /etc/shadow` vs `` `cat /etc/shadow` ``).
+    // bare (`cat /etc/shadow` vs `` `cat /etc/shadow` ``). A LEADING
+    // backtick is not stripped here — the raw `` `cat /etc/shadow` `` token
+    // keeps `` `cat ``, which never matches a rule head; that is inert
+    // because the backtick arm always expands the body into its own
+    // candidate, and the tokenizer never produces a leading-backtick token
+    // that hides a real head token.
     token.trim_end_matches([')', '}', ';', '`'])
 }
 

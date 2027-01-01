@@ -557,11 +557,21 @@ pub fn active() -> Arc<ReadDenylist> {
 /// legitimate, routine reason to read (they document which variables a project
 /// needs), and denying them would break ordinary development for no security
 /// gain — they contain no secrets by construction.
+///
+/// A non-UTF-8 filename compares through its raw bytes instead of returning
+/// false: on a case-insensitive volume a name spelled `.ENV.` + invalid
+/// UTF-8 is the same file as its `.env.` twin, and a plain non-Unicode
+/// `.env.` + junk suffix is the `.env.*` face everywhere — either spelling
+/// must deny. The pinned prefix is pure ASCII, so ASCII-only case-
+/// insensitive byte comparison is exactly the needed fold class.
 fn is_env_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let Some(name) = path.file_name() else {
         return false;
     };
-    let name = fold_case_str(name);
+    let Some(text) = name.to_str() else {
+        return is_env_file_bytes(name.as_encoded_bytes());
+    };
+    let name = fold_case_str(text);
     if name == ".env" {
         return true;
     }
@@ -572,6 +582,42 @@ fn is_env_file(path: &Path) -> bool {
         "example", "sample", "template", "defaults", "dist", "schema",
     ];
     !PLACEHOLDER_SUFFIXES.contains(&suffix)
+}
+
+/// Byte-level twin of [`is_env_file`] for non-UTF-8 filenames. The exact
+/// and prefix faces are pure ASCII, so on a case-folding platform the byte
+/// comparison folds ASCII-insensitively; on a case-sensitive one it is
+/// exact. A suffix that is invalid UTF-8 cannot be one of the placeholder
+/// spellings, so a matching `.env.`-prefixed name always denies.
+fn is_env_file_bytes(bytes: &[u8]) -> bool {
+    let case_folds = codewhale_execpolicy::platform_paths_are_case_insensitive();
+    let eq = |expected: &[u8]| {
+        bytes.len() == expected.len()
+            && bytes.iter().zip(expected).all(|(a, b)| {
+                if case_folds {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            })
+    };
+    let starts_with = |expected: &[u8]| {
+        bytes.len() > expected.len()
+            && bytes[..expected.len()].iter().zip(expected).all(|(a, b)| {
+                if case_folds {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            })
+    };
+    if eq(b".env") {
+        return true;
+    }
+    // The suffix is non-UTF-8 by construction in this arm (the UTF-8 arm
+    // handled every valid spelling), so the placeholder carve-outs — all
+    // valid ASCII — cannot match: deny.
+    starts_with(b".env.")
 }
 
 /// The built-in default deny set.
@@ -661,6 +707,13 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
     // The generic directory/file/tail inventory is the single source for the
     // shared home faces; the extras above complete the home defaults.
     let mut out = Vec::new();
+    // Carve-out note: this derivation special-cases `.docker` and `.env`
+    // inline while the tail face goes through the shared
+    // `RULESET_KEEP_READABLE_TAILS` table. Two mechanisms coexist because
+    // the inline skips predate the shared table; promote them if a third
+    // skip ever appears. The ruleset builder's `~/.gitconfig` carve-out
+    // lives at that builder (`RULESET_KEEP_READABLE_COMPONENTS` is private
+    // to it — read_guard never installs the component face).
     for dir in SENSITIVE_DIRECTORY_NAMES {
         // read_guard deliberately denies only `~/.docker/config.json`, not
         // the whole `~/.docker` tree that docker build reads.
@@ -669,6 +722,12 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
         }
         out.push((h(dir), shared_home_label(dir)));
     }
+    // Dirs install before files, so a per-file face that sits under an
+    // installed directory face (`.ssh/id_rsa` under `~/.ssh`,
+    // `.aws/credentials` under `~/.aws`) can never win attribution — the
+    // parent rule already matched and `get_or_insert` keeps the first
+    // match. They are harmless duplication kept for label clarity and the
+    // inventory-is-the-source posture, not reachable deny faces.
     for file in SENSITIVE_FILE_NAMES {
         // `.env` is enforced by the filename rule below (and its exemption is
         // name-shaped), so it does not need a home-rooted subtree rule.
@@ -1023,6 +1082,13 @@ fn fold_case_str(text: &str) -> String {
 /// keys on the configured home directory, not the process euid: a non-root
 /// process with `HOME=/root` also skips those rules, and the OS's own
 /// permissions are what actually guard `/root` there.
+///
+/// The `HOME=/` extreme is benign by the same comparison direction: the
+/// empty home-component list is a prefix of nothing except a bare-`/` rule,
+/// and no built-in machine rule is `/` (the inventory never installs one),
+/// so in that environment every machine rule still installs. Only homes
+/// set at or beneath an actual rule root (`/root`, `/var/root`,
+/// `/root/.ssh`) skip rules.
 ///
 /// Containment includes equality, so a home set *inside* a machine-rule path
 /// (`HOME=/root/.ssh`) also skips that rule and lands the home-derived faces
@@ -1883,7 +1949,12 @@ mod tests {
     fn root_home_is_not_denied_by_machine_wide_defaults() {
         // When the process runs as root (containers/CI), the active home is
         // /root (Linux) or /var/root (macOS); machine-wide rules must not
-        // contain it or every workspace read would be refused.
+        // contain it or every workspace read would be refused. This harness
+        // mirrors the skip predicate (home-extends-rule containment)
+        // instead of calling `machine_rule_contains_home` directly; the
+        // production function is exercised end-to-end by
+        // `defaults_cover_generic_inventory_entries`, which runs the real
+        // derivation under the ambient home.
         for root_home in ["/root", "/var/root"] {
             let home = PathBuf::from(root_home);
             let entries = default_denied_subtrees_for_home(Some(home.clone()));
@@ -1985,6 +2056,10 @@ mod tests {
     #[test]
     fn defaults_cover_generic_inventory_entries() {
         let Some(home) = dirs::home_dir() else {
+            // Homeless environment: the derivation needs a home to derive
+            // the faces against, so this harness reports success without
+            // executing — the same disclosed skip philosophy as the
+            // macOS-gated firmlink fixtures.
             return;
         };
         let list = ReadDenylist::build(true, &[], &[]);
@@ -2041,6 +2116,8 @@ mod tests {
     #[test]
     fn home_extras_with_inventory_counterparts_stay_in_sync() {
         let Some(home) = dirs::home_dir() else {
+            // Homeless environment: nothing to derive against; disclosed
+            // skip like the other home-coverage harnesses.
             return;
         };
         let defaults = default_denied_subtrees_for_home(Some(home));
@@ -2081,9 +2158,19 @@ mod tests {
     #[test]
     fn sensitive_path_tails_install_as_home_defaults() {
         let Some(home) = dirs::home_dir() else {
+            // Homeless environment: disclosed skip like the other
+            // home-coverage harnesses.
             return;
         };
         let defaults = default_denied_subtrees_for_home(Some(home.clone()));
+        // The carve-out table itself is pinned to its exact documented
+        // member: the trichotomy below trusts a carve-out entry blindly
+        // (derivation and pin would agree on any wrongful add), so the one
+        // keep-readable tail is asserted literally here.
+        assert_eq!(
+            codewhale_execpolicy::sensitive_paths::RULESET_KEEP_READABLE_TAILS,
+            &[&[".config", "git", "config"][..]][..]
+        );
         for tail in codewhale_execpolicy::sensitive_paths::SENSITIVE_PATH_TAILS {
             let rel = PathBuf::from(tail.join("/"));
             if codewhale_execpolicy::sensitive_paths::RULESET_KEEP_READABLE_TAILS.contains(tail) {
@@ -2127,6 +2214,62 @@ mod tests {
         }
         list.check(&home.join(".config/git/config"))
             .expect("~/.config/git/config must stay readable (configuration carve-out)");
+    }
+
+    /// The extras-covered tail (`.config/chromium/Local State`) must keep the
+    /// covering face's specific refusal label: removing the `covered_by_face`
+    /// skip would re-install the tail with the generic label while the
+    /// trichotomy pin still passes (installed counts either way) — only the
+    /// label distinguishes the regression.
+    #[test]
+    fn extras_covered_tail_keeps_the_specific_face_label() {
+        let Some(home) = dirs::home_dir() else {
+            // Homeless environment: disclosed skip like the other
+            // home-coverage harnesses.
+            return;
+        };
+        let list = ReadDenylist::build(true, &[], &[]);
+        let denial = list
+            .check(&home.join(".config/chromium/Local State"))
+            .expect_err("chromium Local State must be denied by the defaults");
+        let DenyRule::Subtree { label, .. } = &denial.rule else {
+            panic!("expected a subtree rule, got {:?}", denial.rule);
+        };
+        assert!(
+            label.contains("Chromium"),
+            "extras-covered tail must keep the specific face label, got {label:?}"
+        );
+    }
+
+    /// The `.env` filename rule must see non-UTF-8 filenames through their
+    /// raw bytes: on a case-folding platform a crafted `.ENV.` + invalid
+    /// UTF-8 name is the same file as its `.env.` twin (NTFS folds the case),
+    /// and a plain non-Unicode `.env.` + junk suffix is the `.env.*` face
+    /// everywhere — a `to_str()`-gated check lets both escape.
+    #[cfg(unix)]
+    #[test]
+    fn env_filename_rule_sees_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // The crafted-case face follows the platform predicate: it denies on
+        // a folding filesystem, stays a genuinely different file where the
+        // filesystem is case-sensitive.
+        let crafted = OsStr::from_bytes(b".ENV.\xff");
+        assert_eq!(
+            is_env_file(Path::new(crafted)),
+            codewhale_execpolicy::platform_paths_are_case_insensitive(),
+            "the non-Unicode .ENV. spelling must follow the platform fold"
+        );
+        let junk = OsStr::from_bytes(b".env.\xff");
+        assert!(
+            is_env_file(Path::new(junk)),
+            "non-Unicode .env.<junk> suffix must deny on every platform"
+        );
+        let placeholder_twin = OsStr::from_bytes(b".env.example");
+        assert!(
+            !is_env_file(Path::new(placeholder_twin)),
+            "valid UTF-8 placeholder spellings stay readable"
+        );
     }
 
     /// Negative pin for the exact-case arm of the fold predicate: where the
