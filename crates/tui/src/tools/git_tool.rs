@@ -805,4 +805,218 @@ mod tests {
         );
         assert!(!status.content.contains("abc123"), "{}", status.content);
     }
+
+    #[tokio::test]
+    async fn protected_diff_and_show_pin_textconv_and_submodule_defenses() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+        fs::create_dir_all(root.join(".codewhale/state")).expect("mkdir state");
+        fs::write(root.join(".codewhale/state/subagents.v1.json"), "{}\n").expect("ledger");
+        fs::write(root.join("notes.txt"), "one\n").expect("notes");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        fs::write(root.join("notes.txt"), "two\n").expect("modify notes");
+
+        let context = protected_context(root);
+        let git = GitTool::new("Git");
+        for action in ["diff", "show"] {
+            let input = if action == "show" {
+                json!({"action": "show", "rev": "HEAD"})
+            } else {
+                json!({"action": "diff"})
+            };
+            let result = git.execute(input, &context).await.expect("execute");
+            let command = result
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.get("command"))
+                .and_then(Value::as_str)
+                .expect("command metadata");
+            assert!(command.contains("--no-textconv"), "{action}: {command}");
+            assert!(command.contains("--submodule=short"), "{action}: {command}");
+            assert!(command.contains("--no-ext-diff"), "{action}: {command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_diff_and_show_do_not_run_repo_textconv_on_protected_blobs() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(
+            archive.join("aaa111.jsonl"),
+            "TRANSCRIPT_SECRET_TEXT_CONV\n",
+        )
+        .expect("transcript");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").expect("lib");
+        fs::write(root.join(".gitattributes"), "*.rs diff=leak\n").expect("attributes");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(
+            root,
+            &[
+                "config",
+                "diff.leak.textconv",
+                "cat .codewhale/state/subagent-transcripts/aaa111.jsonl",
+            ],
+        );
+        fs::write(root.join("src/lib.rs"), "pub fn two() {}\n").expect("modify lib");
+
+        // Prove the fixture triggers textconv when the tool's defense flags are
+        // absent, independent of context wiring.
+        let raw = crate::dependencies::Git::output(
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--unified=3",
+            ],
+            root,
+        )
+        .expect("raw git diff");
+        assert!(
+            String::from_utf8_lossy(&raw.stdout).contains("TRANSCRIPT_SECRET_TEXT_CONV"),
+            "fixture must actually trigger the textconv leak without --no-textconv"
+        );
+
+        let git = GitTool::new("Git");
+        let context = protected_context(root);
+        for action in ["diff", "show"] {
+            let input = if action == "show" {
+                json!({"action": "show", "rev": "HEAD"})
+            } else {
+                json!({"action": "diff"})
+            };
+            let result = git.execute(input, &context).await.expect("execute");
+            assert!(
+                !result.content.contains("TRANSCRIPT_SECRET_TEXT_CONV"),
+                "{action} leaked transcript bytes through textconv: {}",
+                result.content
+            );
+            assert!(
+                !result.content.contains("subagent-transcripts"),
+                "{action} leaked the protected path: {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_git_runner_scrubs_repo_selection_and_pathspec_env() {
+        if !git_available() {
+            return;
+        }
+        if std::env::var_os("CW226_GIT_ENV_CHILD_ROOT").is_none() {
+            let tmp = tempdir().expect("tempdir");
+            let root = tmp.path();
+            run_git_ok(root, &["init", "-q"]);
+            run_git_ok(root, &["config", "core.autocrlf", "false"]);
+            run_git_ok(root, &["config", "user.email", "test@example.com"]);
+            run_git_ok(root, &["config", "user.name", "Test User"]);
+            let archive = root.join(".codewhale/state/subagent-transcripts");
+            fs::create_dir_all(&archive).expect("mkdir archive");
+            fs::write(archive.join("aaa111.jsonl"), "TRANSCRIPT_ENV_SECRET\n").expect("transcript");
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").expect("lib");
+            run_git_ok(root, &["add", "."]);
+            run_git_ok(root, &["commit", "-q", "-m", "init"]);
+            fs::write(archive.join("aaa111.jsonl"), "TRANSCRIPT_ENV_SECRET_V2\n")
+                .expect("modify transcript");
+            fs::write(root.join("src/lib.rs"), "pub fn two() {}\n").expect("modify lib");
+
+            // Spawn this exact test in a child process with inherited git env
+            // vars set, so parallel tests in this process never see them.
+            let exe = std::env::current_exe().expect("test exe");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "tools::git_tool::tests::protected_git_runner_scrubs_repo_selection_and_pathspec_env",
+                    "--nocapture",
+                ])
+                .env("CW226_GIT_ENV_CHILD_ROOT", root)
+                .env("GIT_DIR", root.join("missing-git-dir"))
+                .env("GIT_WORK_TREE", root.join("src"))
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .status()
+                .expect("spawn child test");
+            assert!(status.success(), "child env-scrub test failed");
+            return;
+        }
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CW226_GIT_ENV_CHILD_ROOT").expect("child root"),
+        );
+        let context = protected_context(&root);
+        let git = GitTool::new("Git");
+        for action in ["diff", "show", "status"] {
+            let input = if action == "show" {
+                json!({"action": "show", "rev": "HEAD"})
+            } else {
+                json!({"action": action})
+            };
+            let result = git.execute(input, &context).await.expect("execute");
+            assert!(result.success, "{action} failed: {}", result.content);
+            assert!(
+                !result.content.contains("TRANSCRIPT_ENV_SECRET"),
+                "{action} leaked protected content under inherited git env: {}",
+                result.content
+            );
+            assert!(
+                !result.content.contains("subagent-transcripts"),
+                "{action} leaked protected path under inherited git env: {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn show_refuses_tree_listing_when_repo_root_is_the_state_directory() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let repo_root = state_root.join(".codewhale/state");
+        fs::create_dir_all(&repo_root).expect("mkdir repo");
+        run_git_ok(&repo_root, &["init", "-q"]);
+        run_git_ok(&repo_root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(&repo_root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(&repo_root, &["config", "user.name", "Test User"]);
+        fs::write(repo_root.join("ordinary.txt"), "ordinary\n").expect("ordinary");
+        run_git_ok(&repo_root, &["add", "."]);
+        run_git_ok(&repo_root, &["commit", "-q", "-m", "init"]);
+
+        let mut context = ToolContext::new(repo_root.clone()).with_state_namespace("host-session");
+        let projection = ModelHistoryProjection::new(|_| {})
+            .with_protected_subagent_transcripts(state_root, "host-session".to_string());
+        context.model_history_projection = Some(projection);
+        let err = GitTool::new("Git")
+            .execute(
+                json!({"action": "show", "rev": "HEAD:", "path": "ordinary.txt"}),
+                &context,
+            )
+            .await
+            .expect_err("tree listing from a repo rooted at the state dir must be refused");
+        assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+    }
 }

@@ -9788,20 +9788,17 @@ async fn execute_foreground_via_background(
     let readonly_roots = direct_argv.then(|| {
         codewhale_core::normalize_workspace_roots(&context.workspace, &context.workspace_roots)
     });
+    let protected_transcripts = context.protected_subagent_transcripts();
     let readonly_scope = readonly_roots.as_deref().map(|roots| ReadonlyShellScope {
         roots,
-        archive: context
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_ref())
-            .and_then(|archive| {
-                let denylist = archive.read_denylist();
-                // Binding the owner's session to a project can move its workspace
-                // away from its archive. The archive still needs launch protection.
-                (archive.belongs_to_session(&context.state_namespace)
-                    || roots.iter().any(|root| denylist.intersects_subtree(root)))
-                .then_some(denylist)
-            }),
+        archive: protected_transcripts.as_deref().and_then(|archive| {
+            let denylist = archive.read_denylist();
+            // Binding the owner's session to a project can move its workspace
+            // away from its archive. The archive still needs launch protection.
+            (archive.belongs_to_session(&context.state_namespace)
+                || roots.iter().any(|root| denylist.intersects_subtree(root)))
+            .then_some(denylist)
+        }),
     });
     let spawned = {
         let mut manager = context

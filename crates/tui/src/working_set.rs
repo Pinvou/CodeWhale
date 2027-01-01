@@ -1027,9 +1027,14 @@ pub struct WorkingSet {
     pub turn: u64,
     /// Path entries keyed by workspace-relative path.
     pub entries: HashMap<String, WorkingSetEntry>,
-    /// Discovery boundary installed by the engine from the host transcript
-    /// projection. `None` in projection-less processes (the historical
-    /// behavior): every stat-verified path is eligible.
+    /// Discovery boundary installed by the engine from the effective protected
+    /// sub-agent state scope (default-on; the host projection may supply its
+    /// own scope). `None` only for direct/test-constructed working sets.
+    ///
+    /// Security boundary: this field is skipped by serde, so a future
+    /// deserialization path starts with `None` and must reinstall the boundary
+    /// after restore; render-time static filtering still hides fixed protected
+    /// state paths, but any host-supplied scope must be reattached.
     #[serde(skip, default)]
     pub discovery_filter: Option<WorkingSetDiscoveryBoundary>,
 }
@@ -1123,7 +1128,7 @@ impl WorkingSet {
             .take(self.config.max_prompt_entries)
             .collect();
 
-        let repo_summary = summarize_repo_root(workspace);
+        let repo_summary = summarize_repo_root(workspace, self.discovery_filter.as_ref());
 
         if repo_summary.is_none() && prompt_entries.is_empty() {
             return None;
@@ -1586,9 +1591,12 @@ fn path_regex() -> &'static Regex {
     })
 }
 
-fn summarize_repo_root(workspace: &Path) -> Option<String> {
-    let key_files = detect_key_files(workspace);
-    let top_dirs = list_top_level_dirs(workspace, 8);
+fn summarize_repo_root(
+    workspace: &Path,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> Option<String> {
+    let key_files = detect_key_files(workspace, discovery_filter);
+    let top_dirs = list_top_level_dirs(workspace, 8, discovery_filter);
 
     if key_files.is_empty() && top_dirs.is_empty() {
         return None;
@@ -1604,7 +1612,10 @@ fn summarize_repo_root(workspace: &Path) -> Option<String> {
     Some(parts.join("\n"))
 }
 
-fn detect_key_files(workspace: &Path) -> Vec<String> {
+fn detect_key_files(
+    workspace: &Path,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> Vec<String> {
     const CANDIDATES: &[&str] = &[
         "Cargo.toml",
         "README.md",
@@ -1620,6 +1631,9 @@ fn detect_key_files(workspace: &Path) -> Vec<String> {
         .iter()
         .filter_map(|name| {
             let path = workspace.join(name);
+            if is_hidden_working_set_path(&path, discovery_filter) {
+                return None;
+            }
             if path.exists() {
                 Some((*name).to_string())
             } else {
@@ -1629,7 +1643,19 @@ fn detect_key_files(workspace: &Path) -> Vec<String> {
         .collect()
 }
 
-fn list_top_level_dirs(workspace: &Path, limit: usize) -> Vec<String> {
+fn is_hidden_working_set_path(
+    path: &Path,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> bool {
+    discovery_filter.is_some_and(|filter| filter.hides(path))
+        || crate::utils::is_state_transcript_path(path)
+}
+
+fn list_top_level_dirs(
+    workspace: &Path,
+    limit: usize,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> Vec<String> {
     let mut dirs = Vec::new();
     let entries = match fs::read_dir(workspace) {
         Ok(entries) => entries,
@@ -1643,6 +1669,9 @@ fn list_top_level_dirs(workspace: &Path, limit: usize) -> Vec<String> {
         };
 
         if name.starts_with('.') || IGNORED_ROOT_DIRS.contains(&name) {
+            continue;
+        }
+        if is_hidden_working_set_path(&entry.path(), discovery_filter) {
             continue;
         }
 
@@ -2689,5 +2718,28 @@ mod tests {
         );
         // 2. Results stay within the requested cap.
         assert!(entries.len() <= 64);
+    }
+
+    #[test]
+    fn repo_summary_hides_static_protected_state_names() {
+        let root = TempDir::new().expect("tempdir");
+        let state = root.path().join(".codewhale/state");
+        fs::create_dir_all(state.join("subagent-transcripts")).expect("mkdir archive");
+        fs::create_dir_all(state.join("src")).expect("mkdir src");
+        fs::write(state.join("subagents.v1.json"), "{}").expect("write ledger");
+        fs::write(state.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("write cargo");
+
+        let ws = WorkingSet::default();
+        let block = ws.summary_block(&state).expect("summary block");
+        assert!(block.contains("Cargo.toml"), "{block}");
+        assert!(block.contains("src"), "{block}");
+        assert!(
+            !block.contains("subagent-transcripts"),
+            "protected archive directory must not be rendered: {block}"
+        );
+        assert!(
+            !block.contains("subagents.v1.json"),
+            "protected ledger must not be rendered: {block}"
+        );
     }
 }

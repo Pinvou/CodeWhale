@@ -59,7 +59,12 @@ struct ReadmePack {
 /// sorted entries, bounded README text, and sorted JSON object fields. It does
 /// not include timestamps, random ids, absolute temp paths, or live git state.
 pub fn generate_project_context_pack(workspace: &Path) -> Option<String> {
-    generate_project_context_pack_filtered(workspace, |_| true)
+    // Always-on static protected-state boundary: every pack consumer
+    // (system prompt, ephemeral overview, diagnostic report) inherits it, not
+    // only the `/init` command's explicitly filtered call.
+    generate_project_context_pack_filtered(workspace, |path| {
+        !crate::utils::is_state_transcript_path(path)
+    })
 }
 
 /// Filtered [`generate_project_context_pack`] for callers that must hide
@@ -86,7 +91,9 @@ pub(crate) fn generate_bounded_project_overview(workspace: &Path) -> Option<Stri
 }
 
 fn build_project_context_pack(workspace: &Path) -> Option<ProjectContextPack> {
-    build_project_context_pack_filtered(workspace, |_| true)
+    build_project_context_pack_filtered(workspace, |path| {
+        !crate::utils::is_state_transcript_path(path)
+    })
 }
 
 fn build_project_context_pack_filtered<F>(workspace: &Path, filter: F) -> Option<ProjectContextPack>

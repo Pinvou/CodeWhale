@@ -360,7 +360,10 @@ pub struct EngineConfig {
     ///
     /// When unset, the worker ledger, complete transcript artifacts and
     /// coordination lock retain their historical location under
-    /// `workspace/.codewhale/state`. Embedders may set a session-scoped root
+    /// `workspace/.codewhale/state`. The engine installs a default protected
+    /// sub-agent state scope from this root (hiding transcripts/ledger from
+    /// tools, git, working-set prompt, and shell masks) even without a host
+    /// history projection. Embedders may set a session-scoped root
     /// to separate that control-plane state from the execution workspace.
     /// Child cwd and file authority still derive from `workspace`; hosts using
     /// distinct state roots for the same workspace must coordinate conflicting
@@ -1277,6 +1280,10 @@ pub struct Engine {
     /// state stays alive across model turns.
     repl_kernel: Option<crate::repl::PythonRuntime>,
     subagent_manager: SharedSubAgentManager,
+    /// Engine-installed protected sub-agent state scope (default-on for the
+    /// configured sub-agent state root; hosts may also supply one through the
+    /// history projection). Shared with every tool context this engine builds.
+    protected_subagent_state: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
     /// The deterministic Auto-Review policy shared with every child runtime
     /// so children are gated by the same rules as the parent turn.
     shared_auto_review_policy: Arc<crate::tui::auto_review::AutoReviewPolicy>,
@@ -2294,8 +2301,9 @@ impl Engine {
             .await;
     }
 
-    /// Install the working-set discovery boundary from the host transcript
-    /// projection. The always-on system-prompt pipeline (working-set path
+    /// Install the working-set discovery boundary from the effective protected
+    /// sub-agent state scope (default-on for the configured state root; the
+    /// host projection may override it). The always-on system-prompt pipeline (working-set path
     /// list and cache-maximal resident contents) reads the same workspace
     /// files the tool walks do; without this boundary a protected transcript
     /// path seeded by a by-design receipt would be re-injected into the
@@ -2308,14 +2316,9 @@ impl Engine {
     /// projection would need to re-run this install on sync.
     fn install_working_set_discovery_boundary(
         session: &mut crate::core::session::Session,
-        config: &EngineConfig,
+        protected: Option<&std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
     ) {
-        let Some(transcripts) = config
-            .host
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.clone())
-        else {
+        let Some(transcripts) = protected.cloned() else {
             return;
         };
         session.working_set.discovery_filter =
@@ -2324,27 +2327,57 @@ impl Engine {
             ));
     }
 
+    /// Effective protected sub-agent state scope for this engine: the host
+    /// projection's scope when supplied, otherwise a default scope derived
+    /// from the configured sub-agent state root and this session id. The
+    /// default makes protected transcripts/state hidden even in standalone
+    /// CodeWhale binaries and hosts that do not attach a history projection.
+    fn effective_protected_transcripts(
+        config: &EngineConfig,
+        subagent_state_root: &std::path::Path,
+        session_id: &str,
+    ) -> std::sync::Arc<crate::tools::subagent::ProtectedTranscripts> {
+        if let Some(scope) = config
+            .host
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.clone())
+        {
+            return scope;
+        }
+        std::sync::Arc::new(crate::tools::subagent::ProtectedTranscripts::new(
+            subagent_state_root.to_path_buf(),
+            session_id.to_string(),
+        ))
+    }
+
     /// Denied read paths for sandboxed shell children: the configured/host
-    /// denylist, plus the protected transcript archive subtree (and state
-    /// ledger) when the host projection carries one. The archive is reserved
+    /// denylist, plus the protected transcript archive subtree, state ledger,
+    /// and protected staging directory from the effective protected scope
+    /// (default-on; the host projection may override it). The archive is reserved
     /// for the host — the readonly shell lane touches the same workspace files
     /// the tool walks refuse, and the OS mask is its only transcript-aware
     /// gate. Enforcement requires an active OS wrapper: macOS Seatbelt or
     /// Linux bubblewrap with `prefer_bwrap` enabled; default Linux
     /// (`prefer_bwrap=false`), Windows, full-access policies, and external
     /// sandbox backends do not apply this mask to shell children.
-    fn shell_denied_read_paths(config: &EngineConfig) -> Vec<std::path::PathBuf> {
+    fn shell_denied_read_paths(
+        config: &EngineConfig,
+        protected: Option<&std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
+    ) -> Vec<std::path::PathBuf> {
         let mut denied = config
             .host
             .shell_denied_read_paths
             .clone()
             .unwrap_or_else(|| config.read_denylist.subtree_paths());
-        if let Some(transcripts) = config
-            .host
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.clone())
-        {
+        let scope = protected.cloned().or_else(|| {
+            config
+                .host
+                .model_history_projection
+                .as_ref()
+                .and_then(|projection| projection.subagent_transcripts.clone())
+        });
+        if let Some(transcripts) = scope {
             denied.extend(transcripts.read_guard_paths());
         }
         denied
@@ -2462,7 +2495,19 @@ impl Engine {
         config.workspace_roots =
             codewhale_core::normalize_workspace_roots(&config.workspace, &config.workspace_roots);
         session.workspace_roots = config.workspace_roots.clone();
-        Self::install_working_set_discovery_boundary(&mut session, &config);
+        let subagent_state_root = config
+            .subagent_state_root
+            .clone()
+            .unwrap_or_else(|| config.workspace.clone());
+        let protected_subagent_state = Some(Self::effective_protected_transcripts(
+            &config,
+            &subagent_state_root,
+            &session.id,
+        ));
+        Self::install_working_set_discovery_boundary(
+            &mut session,
+            protected_subagent_state.as_ref(),
+        );
         // Set up stable system prompt with project context (default to agent mode).
         // Per-turn working-set metadata is injected into the latest user
         // message at request time so file churn does not rewrite this prefix.
@@ -2527,13 +2572,9 @@ impl Engine {
             crate::prefix_cache::PrefixStabilityManager::new_unpinned()
         });
 
-        let subagent_state_root = config
-            .subagent_state_root
-            .clone()
-            .unwrap_or_else(|| config.workspace.clone());
         let subagent_manager = new_shared_subagent_manager_with_state_root_and_timeout(
             config.workspace.clone(),
-            subagent_state_root,
+            subagent_state_root.clone(),
             config.max_subagents,
             config.max_admitted_subagents,
             config.subagent_heartbeat_timeout,
@@ -2556,20 +2597,22 @@ impl Engine {
         // unmasked and make a live PTY's cached launch command change once
         // the archive materializes behind it. Best effort: an I/O failure
         // must not abort engine construction.
-        if let Some(transcripts) = config
-            .host
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_deref())
+        if let Some(transcripts) = protected_subagent_state.as_deref()
+            && let Err(err) = transcripts.ensure_protected_state_files()
         {
-            let _ = transcripts.ensure_archive_directory();
+            tracing::warn!(
+                target: "subagent",
+                %err,
+                "failed to materialize protected sub-agent state before shell startup"
+            );
         }
         let shell_manager = config
             .runtime_services
             .shell_manager
             .clone()
             .unwrap_or_else(|| new_shared_shell_manager(config.workspace.clone()));
-        let denied_read_paths = Self::shell_denied_read_paths(&config);
+        let denied_read_paths =
+            Self::shell_denied_read_paths(&config, protected_subagent_state.as_ref());
         match shell_manager.lock() {
             Ok(mut manager) => {
                 manager.set_prefer_bwrap(config.prefer_bwrap);
@@ -2671,6 +2714,7 @@ impl Engine {
             session,
             repl_kernel: None,
             subagent_manager,
+            protected_subagent_state,
             shared_auto_review_policy,
             shell_manager,
             file_read_tracker,
@@ -7812,6 +7856,7 @@ impl Engine {
         ctx.tool_result_read_policy = self.config.host.tool_result_read_policy;
         ctx.host_path_policy = self.config.host.host_path_policy.clone();
         ctx.model_history_projection = self.config.host.model_history_projection.clone();
+        ctx.protected_subagent_state = self.protected_subagent_state.clone();
         ctx.omit_legacy_context_updates = self.config.host.omit_legacy_context_updates;
         ctx.model_request_admission = route
             .api_config
@@ -10236,7 +10281,8 @@ mod working_set_boundary_install_tests {
             session.working_set.discovery_filter.is_none(),
             "Session::new must not pre-install a boundary"
         );
-        Engine::install_working_set_discovery_boundary(&mut session, &config);
+        let scope = Engine::effective_protected_transcripts(&config, &state_root, "host-session");
+        Engine::install_working_set_discovery_boundary(&mut session, Some(&scope));
         let boundary = session
             .working_set
             .discovery_filter
@@ -10253,10 +10299,10 @@ mod working_set_boundary_install_tests {
             "the installed boundary must admit ordinary workspace files"
         );
 
-        // Without a projection the boundary stays absent (historical
-        // behavior for projection-less hosts).
+        // Without a host projection the default engine scope still hides the
+        // configured sub-agent state root (protection is default-on).
         let bare = EngineConfig::default();
-        let mut session = Session::new(
+        let mut bare_session = Session::new(
             bare.model.clone(),
             bare.workspace.clone(),
             bare.allow_shell,
@@ -10264,10 +10310,21 @@ mod working_set_boundary_install_tests {
             bare.notes_path.clone(),
             bare.mcp_config_path.clone(),
         );
-        Engine::install_working_set_discovery_boundary(&mut session, &bare);
+        let bare_scope =
+            Engine::effective_protected_transcripts(&bare, &state_root, &bare_session.id);
+        Engine::install_working_set_discovery_boundary(&mut bare_session, Some(&bare_scope));
+        let bare_boundary = bare_session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("default protected scope installs a boundary");
         assert!(
-            session.working_set.discovery_filter.is_none(),
-            "a projection-less host installs no boundary"
+            bare_boundary.hides(&archive),
+            "the default protected scope must hide the archive"
+        );
+        assert!(
+            !bare_boundary.hides(&ordinary),
+            "the default protected scope must admit ordinary workspace files"
         );
     }
 
@@ -10284,7 +10341,7 @@ mod working_set_boundary_install_tests {
                 ),
         );
 
-        let paths = Engine::shell_denied_read_paths(&config);
+        let paths = Engine::shell_denied_read_paths(&config, None);
         let literal_archive = state_root
             .join(".codewhale")
             .join("state")
@@ -10315,7 +10372,7 @@ mod working_set_boundary_install_tests {
                 ),
         );
 
-        let paths = Engine::shell_denied_read_paths(&config);
+        let paths = Engine::shell_denied_read_paths(&config, None);
         assert_eq!(
             paths.first(),
             Some(&host_secret),
@@ -10342,7 +10399,7 @@ mod working_set_boundary_install_tests {
         };
 
         assert_eq!(
-            Engine::shell_denied_read_paths(&config),
+            Engine::shell_denied_read_paths(&config, None),
             config.read_denylist.subtree_paths(),
             "a projection-less host keeps the historical fallback byte-identical"
         );
@@ -10376,6 +10433,20 @@ mod working_set_boundary_install_tests {
             archive.is_dir(),
             "Engine::new must eagerly create the protected transcript archive"
         );
+        assert!(
+            state_file.is_file(),
+            "Engine::new must eagerly materialize a valid state ledger"
+        );
+        let raw_ledger = std::fs::read_to_string(&state_file).expect("read ledger");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw_ledger).expect("materialized ledger must be valid JSON");
+        assert_eq!(parsed["schema_version"], 1);
+        assert!(
+            state_root
+                .join(".codewhale/state/subagent-state-staging")
+                .is_dir(),
+            "Engine::new must eagerly create the protected staging directory"
+        );
         let mask = engine
             .shell_manager
             .lock()
@@ -10392,6 +10463,69 @@ mod working_set_boundary_install_tests {
             mask.contains(&state_file) || mask.contains(&state_file_canonical),
             "the constructor-installed shell mask must include the state ledger, got {mask:?}"
         );
+    }
+
+    #[test]
+    fn engine_new_installs_default_protection_without_a_host_projection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let config = EngineConfig {
+            workspace: workspace.clone(),
+            ..Default::default()
+        };
+        assert!(config.host.model_history_projection.is_none());
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        assert!(
+            engine.protected_subagent_state.is_some(),
+            "Engine::new must install a default protected state scope"
+        );
+        let archive = workspace.join(".codewhale/state/subagent-transcripts");
+        let ledger = workspace.join(".codewhale/state/subagents.v1.json");
+        assert!(archive.is_dir());
+        assert!(ledger.is_file());
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("default protected scope must install the working-set boundary");
+        assert!(
+            boundary.hides(&archive),
+            "archive must be hidden by default"
+        );
+        assert!(boundary.hides(&ledger), "ledger must be hidden by default");
+        let ordinary = workspace.join("Cargo.toml");
+        std::fs::write(&ordinary, "[package]").expect("write");
+        assert!(!boundary.hides(&ordinary), "ordinary files stay admitted");
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let ledger_canonical = crate::sandbox::read_guard::canonicalize_for_check(&ledger);
+        assert!(
+            mask.contains(&ledger) || mask.contains(&ledger_canonical),
+            "default shell mask must include the ledger, got {mask:?}"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_default_scope_extends_the_denylist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = EngineConfig {
+            workspace: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let scope = Engine::effective_protected_transcripts(&config, tmp.path(), "host-session");
+        let paths = Engine::shell_denied_read_paths(&config, Some(&scope));
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with(".codewhale/state/subagents.v1.json")),
+            "default scope must extend the shell mask with the ledger, got {paths:?}"
+        );
+        assert!(paths.len() > config.read_denylist.subtree_paths().len());
     }
 
     #[test]

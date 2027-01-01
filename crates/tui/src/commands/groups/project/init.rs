@@ -699,6 +699,19 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
 /// Read existing AGENTS.md content (up to 100KB) for in-place update.
 fn read_existing_agents_md(workspace: &Path) -> Option<String> {
     let path = workspace.join("AGENTS.md");
+    // Match the project-context loader: never follow a symlinked AGENTS.md
+    // into host-reserved state, and refuse the protected paths themselves.
+    let link_meta = std::fs::symlink_metadata(&path).ok()?;
+    if link_meta.file_type().is_symlink() || crate::utils::is_state_transcript_path(&path) {
+        return None;
+    }
+    if path
+        .canonicalize()
+        .ok()
+        .is_some_and(|canonical| crate::utils::is_state_transcript_path(&canonical))
+    {
+        return None;
+    }
     let meta = std::fs::metadata(&path).ok()?;
     let limit = 100 * 1024;
     let len = meta.len() as usize;
@@ -1566,5 +1579,65 @@ mod tests {
         let content = std::fs::read_to_string(tmpdir.path().join(".gitignore")).unwrap();
         assert!(content.contains(".deepseek/"));
         assert!(!nested.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn default_context_pack_hides_protected_state_below_state_root() {
+        let tmpdir = TempDir::new().unwrap();
+        let workspace = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(workspace.join("subagent-transcripts")).unwrap();
+        let hash = "b".repeat(64);
+        std::fs::write(
+            workspace
+                .join("subagent-transcripts")
+                .join(format!("{hash}.jsonl")),
+            "transcript-secret",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("subagents.v1.json"), "state-secret").unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "[package]\nname = \"pack\"\n").unwrap();
+
+        let pack = crate::project_context::generate_project_context_pack(&workspace)
+            .expect("default pack");
+        assert!(pack.contains("Cargo.toml"), "{pack}");
+        assert!(
+            !pack.contains("subagent-transcripts"),
+            "the default pack must hide the archive tree: {pack}"
+        );
+        assert!(
+            !pack.contains("subagents.v1.json"),
+            "the default pack must hide the ledger name: {pack}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_refuses_symlinked_agents_md_into_protected_state() {
+        use std::os::unix::fs::symlink;
+        let tmpdir = TempDir::new().unwrap();
+        let state = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("subagents.v1.json"),
+            "SYMLINK_LEDGER_SECRET_VALUE",
+        )
+        .unwrap();
+        symlink(
+            state.join("subagents.v1.json"),
+            tmpdir.path().join("AGENTS.md"),
+        )
+        .unwrap();
+        assert!(
+            read_existing_agents_md(tmpdir.path()).is_none(),
+            "a symlinked AGENTS.md must not be read"
+        );
+        let result = init(tmpdir.path());
+        let Some(AppAction::SendMessage(prompt)) = result.action else {
+            panic!("expected SendMessage action");
+        };
+        assert!(
+            !prompt.contains("SYMLINK_LEDGER_SECRET_VALUE"),
+            "protected ledger content must not leak through AGENTS.md: {prompt:?}"
+        );
     }
 }

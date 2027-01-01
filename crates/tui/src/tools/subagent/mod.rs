@@ -187,6 +187,7 @@ fn read_bounded_resident_context(
     raw_path: &str,
 ) -> Result<ResidentContext, ToolError> {
     let path = crate::tools::spec::resolve_strict_authority_path(context, raw_path)?;
+    context.check_model_read_boundary(&path, "agent resident_file")?;
     let metadata = std::fs::metadata(&path).map_err(|error| {
         ToolError::invalid_input(format!(
             "resident_file '{}' is not a readable workspace file: {error}",
@@ -357,6 +358,7 @@ const SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION: u32 = 1;
 pub(crate) const SUBAGENT_TRANSCRIPT_ARTIFACT_DIR: &str = "subagent-transcripts";
 const SUBAGENT_STATE_SCHEMA_VERSION: u32 = 1;
 pub(crate) const SUBAGENT_STATE_FILE: &str = "subagents.v1.json";
+pub(crate) const SUBAGENT_STATE_STAGING_DIR: &str = "subagent-state-staging";
 const SUBAGENT_STATE_LOCK_FILE: &str = "subagents.v1.lock";
 const SUBAGENT_RESTART_REASON: &str = "Interrupted by process restart";
 const SUBAGENT_SESSION_CLOSED_REASON: &str = "Interrupted: parent session closed";
@@ -9295,20 +9297,35 @@ fn subagent_transcript_directory(state_root: &Path) -> PathBuf {
     subagent_state_directory(state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
 }
 
-/// Whether `path` names the persisted sub-agent state file or the transcript
-/// archive directory, matched as a `.codewhale/state/<leaf>` component window
-/// anywhere in the path. Case-insensitive on macOS/Windows (case-insensitive
-/// default filesystems), exact elsewhere.
+/// Whether `path` names a protected sub-agent state path (the transcript
+/// archive directory, the persisted state ledger, or the protected staging
+/// directory used for atomic ledger writes), matched as a
+/// `<namespace>/state/<leaf>` component window anywhere in the path for both
+/// the canonical `.codewhale` layout and the legacy `.deepseek` layout.
+/// Case-insensitive on macOS/Windows (case-insensitive default filesystems),
+/// exact elsewhere. The lexical check is followed by a canonical-target check
+/// so a workspace opened through a symlink or `..` alias into the state tree
+/// cannot bypass the static `/init` filter.
 pub(crate) fn is_protected_subagent_state_path(path: &Path) -> bool {
+    if is_protected_state_components(path) {
+        return true;
+    }
+    let canonical = crate::sandbox::read_guard::canonicalize_for_check(path);
+    canonical != path && is_protected_state_components(&canonical)
+}
+
+fn is_protected_state_components(path: &Path) -> bool {
     let components: Vec<&std::ffi::OsStr> = path
         .components()
         .map(|component| component.as_os_str())
         .collect();
     components.windows(3).any(|window| {
-        subagent_state_component_matches(window[0], ".codewhale")
+        (subagent_state_component_matches(window[0], ".codewhale")
+            || subagent_state_component_matches(window[0], ".deepseek"))
             && subagent_state_component_matches(window[1], "state")
             && (subagent_state_component_matches(window[2], SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
-                || subagent_state_component_matches(window[2], SUBAGENT_STATE_FILE))
+                || subagent_state_component_matches(window[2], SUBAGENT_STATE_FILE)
+                || subagent_state_component_matches(window[2], SUBAGENT_STATE_STAGING_DIR))
     })
 }
 
@@ -9355,18 +9372,21 @@ pub(crate) struct ProtectedTranscripts {
     /// construction is not matched, the same frozen posture `ReadDenylist`
     /// documents for its rules.
     state_directory: PathBuf,
-    /// `<state_root>/.codewhale/state/subagent-transcripts` with symlinks
-    /// resolved (best effort), including a symlink at the final
-    /// `subagent-transcripts` leaf itself. Frozen at construction.
-    archive_directory: PathBuf,
-    /// Canonical spelling of the persisted state file (best effort), frozen at
-    /// construction alongside the archive spelling.
-    state_file_canonical: PathBuf,
+    /// Legacy `<state_root>/.deepseek/state` spellings, still read by the
+    /// migration loader and therefore protected alongside the canonical state.
+    legacy_state_directory_literal: PathBuf,
+    legacy_state_directory: PathBuf,
+    /// Literal and canonical spellings of every protected state path (archive
+    /// directory, persisted state ledger, protected staging directory, and
+    /// legacy archive/ledger), deduplicated in archive-then-ledger order and
+    /// frozen at construction.
+    protected_spellings: Vec<PathBuf>,
     owner_session_id: String,
-    /// Raw deny-list covering the archive directory AND the persisted state
-    /// file as subtree rules. Subtree matching is component-wise and matches
-    /// the rule root itself, so the state file's exact path is protected while
-    /// ordinary state siblings remain readable.
+    /// Raw deny-list covering the archive directory, the persisted state file,
+    /// the protected staging directory, and the legacy archive/ledger as
+    /// subtree rules. Subtree matching is component-wise and matches the rule
+    /// root itself, so the state file's exact path is protected while ordinary
+    /// state siblings remain readable.
     raw_paths: crate::sandbox::read_guard::ReadDenylist,
 }
 
@@ -9386,23 +9406,55 @@ impl ProtectedTranscripts {
         );
         let state_directory =
             crate::sandbox::read_guard::canonicalize_for_check(&state_directory_literal);
+        let legacy_state_directory_literal =
+            crate::sandbox::read_guard::normalize_lexically_for_check(
+                &legacy_subagent_state_directory(&state_root),
+            );
+        let legacy_state_directory =
+            crate::sandbox::read_guard::canonicalize_for_check(&legacy_state_directory_literal);
         let archive_literal = subagent_transcript_directory(&state_root);
-        let archive_directory =
-            crate::sandbox::read_guard::canonicalize_for_check(&archive_literal);
         let state_file_literal = subagent_state_directory(&state_root).join(SUBAGENT_STATE_FILE);
-        let state_file_canonical =
-            crate::sandbox::read_guard::canonicalize_for_check(&state_file_literal);
-        let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(
-            false,
-            &[archive_literal, state_file_literal],
-            &[],
-        );
+        let staging_literal =
+            subagent_state_directory(&state_root).join(SUBAGENT_STATE_STAGING_DIR);
+        let legacy_archive_literal =
+            legacy_subagent_state_directory(&state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
+        let legacy_state_file_literal =
+            legacy_subagent_state_directory(&state_root).join(SUBAGENT_STATE_FILE);
+        let mut protected_spellings = Vec::new();
+        for literal in [
+            archive_literal.clone(),
+            state_file_literal.clone(),
+            staging_literal.clone(),
+            legacy_archive_literal.clone(),
+            legacy_state_file_literal.clone(),
+        ] {
+            let canonical = crate::sandbox::read_guard::canonicalize_for_check(&literal);
+            if !protected_spellings.contains(&literal) {
+                protected_spellings.push(literal);
+            }
+            if !protected_spellings.contains(&canonical) {
+                protected_spellings.push(canonical);
+            }
+        }
+        // Canonical archive/ledger/staging paths are always protected.
+        // Legacy `.deepseek` spellings are added only when they exist on disk:
+        // current writers never create them, and an absent path needs no OS
+        // mask (which would otherwise make bubblewrap's existence-gated mask
+        // check treat the whole protected set as unmasked).
+        let mut rule_paths = vec![archive_literal, state_file_literal, staging_literal];
+        for legacy in [legacy_archive_literal, legacy_state_file_literal] {
+            if fs::symlink_metadata(&legacy).is_ok() {
+                rule_paths.push(legacy);
+            }
+        }
+        let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(false, &rule_paths, &[]);
         Self {
             state_root,
             state_directory_literal,
             state_directory,
-            archive_directory,
-            state_file_canonical,
+            legacy_state_directory_literal,
+            legacy_state_directory,
+            protected_spellings,
             owner_session_id,
             raw_paths,
         }
@@ -9416,51 +9468,168 @@ impl ProtectedTranscripts {
         subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_FILE)
     }
 
-    /// Literal and canonical spellings of every protected path (the archive
-    /// directory and the persisted state file), deduplicated in that order.
+    fn staging_literal(&self) -> PathBuf {
+        subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_STAGING_DIR)
+    }
+
+    fn legacy_state_file_literal(&self) -> PathBuf {
+        legacy_subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_FILE)
+    }
+
+    /// Literal and canonical spellings of every protected path, deduplicated
+    /// and frozen at construction.
     fn protected_path_spellings(&self) -> Vec<PathBuf> {
-        let mut spellings = Vec::new();
-        for path in [
-            self.archive_literal(),
-            self.archive_directory.clone(),
-            self.state_file_literal(),
-            self.state_file_canonical.clone(),
-        ] {
-            if !spellings.contains(&path) {
-                spellings.push(path);
-            }
-        }
-        spellings
+        self.protected_spellings.clone()
+    }
+
+    /// Materialize every protected state path that an OS sandbox wrapper can
+    /// only mask when it exists, before any shell/PTY/background child can
+    /// spawn. Creates the transcript archive, the protected ledger staging
+    /// directory, and a valid empty state ledger (or copies the legacy ledger
+    /// to the canonical path so load_state reads the identical content).
+    /// Best effort at the caller; individual errors are returned for logging.
+    pub(crate) fn ensure_protected_state_files(&self) -> std::io::Result<()> {
+        self.ensure_archive_directory()?;
+        self.ensure_private_directory(&self.staging_literal(), false)?;
+        self.ensure_state_ledger_file()
     }
 
     /// Create the transcript archive directory eagerly so OS-level sandbox
     /// wrappers can resolve a deny path for it before the first transcript is
-    /// written. An existing symlink or directory at the leaf is left in place
-    /// (an existing symlink is never followed or re-permissioned through); on
-    /// Unix a real archive directory is kept private (`0700`).
+    /// written. Intermediate symlink components are refused so a symlinked
+    /// `.codewhale`/`state` cannot redirect creation/chmod outside the state
+    /// root; an existing symlink or directory at the leaf is left in place and
+    /// pre-existing directories are never re-permissioned. Newly created
+    /// directories are private (`0700`) on Unix.
     pub(crate) fn ensure_archive_directory(&self) -> std::io::Result<()> {
-        let archive = self.archive_literal();
-        match fs::symlink_metadata(&archive) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
-            Ok(metadata) if metadata.is_dir() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
+        self.ensure_private_directory(&self.archive_literal(), true)
+    }
+
+    fn ensure_private_directory(
+        &self,
+        path: &Path,
+        allow_leaf_symlink: bool,
+    ) -> std::io::Result<()> {
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("protected state path has no parent: {}", path.display()),
+            )
+        })?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if allow_leaf_symlink {
+                    return Ok(());
                 }
-                return Ok(());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "protected state directory must not be a symlink: {}",
+                        path.display()
+                    ),
+                ));
             }
-            Ok(_) => {}
+            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "protected state path is not a directory: {}",
+                        path.display()
+                    ),
+                ));
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        fs::create_dir_all(&archive)?;
+        fs::create_dir_all(parent)?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        match builder.create(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(path)?;
+                if metadata.is_dir() || (allow_leaf_symlink && metadata.file_type().is_symlink()) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
         }
-        Ok(())
+    }
+
+    fn ensure_state_ledger_file(&self) -> std::io::Result<()> {
+        let state_file = self.state_file_literal();
+        let parent = state_file.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("state ledger has no parent: {}", state_file.display()),
+            )
+        })?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        match fs::symlink_metadata(&state_file) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "state ledger must not be a symlink: {}",
+                        state_file.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if metadata.is_file() => return Ok(()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "state ledger path is not a regular file: {}",
+                        state_file.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        fs::create_dir_all(parent)?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        let legacy = self.legacy_state_file_literal();
+        let legacy_payload = ensure_no_symlink_components(&self.state_root, &legacy)
+            .ok()
+            .and_then(|()| fs::symlink_metadata(&legacy).ok())
+            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            .map(|_| fs::read(&legacy))
+            .transpose()?;
+        let payload = match legacy_payload {
+            Some(bytes) => bytes,
+            None => serde_json::to_vec_pretty(&PersistedSubAgentState::default())
+                .map_err(|err| std::io::Error::other(err.to_string()))?,
+        };
+        let staged = stage_state_payload(&self.state_root, &state_file, &payload)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        match fs::hard_link(&staged, &state_file) {
+            Ok(()) => {
+                let _ = fs::remove_file(&staged);
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&staged);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn protects(&self, path: &Path) -> bool {
@@ -9491,6 +9660,12 @@ impl ProtectedTranscripts {
             ) || crate::sandbox::read_guard::path_is_within_for_check(
                 &candidate,
                 &self.state_directory,
+            ) || crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.legacy_state_directory_literal,
+            ) || crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.legacy_state_directory,
             )
         })
     }
@@ -9549,8 +9724,10 @@ impl ProtectedTranscripts {
     /// (archive directory and state file, literal and canonical) that lies
     /// within `repo_root`, deduplicated. Stripping is component-wise and
     /// case-folded on macOS/Windows. Returns `Some(vec![])` when no protected
-    /// path lies under the repository and `None` (fail closed) when an
-    /// overlapping pair's relative path contains a non-UTF8 component.
+    /// path lies under the repository, a single empty string when a protected
+    /// path equals the repository root (callers refuse that degenerate prefix),
+    /// and `None` (fail closed) when an overlapping pair's relative path
+    /// contains a non-UTF8 component.
     pub(crate) fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Option<Vec<String>> {
         let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
         let repo_literal = crate::sandbox::read_guard::normalize_lexically_for_check(repo_root);
@@ -10087,6 +10264,37 @@ fn reject_root_relative_symlinks(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_no_symlink_components(root: &Path, path: &Path) -> std::io::Result<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "protected state path must stay within state root: {}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "protected state path must not traverse symlinks: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
     let mut file = open_verified_subagent_state_file(state_root, path)?;
     let mut raw = String::new();
@@ -10231,15 +10439,8 @@ static STATE_PUBLISH_SEQUENCES: std::sync::OnceLock<parking_lot::Mutex<HashMap<P
 
 fn write_json_atomic(state_root: &Path, path: &Path, value: &PersistedSubAgentState) -> Result<()> {
     let state_root = normalize_subagent_workspace(state_root);
-    reject_root_relative_symlinks(&state_root, path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let payload = serde_json::to_string_pretty(value)?;
-    let seq = WRITE_JSON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    reject_root_relative_symlinks(&state_root, &tmp_path)?;
-    fs::write(&tmp_path, payload)?;
+    let tmp_path = stage_state_payload(&state_root, path, payload.as_bytes())?;
     let publish_sequences =
         STATE_PUBLISH_SEQUENCES.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
     let mut published = publish_sequences.lock();
@@ -10257,6 +10458,32 @@ fn write_json_atomic(state_root: &Path, path: &Path, value: &PersistedSubAgentSt
     }
     published.insert(path.to_path_buf(), value.snapshot_sequence);
     Ok(())
+}
+
+/// Stage a state payload in the protected ledger staging directory so an
+/// in-flight or crash-leftover temp file carries the same protection as the
+/// ledger itself. Returns the temp path ready for atomic rename onto `path`.
+fn stage_state_payload(state_root: &Path, path: &Path, payload: &[u8]) -> Result<PathBuf> {
+    let state_root = normalize_subagent_workspace(state_root);
+    reject_root_relative_symlinks(&state_root, path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        reject_root_relative_symlinks(&state_root, path)?;
+    }
+    let staging = subagent_state_directory(&state_root).join(SUBAGENT_STATE_STAGING_DIR);
+    reject_root_relative_symlinks(&state_root, &staging)?;
+    fs::create_dir_all(&staging)?;
+    reject_root_relative_symlinks(&state_root, &staging)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+    }
+    let seq = WRITE_JSON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = staging.join(format!("{}.{seq}.tmp", std::process::id()));
+    reject_root_relative_symlinks(&state_root, &tmp_path)?;
+    fs::write(&tmp_path, payload)?;
+    Ok(tmp_path)
 }
 
 /// Create a shared sub-agent manager with a configurable limit.

@@ -29459,24 +29459,26 @@ fn read_guard_paths_cover_the_archive_subtree_deduplicated() {
     // `ProtectedTranscripts::new` normalizes the state root, which resolves a
     // symlinked tempdir root on macOS (`/var` -> `/private/var`).
     let root_canonical = crate::sandbox::read_guard::canonicalize_for_check(root.path());
-    let mut expected = Vec::new();
+    let paths = scope.read_guard_paths();
+    // Every protected spelling is unique (deduplicated) and includes the
+    // archive, ledger, staging directory, and legacy spellings.
+    let mut unique = paths.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), paths.len(), "spellings must be deduplicated");
     for path in [
         root_canonical.join(".codewhale/state/subagent-transcripts"),
         root_canonical.join(".codewhale/state/subagents.v1.json"),
+        root_canonical.join(".codewhale/state/subagent-state-staging"),
+        root_canonical.join(".deepseek/state/subagent-transcripts"),
+        root_canonical.join(".deepseek/state/subagents.v1.json"),
     ] {
         let canonical = crate::sandbox::read_guard::canonicalize_for_check(&path);
-        if !expected.contains(&path) {
-            expected.push(path);
-        }
-        if !expected.contains(&canonical) {
-            expected.push(canonical);
-        }
+        assert!(
+            paths.contains(&path) || paths.contains(&canonical),
+            "missing protected spelling {path:?} in {paths:?}"
+        );
     }
-    assert_eq!(
-        scope.read_guard_paths(),
-        expected,
-        "without symlinks the literal and canonical spellings collapse, covering archive and state file"
-    );
 }
 
 #[cfg(unix)]
@@ -29707,14 +29709,15 @@ fn protected_status_filter_decodes_octal_quoted_non_ascii_prefix() {
 #[test]
 fn protected_status_filter_handles_literal_arrow_in_ancestor_path() {
     let repo = tempdir().expect("repo");
+    // Lexical fixture only: `>` is illegal in NTFS names, and filter matching
+    // does not require the archive to exist on disk.
     let workspace = repo.path().join("my -> dir");
-    std::fs::create_dir_all(workspace.join(".codewhale/state/subagent-transcripts"))
-        .expect("mkdir");
     let scope = ProtectedTranscripts::new(workspace, "host-session".into());
 
     let output = concat!(
         "## main\n",
         "?? my -> dir/.codewhale/state/subagent-transcripts/\n",
+        "?? \"my -> dir/.codewhale/state/subagent-transcripts/\"\n",
         "?? my -> dir/notes.txt\n",
     );
     let filtered = scope
@@ -29860,4 +29863,212 @@ fn protected_paths_fail_closed_on_non_utf8_relative_prefix() {
             .is_none()
     );
     assert!(!scope.archive_is_outside_repo(repo.path()));
+}
+
+#[test]
+fn protected_state_covers_legacy_and_staging_paths() {
+    let root = tempdir().expect("state root");
+    let legacy_ledger = root.path().join(".deepseek/state/subagents.v1.json");
+    std::fs::create_dir_all(legacy_ledger.parent().expect("legacy parent")).expect("mkdir");
+    std::fs::write(&legacy_ledger, "{}").expect("write legacy ledger");
+    let legacy_archive = root.path().join(".deepseek/state/subagent-transcripts");
+    std::fs::create_dir_all(&legacy_archive).expect("legacy archive");
+    let staging = root.path().join(".codewhale/state/subagent-state-staging");
+    std::fs::create_dir_all(&staging).expect("staging");
+
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    assert!(scope.protects(&legacy_ledger));
+    assert!(scope.protects(&legacy_archive));
+    assert!(scope.protects(&staging.join("123.4.tmp")));
+    assert!(is_protected_subagent_state_path(&legacy_ledger));
+    assert!(is_protected_subagent_state_path(&legacy_archive));
+    assert!(is_protected_subagent_state_path(&staging.join("123.4.tmp")));
+    assert!(
+        crate::utils::is_state_transcript_path(&legacy_ledger),
+        "the static /init classifier must cover the legacy ledger"
+    );
+    assert!(
+        !is_protected_subagent_state_path(&root.path().join(".deepseek/state/ordinary.txt")),
+        "ordinary legacy state siblings stay discoverable"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn static_protected_state_classifier_follows_symlink_alias_into_state_dir() {
+    let root = tempdir().expect("state root");
+    let real_state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(real_state.join("subagent-transcripts")).expect("mkdir");
+    let transcript = real_state
+        .join("subagent-transcripts")
+        .join(format!("{}.jsonl", "a".repeat(64)));
+    let link = root.path().join("state-alias");
+    std::os::unix::fs::symlink(&real_state, &link).expect("symlink alias");
+    let aliased = link
+        .join("subagent-transcripts")
+        .join(format!("{}.jsonl", "b".repeat(64)));
+    std::fs::write(&transcript, "{}").expect("write real transcript");
+    std::fs::write(&aliased, "{}").expect("write aliased transcript");
+    assert!(
+        is_protected_subagent_state_path(&aliased),
+        "a workspace symlink alias into the state directory must still match"
+    );
+}
+
+#[test]
+fn ensure_protected_state_files_materializes_archive_staging_and_valid_ledger() {
+    let root = tempdir().expect("state root");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    scope.ensure_protected_state_files().expect("materialize");
+    let archive = root.path().join(".codewhale/state/subagent-transcripts");
+    let staging = root.path().join(".codewhale/state/subagent-state-staging");
+    let ledger = root.path().join(".codewhale/state/subagents.v1.json");
+    assert!(archive.is_dir(), "archive directory must exist eagerly");
+    assert!(staging.is_dir(), "staging directory must exist eagerly");
+    assert!(ledger.is_file(), "state ledger must exist eagerly");
+    let raw = std::fs::read_to_string(&ledger).expect("read ledger");
+    let parsed: PersistedSubAgentState = serde_json::from_str(&raw).expect("valid empty ledger");
+    assert_eq!(parsed.schema_version, SUBAGENT_STATE_SCHEMA_VERSION);
+    assert!(parsed.agents.is_empty());
+    assert!(scope.protects(&ledger));
+    assert!(
+        !root
+            .path()
+            .join(".deepseek/state/subagents.v1.json")
+            .exists()
+    );
+
+    // Idempotent: existing valid ledger is not overwritten.
+    std::fs::write(
+        &ledger,
+        "{\"schema_version\":1,\"agents\":[],\"snapshot_sequence\":7}",
+    )
+    .expect("custom ledger");
+    scope
+        .ensure_protected_state_files()
+        .expect("second materialize");
+    assert!(
+        std::fs::read_to_string(&ledger)
+            .expect("read ledger")
+            .contains("\"snapshot_sequence\":7")
+    );
+}
+
+#[test]
+fn ensure_protected_state_files_copies_existing_legacy_ledger_to_canonical_path() {
+    let root = tempdir().expect("state root");
+    let legacy = root.path().join(".deepseek/state/subagents.v1.json");
+    std::fs::create_dir_all(legacy.parent().expect("parent")).expect("mkdir");
+    let legacy_bytes = serde_json::to_string_pretty(&PersistedSubAgentState {
+        snapshot_sequence: 42,
+        ..PersistedSubAgentState::default()
+    })
+    .expect("serialize legacy state");
+    std::fs::write(&legacy, &legacy_bytes).expect("write legacy ledger");
+
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    scope.ensure_protected_state_files().expect("materialize");
+    let canonical = root.path().join(".codewhale/state/subagents.v1.json");
+    assert_eq!(
+        std::fs::read_to_string(&canonical).expect("canonical ledger"),
+        legacy_bytes,
+        "the canonical ledger must preserve the legacy content load_state would migrate"
+    );
+    assert!(scope.protects(&legacy));
+    assert!(scope.protects(&canonical));
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_archive_directory_refuses_intermediate_symlink_components() {
+    let root = tempdir().expect("state root");
+    let outside = tempdir().expect("outside target");
+    std::os::unix::fs::symlink(outside.path(), root.path().join(".codewhale"))
+        .expect("symlink .codewhale");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let err = scope
+        .ensure_protected_state_files()
+        .expect_err("intermediate symlink must be refused");
+    assert!(
+        err.to_string().contains("symlink"),
+        "error should name the symlink refusal: {err}"
+    );
+    assert!(
+        !outside.path().join("state/subagent-transcripts").exists(),
+        "no directory may be created through the symlink"
+    );
+}
+
+#[test]
+fn write_json_atomic_stages_inside_protected_staging_directory() {
+    let root = tempdir().expect("state root");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let state_path = default_state_path(root.path()).expect("state path");
+    write_json_atomic(root.path(), &state_path, &PersistedSubAgentState::default())
+        .expect("write state");
+    let staging = root.path().join(".codewhale/state/subagent-state-staging");
+    assert!(staging.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&staging).expect("read staging").count(),
+        0,
+        "successful atomic publish must not leave temp files in staging"
+    );
+    assert!(state_path.is_file());
+    let temp_name = staging.join(format!("{}.1.tmp", std::process::id()));
+    assert!(
+        scope.protects(&temp_name),
+        "an in-flight or crash-leftover staged ledger must be protected"
+    );
+}
+
+#[test]
+fn resident_file_refuses_protected_state_and_host_reserved_paths() {
+    let root = tempdir().expect("workspace");
+    let workspace = root.path();
+    std::fs::create_dir_all(workspace.join(".codewhale/state")).expect("mkdir");
+    let ledger = workspace.join(".codewhale/state/subagents.v1.json");
+    std::fs::write(&ledger, "LEDGER_SECRET").expect("write ledger");
+    std::fs::write(workspace.join("ordinary.txt"), "ordinary body").expect("ordinary");
+    std::fs::write(workspace.join("reserved.txt"), "reserved body").expect("reserved");
+
+    let mut context =
+        ToolContext::new(workspace.to_path_buf()).with_state_namespace("host-session");
+    context.model_history_projection = Some(
+        crate::compaction::ModelHistoryProjection::new(|_| {})
+            .with_protected_subagent_transcripts(workspace.to_path_buf(), "host-session".into()),
+    );
+    let ordinary = read_bounded_resident_context(&context, "ordinary.txt")
+        .expect("ordinary workspace file remains readable");
+    assert_eq!(ordinary.contents, "ordinary body");
+    for protected in [
+        ".codewhale/state/subagents.v1.json",
+        ".codewhale/state/subagent-transcripts/x.jsonl",
+    ] {
+        let err = read_bounded_resident_context(&context, protected)
+            .expect_err("protected state must be refused");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "expected permission denial for {protected}, got {err:?}"
+        );
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+    }
+
+    let mut trust_context = context.clone();
+    trust_context.trust_mode = true;
+    assert!(
+        read_bounded_resident_context(&trust_context, ".codewhale/state/subagents.v1.json")
+            .is_err(),
+        "trust mode must not open resident_file to protected state"
+    );
+
+    let reserved = workspace.join("reserved.txt");
+    let policy_context = ToolContext::new(workspace.to_path_buf())
+        .with_state_namespace("host-session")
+        .with_host_path_policy(crate::tools::spec::HostPathPolicy::new(move |path| {
+            path != reserved
+        }));
+    let err = read_bounded_resident_context(&policy_context, "reserved.txt")
+        .expect_err("host-reserved path must be refused");
+    assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
+    assert!(err.to_string().contains("reserved for the host"), "{err}");
 }

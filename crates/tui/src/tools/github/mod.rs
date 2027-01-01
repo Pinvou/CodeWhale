@@ -600,6 +600,11 @@ mod tests {
             "{}",
         )
         .expect("write transcript");
+        std::fs::write(
+            root.join(".codewhale/state/subagents.v1.json"),
+            "{\"schema_version\":1,\"agents\":[]}\n",
+        )
+        .expect("write ledger");
         std::fs::write(root.join("notes.txt"), "ordinary\n").expect("write notes");
 
         let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
@@ -620,6 +625,10 @@ mod tests {
         assert!(
             !status.contains("abc123"),
             "dirty status must filter archive filenames: {status}"
+        );
+        assert!(
+            !status.contains("subagents.v1.json"),
+            "dirty status must filter the persisted state ledger: {status}"
         );
         assert!(
             status.contains("notes.txt"),

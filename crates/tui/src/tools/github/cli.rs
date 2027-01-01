@@ -171,8 +171,11 @@ pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String
     let out = super::super::git::run_git_command(
         &context.workspace,
         &[
-            // Pin collapsed untracked-directory semantics so a repo config
-            // cannot escalate the dirty-status string to individual files.
+            // Pin collapsed untracked-directory semantics and unquoted
+            // paths so a repo config cannot escalate or obfuscate the
+            // dirty-status string.
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "-c".to_string(),
             "status.showUntrackedFiles=normal".to_string(),
             "status".to_string(),
@@ -180,6 +183,13 @@ pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String
         ],
     )
     .await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(ToolError::execution_failed(format!(
+            "git status failed: {}",
+            stderr.trim()
+        )));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if let Some(filtered) =
         super::super::git::filter_protected_status_output(context, &context.workspace, &stdout)

@@ -471,7 +471,9 @@ fn visit_files(
 
     if root.is_file() {
         if !can_discover_path(root, host_path_policy, protected_transcripts) {
-            return Ok(());
+            return Err(ToolError::permission_denied(
+                "This path is excluded from discovery by the host policy, protected state boundary, or read guard.",
+            ));
         }
         visit(root)?;
         return Ok(());

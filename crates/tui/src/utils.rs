@@ -113,15 +113,17 @@ pub fn is_key_file(path: &Path) -> bool {
 }
 
 /// Whether `path` names protected sub-agent state beneath a state root: the
-/// transcript archive subtree (`<state_root>/.codewhale/state/subagent-transcripts`)
-/// or the persisted state file (`<state_root>/.codewhale/state/subagents.v1.json`).
+/// transcript archive subtree, the persisted state ledger, or the protected
+/// ledger staging directory under either the canonical `.codewhale/state/`
+/// layout or the legacy `.deepseek/state/` layout.
 ///
 /// Callers without access to the host's transcript projection (the `/init`
-/// prompt builder) use this static boundary: these locations are fixed by the
-/// sub-agent runtime, so excluding them here honors the same discovery
-/// boundary the projection enforces on the tool walks. Matching is lexical over
-/// path components (exact case on Linux, case-insensitive on macOS/Windows) and
-/// delegates to the sub-agent runtime's own classifier so both sides agree.
+/// prompt builder and project-context pack) use this static boundary: these
+/// locations are fixed by the sub-agent runtime, so excluding them here honors
+/// the same discovery boundary the projection enforces on the tool walks.
+/// Matching is component-wise (exact case on Linux, case-insensitive on
+/// macOS/Windows) and also checks the canonical target spelling so a workspace
+/// opened through a symlink/`..` alias into the state tree cannot bypass it.
 #[must_use]
 pub fn is_state_transcript_path(path: &Path) -> bool {
     crate::tools::subagent::is_protected_subagent_state_path(path)

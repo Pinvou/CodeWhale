@@ -775,6 +775,11 @@ pub struct ToolExecutionState {
     pub(crate) host_path_policy: Option<HostPathPolicy>,
     /// Host history rules inherited by workers and used on model-facing copies.
     pub(crate) model_history_projection: Option<crate::compaction::ModelHistoryProjection>,
+    /// Engine-installed protected sub-agent state scope, independent of any
+    /// host history projection. `ToolContext::protected_subagent_transcripts`
+    /// prefers this over the projection copy.
+    pub(crate) protected_subagent_state:
+        Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
     pub(crate) omit_legacy_context_updates: bool,
     /// When true, this tool context belongs to a standalone/background runtime
     /// that must not participate in attached-run inference ownership or trigger
@@ -821,6 +826,9 @@ impl ToolContext {
     pub(crate) fn protected_subagent_transcripts(
         &self,
     ) -> Option<Arc<crate::tools::subagent::ProtectedTranscripts>> {
+        if let Some(scope) = self.protected_subagent_state.clone() {
+            return Some(scope);
+        }
         self.model_history_projection
             .as_ref()?
             .subagent_transcripts
@@ -923,6 +931,7 @@ impl ToolContext {
                 tool_result_read_policy: None,
                 host_path_policy: None,
                 model_history_projection: None,
+                protected_subagent_state: None,
                 omit_legacy_context_updates: false,
                 runtime_thread_inference_unrelated: false,
                 search_configured_only: false,
@@ -1269,11 +1278,49 @@ impl ToolContext {
         ))
     }
 
+    /// Shared in-process read boundary for model-facing raw reads that do not
+    /// pass through `resolve_path`/`resolve_read_path` (sub-agent
+    /// `resident_file`, LSP diagnostics/definitions). Preserves the historical
+    /// host-policy semantics while refusing protected state and read-guarded
+    /// files.
+    pub(crate) fn check_model_read_boundary(
+        &self,
+        path: &Path,
+        tool: &str,
+    ) -> Result<(), ToolError> {
+        if let Some(policy) = self.host_path_policy.as_ref()
+            && !policy.allows_discovered_path(path)
+        {
+            return Err(ToolError::permission_denied(
+                "This path is reserved for the host.",
+            ));
+        }
+        if let Some(transcripts) = self.protected_subagent_transcripts()
+            && transcripts.protects(path)
+        {
+            return Err(ToolError::permission_denied(
+                "The raw sub-agent transcript is reserved for the host.",
+            ));
+        }
+        if let Err(mut denial) = crate::sandbox::read_guard::active().check(path) {
+            denial.requested = path.to_path_buf();
+            let message = denial.message(tool);
+            tracing::warn!(
+                target: "codewhale::sandbox::read_guard",
+                requested = %denial.requested.display(),
+                via_symlink = denial.via_symlink,
+                tool,
+                "sandbox read deny-list refused a read"
+            );
+            return Err(ToolError::permission_denied(message));
+        }
+        Ok(())
+    }
+
     fn resolve_candidate_path(&self, candidate: PathBuf) -> Result<PathBuf, ToolError> {
         if self
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_deref())
+            .protected_subagent_transcripts()
+            .as_deref()
             .is_some_and(|transcripts| transcripts.protects(&candidate))
         {
             return Err(ToolError::permission_denied(

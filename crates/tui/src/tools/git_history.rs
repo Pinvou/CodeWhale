@@ -227,6 +227,8 @@ impl ToolSpec for GitShowTool {
             "show".to_string(),
             "--no-color".to_string(),
             "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
         ];
         if patch {
             args.push(format!("--unified={unified}"));

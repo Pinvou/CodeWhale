@@ -2783,6 +2783,11 @@ async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_wal
         "STATE_SIBLING_MARKER",
     )
     .expect("write state sibling");
+    fs::write(
+        root.path().join(".codewhale/state/subagents.v1.json"),
+        "STATE_LEDGER_SECRET_MARKER",
+    )
+    .expect("write state ledger");
 
     let mut context =
         ToolContext::new(root.path().to_path_buf()).with_state_namespace("host-session");
@@ -2803,6 +2808,11 @@ async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_wal
     assert!(
         state.content.contains("ordinary-state.txt"),
         "ordinary state siblings must remain discoverable: {}",
+        state.content
+    );
+    assert!(
+        !state.content.contains("subagents.v1.json"),
+        "the persisted state ledger must be hidden from list_dir: {}",
         state.content
     );
     let refusal = ListDirTool
@@ -2868,6 +2878,15 @@ async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_wal
         .await
         .expect("ordinary file search");
     assert!(ordinary.content.contains("notes.txt"));
+    let ledger_search = FileSearchTool
+        .execute(json!({"query": "subagents.v1.json", "path": "."}), &context)
+        .await
+        .expect("ledger file search");
+    assert!(
+        !ledger_search.content.contains("subagents.v1.json"),
+        "the ledger must be hidden from file_search: {}",
+        ledger_search.content
+    );
     let state_sibling = FileSearchTool
         .execute(
             json!({"query": "ordinary-state.txt", "path": "."}),
@@ -2883,7 +2902,7 @@ async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_wal
 
     let grep = GrepFilesTool
         .execute(
-            json!({"pattern": "TRANSCRIPT_SECRET_MARKER|PLAIN_WORKSPACE_MARKER", "path": "."}),
+            json!({"pattern": "TRANSCRIPT_SECRET_MARKER|STATE_LEDGER_SECRET_MARKER|PLAIN_WORKSPACE_MARKER", "path": "."}),
             &context,
         )
         .await
@@ -2891,6 +2910,11 @@ async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_wal
     assert!(
         !grep.content.contains("TRANSCRIPT_SECRET_MARKER"),
         "{}",
+        grep.content
+    );
+    assert!(
+        !grep.content.contains("STATE_LEDGER_SECRET_MARKER"),
+        "ledger contents must be hidden from grep: {}",
         grep.content
     );
     assert!(
@@ -2912,6 +2936,12 @@ async fn protected_subagent_transcripts_are_hidden_from_project_map() {
     fs::write(root.path().join("notes.txt"), "PLAIN_WORKSPACE_MARKER").expect("write notes");
     fs::create_dir_all(root.path().join("src")).expect("mkdir src");
     fs::write(root.path().join("src/main.rs"), "fn main() {}").expect("write main");
+    fs::create_dir_all(root.path().join(".codewhale/state")).expect("mkdir state");
+    fs::write(
+        root.path().join(".codewhale/state/subagents.v1.json"),
+        "ledger marker",
+    )
+    .expect("write ledger");
     let messages: Vec<Message> = serde_json::from_value(json!([
         {"role":"assistant","content":[{"type":"text","text":"TRANSCRIPT_SECRET_MARKER"}]}
     ]))
@@ -2950,6 +2980,11 @@ async fn protected_subagent_transcripts_are_hidden_from_project_map() {
         default_tree.contains("FILE: notes.txt"),
         "ordinary workspace files must remain in project_map: {default_tree}"
     );
+    assert!(
+        !default_map.content.contains("subagents.v1.json"),
+        "the persisted state ledger must be hidden from project_map: {}",
+        default_map.content
+    );
 
     let deep_map = ProjectMapTool
         .execute(json!({"max_depth": 6}), &context)
@@ -2968,6 +3003,11 @@ async fn protected_subagent_transcripts_are_hidden_from_project_map() {
     assert!(
         deep_tree.contains("FILE: notes.txt") && deep_tree.contains("main.rs"),
         "ordinary workspace files must remain in deep project_map: {deep_tree}"
+    );
+    assert!(
+        !deep_map.content.contains("subagents.v1.json"),
+        "the persisted state ledger must be hidden from deep project_map: {}",
+        deep_map.content
     );
 }
 
@@ -3107,4 +3147,62 @@ async fn protected_subagent_transcripts_hide_symlink_aliases_in_walks() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn read_file_refuses_protected_state_ledger_even_in_trust_mode() {
+    use crate::compaction::ModelHistoryProjection;
+
+    let root = tempdir().expect("workspace");
+    fs::create_dir_all(root.path().join(".codewhale/state")).expect("mkdir");
+    let ledger = root.path().join(".codewhale/state/subagents.v1.json");
+    fs::write(&ledger, "LEDGER_SECRET").expect("write ledger");
+    fs::write(root.path().join("ordinary.txt"), "ordinary body").expect("write ordinary");
+
+    let mut context = ToolContext::new(root.path().to_path_buf())
+        .with_trust_mode(true)
+        .with_state_namespace("host-session");
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {})
+            .with_protected_subagent_transcripts(root.path().to_path_buf(), "host-session".into()),
+    );
+    let ordinary = ReadFileTool::execute_contract_read(json!({"path": "ordinary.txt"}), &context)
+        .await
+        .expect("ordinary read")
+        .into_result();
+    assert_eq!(ordinary.content, "ordinary body");
+    let err = ReadFileTool::execute_contract_read(
+        json!({"path": ".codewhale/state/subagents.v1.json"}),
+        &context,
+    )
+    .await
+    .expect_err("ledger must be refused in trust mode");
+    assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
+    assert!(err.to_string().contains("reserved for the host"), "{err}");
+}
+
+#[tokio::test]
+async fn read_file_refuses_default_engine_scope_without_a_history_projection() {
+    let root = tempdir().expect("workspace");
+    fs::create_dir_all(root.path().join(".codewhale/state")).expect("mkdir");
+    fs::write(
+        root.path().join(".codewhale/state/subagents.v1.json"),
+        "LEDGER_SECRET",
+    )
+    .expect("write ledger");
+    let mut context = ToolContext::new(root.path().to_path_buf());
+    context.protected_subagent_state = Some(std::sync::Arc::new(
+        crate::tools::subagent::ProtectedTranscripts::new(
+            root.path().to_path_buf(),
+            "host-session".to_string(),
+        ),
+    ));
+    let err = ReadFileTool::execute_contract_read(
+        json!({"path": ".codewhale/state/subagents.v1.json"}),
+        &context,
+    )
+    .await
+    .expect_err("default protected scope must refuse the ledger without a projection");
+    assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
+    assert!(err.to_string().contains("reserved for the host"), "{err}");
 }

@@ -200,6 +200,8 @@ impl ToolSpec for GitDiffTool {
             "diff".to_string(),
             "--no-color".to_string(),
             "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
             format!("--unified={unified}"),
         ];
         if cached {
@@ -388,6 +390,11 @@ pub(super) async fn guard_git_output_paths(
     let Some(transcripts) = context.protected_subagent_transcripts() else {
         return Ok(Vec::new());
     };
+    if !crate::dependencies::Git::available() {
+        return Err(ToolError::not_available(
+            "git is not installed or not in PATH",
+        ));
+    }
     let repo_root = repo_toplevel(working_dir).await.ok_or_else(|| {
         ToolError::execution_failed(
             "git diff/show could not be filtered: repository root is unavailable",
@@ -395,6 +402,13 @@ pub(super) async fn guard_git_output_paths(
     })?;
     let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(&repo_root);
     if transcripts.protects_with_resolved(&repo_root, &repo_canonical) {
+        return Err(transcript_permission_error());
+    }
+    // A repository rooted at or inside the state directory (e.g. a git
+    // top-level equal to `.codewhale/state`) admits single-file path scopes
+    // and tree-listing revisions whose pathspec exclusions git ignores; refuse
+    // the whole repository scope, mirroring the status/diff directory gate.
+    if transcripts.scoped_status_reveals_transcripts(&repo_root) {
         return Err(transcript_permission_error());
     }
     if let Some(rev) = rev {
@@ -463,9 +477,11 @@ enum RevColonPath<'a> {
 /// A revision may embed `@{...}` or `^{...}` groups whose contents can contain
 /// colons (e.g. `HEAD^{/fix:}:path` or a reflog date
 /// `HEAD@{2024-01-01T12:00:00}:path`), so the rev/path separator is the first
-/// colon at brace depth 0, not the first colon overall. Nested braces are
-/// tracked; quotes and backslash escapes before the separator, an unbalanced
-/// brace, or a stray closing brace fail closed as [`RevColonPath::Ambiguous`].
+/// colon at brace depth 0, not the first colon overall. Only `{` following
+/// `^`, `@`, or a completed group opens a group; quotes and stray `}` are
+/// ordinary ref characters (git does not unquote revs), and a backslash inside
+/// a group escapes the next character. An unclosed group fails closed as
+/// [`RevColonPath::Ambiguous`].
 fn rev_colon_path(rev: &str) -> RevColonPath<'_> {
     if let Some(rest) = rev.strip_prefix(':') {
         if rest.starts_with('/') {
@@ -478,19 +494,41 @@ fn rev_colon_path(rev: &str) -> RevColonPath<'_> {
         return RevColonPath::Path(rest);
     }
     let mut depth: usize = 0;
-    for (idx, ch) in rev.char_indices() {
+    let mut idx = 0;
+    while idx < rev.len() {
+        let Some(ch) = rev[idx..].chars().next() else {
+            break;
+        };
+        let next = idx + ch.len_utf8();
         match ch {
-            '{' => depth += 1,
-            '}' => {
-                if depth == 0 {
-                    return RevColonPath::Ambiguous;
+            '{' => {
+                if depth > 0 {
+                    depth += 1;
+                } else {
+                    let opens_group =
+                        matches!(rev[..idx].chars().next_back(), Some('^' | '@' | '}'));
+                    if opens_group {
+                        depth = 1;
+                    }
                 }
-                depth -= 1;
             }
-            '\\' | '"' | '\'' => return RevColonPath::Ambiguous,
-            ':' if depth == 0 => return RevColonPath::Path(&rev[idx + 1..]),
+            '}' => {
+                depth = depth.saturating_sub(1);
+            }
+            '\\' if depth > 0 => {
+                // A backslash inside a `^{...}`/`@{...}` group escapes the next
+                // character (e.g. `HEAD^{/fix\.bug}`); skip it so an escaped
+                // brace cannot close the group early.
+                if let Some(escaped) = rev[next..].chars().next() {
+                    idx = next + escaped.len_utf8();
+                    continue;
+                }
+                return RevColonPath::Ambiguous;
+            }
+            ':' if depth == 0 => return RevColonPath::Path(&rev[next..]),
             _ => {}
         }
+        idx = next;
     }
     if depth == 0 {
         RevColonPath::NoPath
@@ -564,6 +602,13 @@ pub(super) async fn run_git_command(
     cmd.env_remove("GIT_GLOB_PATHSPECS");
     cmd.env_remove("GIT_NOGLOB_PATHSPECS");
     cmd.env_remove("GIT_ICASE_PATHSPECS");
+    // Repository-selection env vars would make `rev-parse --show-toplevel`
+    // report a different worktree root than the pathspecs and porcelain rows
+    // are computed against, silently misaligning every protected-path prefix.
+    cmd.env_remove("GIT_DIR");
+    cmd.env_remove("GIT_WORK_TREE");
+    cmd.env_remove("GIT_COMMON_DIR");
+    cmd.env_remove("GIT_INDEX_FILE");
     // `Command::output()` runs the child with a null stdin; keep that
     // semantics so git never reads (or waits on) our own stdin.
     cmd.stdin(Stdio::null());
@@ -887,16 +932,36 @@ mod tests {
             RevColonPath::Ambiguous,
             "an unclosed brace group could hide the rev/path separator"
         );
-        assert_eq!(rev_colon_path("HEAD}"), RevColonPath::Ambiguous);
+        assert_eq!(
+            rev_colon_path("HEAD}"),
+            RevColonPath::NoPath,
+            "a stray closing brace is an ordinary ref character"
+        );
         assert_eq!(
             rev_colon_path("HEAD^{/fix\\}:.codewhale/state"),
             RevColonPath::Ambiguous,
-            "escapes are rejected conservatively"
+            "an escaped closing brace leaves the group unclosed"
+        );
+        assert_eq!(
+            rev_colon_path("HEAD^{/fix\\.bug}:.codewhale/state"),
+            RevColonPath::Path(".codewhale/state"),
+            "escaped characters inside a brace group do not close it early"
+        );
+        assert_eq!(rev_colon_path("HEAD^{/fix\\.bug}"), RevColonPath::NoPath);
+        assert_eq!(
+            rev_colon_path("a}b:src/lib.rs"),
+            RevColonPath::Path("src/lib.rs"),
+            "braces in ref names are ordinary characters"
         );
         assert_eq!(
             rev_colon_path("HEAD\"{/fix:}\".codewhale/state"),
-            RevColonPath::Ambiguous,
-            "quotes are rejected conservatively"
+            RevColonPath::Path("}\".codewhale/state"),
+            "quotes are ordinary rev characters; the first top-level colon splits"
+        );
+        assert_eq!(
+            rev_colon_path("HEAD\"a/b:src/lib.rs"),
+            RevColonPath::Path("src/lib.rs"),
+            "quoted ref names keep a usable rev/path separator"
         );
     }
 
