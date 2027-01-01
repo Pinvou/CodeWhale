@@ -269,6 +269,7 @@ impl AutomationTool {
         let cwds: Vec<PathBuf> = string_array(input, "cwds")?
             .into_iter()
             .map(PathBuf::from)
+            .map(|cwd| crate::utils::absolute_workspace_path(&cwd, &context.workspace))
             .collect();
         if context.protected_subagent_transcripts().is_some()
             && cwds
@@ -372,6 +373,7 @@ impl AutomationTool {
                 let cwds: Vec<PathBuf> = string_array(input, "cwds")?
                     .into_iter()
                     .map(PathBuf::from)
+                    .map(|cwd| crate::utils::absolute_workspace_path(&cwd, &context.workspace))
                     .collect();
                 if context.protected_subagent_transcripts().is_some()
                     && cwds.iter().any(|cwd| {

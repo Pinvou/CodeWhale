@@ -892,3 +892,35 @@ fn with_default_protected_state_refuses_standalone_context_reads() {
         "standalone shell manager must receive the protected paths: {mask:?}"
     );
 }
+
+#[test]
+fn with_default_protected_state_extends_existing_shell_masks() {
+    let fixture = tempdir().expect("tempdir");
+    let workspace = fixture.path().to_path_buf();
+    let manager = crate::tools::shell::new_shared_shell_manager(workspace.clone());
+    let preexisting = fixture.path().join("host-secret");
+    std::fs::write(&preexisting, "secret").expect("write host secret");
+    manager
+        .lock()
+        .expect("shell manager lock")
+        .set_denied_read_subpaths(vec![preexisting.clone()]);
+    let context = ToolContext::new(workspace.clone())
+        .with_shell_manager(manager)
+        .with_default_protected_state();
+    let mask = context
+        .shell_manager
+        .lock()
+        .expect("shell manager lock")
+        .denied_read_subpaths_for_test()
+        .to_vec();
+    assert!(
+        mask.contains(&preexisting),
+        "pre-existing host shell masks must be preserved: {mask:?}"
+    );
+    let ledger = workspace.join(".codewhale/state/subagents.v1.json");
+    let ledger_canonical = crate::sandbox::read_guard::canonicalize_for_check(&ledger);
+    assert!(
+        mask.contains(&ledger) || mask.contains(&ledger_canonical),
+        "protected state paths must be appended: {mask:?}"
+    );
+}

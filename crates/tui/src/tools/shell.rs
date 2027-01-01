@@ -77,6 +77,10 @@ const READONLY_ENV_MARKER: &str = "CODEWHALE_INTERNAL_READONLY_ARGV";
 struct ReadonlyShellScope<'a> {
     roots: &'a [PathBuf],
     archive: Option<&'a ReadDenylist>,
+    /// Engine-default protected scope on platforms without an OS read mask:
+    /// use a targeted operand/token check instead of the strict host-projection
+    /// allowlist gate so ordinary read-only commands still run.
+    default_archive: Option<&'a ReadDenylist>,
 }
 
 #[cfg(unix)]
@@ -2745,6 +2749,11 @@ impl ShellManager {
         self.sandbox_manager.set_denied_read_subpaths(paths);
     }
 
+    /// Extend, rather than replace, the sandbox read deny-list.
+    pub fn extend_denied_read_subpaths(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.sandbox_manager.extend_denied_read_subpaths(paths);
+    }
+
     /// Test-only view of the shell sandbox's resolved read deny-list.
     #[cfg(test)]
     pub(crate) fn denied_read_subpaths_for_test(&self) -> &[std::path::PathBuf] {
@@ -3039,13 +3048,20 @@ impl ShellManager {
         };
         let spec = spec.with_policy(policy).with_env(extra_env);
         let exec_env = self.sandbox_manager.prepare(&spec);
-        if let Some(scope) = readonly_scope
-            && let Some(archive) = scope.archive
-            && !self
-                .sandbox_manager
-                .protects_read_directories(&exec_env, &archive.subtree_paths())
-        {
-            enforce_readonly_archive_operands(literal_program.as_deref(), &spec, archive)?;
+        if let Some(scope) = readonly_scope {
+            if let Some(archive) = scope.archive
+                && !self
+                    .sandbox_manager
+                    .protects_read_directories(&exec_env, &archive.subtree_paths())
+            {
+                enforce_readonly_archive_operands(literal_program.as_deref(), &spec, archive)?;
+            } else if let Some(archive) = scope.default_archive
+                && !self
+                    .sandbox_manager
+                    .protects_read_directories(&exec_env, &archive.subtree_paths())
+            {
+                enforce_readonly_default_archive_operands(&spec, archive)?;
+            }
         }
 
         if background {
@@ -7641,72 +7657,96 @@ fn readonly_git_dir_for(
     }
 }
 
-/// For model-facing Git tools: discover the armed repository content-filter
-/// drivers at `working_dir` so `run_git_command` can pin their conversion
-/// helpers inert before spawning git. Mirrors the read-only shell lane's
-/// discovery without needing the shell's root set; a miss here would let a
-/// repo-local `.gitattributes` + `filter.<name>.clean` execute in the host
-/// process outside every path guard.
+/// For model-facing Git tools: discover every repository a git read can reach
+/// — the repository at or above `working_dir` plus every index gitlink — and
+/// return the armed content-filter drivers so `run_git_command` can pin their
+/// conversion helpers inert before spawning git.
+///
+/// This deliberately reuses the same hardened discovery the read-only shell
+/// lane uses (`readonly_git_dir_for`, `readonly_dir_is_git_repository`,
+/// `readonly_git_config_filter_names`, `readonly_gitlink_paths`) instead of
+/// walking `.git` with `symlink_metadata` and `is_dir`/`is_file`: git follows
+/// symlinked `.git` entries and walks past invalid `.git` directories, and
+/// forks into submodules, so any weaker duplicate misses repositories whose
+/// filters then execute in the host process outside every path guard.
 pub(crate) fn repository_filter_pin_tuples(
     working_dir: &std::path::Path,
 ) -> Result<Vec<(String, bool, bool, bool)>, String> {
-    let mut dir = working_dir.to_path_buf();
-    loop {
-        let candidate = dir.join(".git");
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(metadata) if metadata.is_dir() => {
-                let pins = readonly_git_config_filter_names(&candidate, &dir)?;
-                return Ok(pins
-                    .into_iter()
-                    .map(|pin| (pin.name, pin.clean, pin.smudge, pin.process))
-                    .collect());
-            }
-            Ok(metadata) if metadata.is_file() => {
-                let Some(bytes) =
-                    read_bounded_regular_file(&candidate, READONLY_GIT_META_SCAN_CAP)?
-                else {
-                    return Err(format!(
-                        "the .git link at {} vanished before it could be read",
-                        candidate.display()
-                    ));
-                };
-                let text = std::str::from_utf8(&bytes).map_err(|_| {
-                    format!(
-                        "the .git link at {} holds bytes this lane does not decode",
-                        candidate.display()
-                    )
-                })?;
-                let stripped = text.trim_end_matches(['\n', '\r']);
-                let Some(target) = stripped.strip_prefix("gitdir: ") else {
-                    return Err(format!(
-                        "the .git link at {} is not a spelling git accepts",
-                        candidate.display()
-                    ));
-                };
-                if target.is_empty() {
-                    return Err("the .git link names an empty gitdir".to_string());
-                }
-                let gitdir = if std::path::Path::new(target).is_absolute() {
-                    PathBuf::from(target)
-                } else {
-                    dir.join(target)
-                };
-                let pins = readonly_git_config_filter_names(&gitdir, &dir)?;
-                return Ok(pins
-                    .into_iter()
-                    .map(|pin| (pin.name, pin.clean, pin.smudge, pin.process))
-                    .collect());
-            }
-            _ => {}
-        }
-        let Some(parent) = dir.parent() else {
-            return Ok(Vec::new());
-        };
-        if parent == dir {
-            return Ok(Vec::new());
-        }
-        dir = parent.to_path_buf();
+    let root = working_dir
+        .canonicalize()
+        .unwrap_or_else(|_| working_dir.to_path_buf());
+    let roots = [root];
+    let env_path = std::env::var_os("PATH");
+    let mut pins = Vec::new();
+    let mut scanned = std::collections::HashSet::new();
+    let mut repos_remaining = MAX_READONLY_GIT_REPOS_SCANNED;
+    let deadline = std::time::Instant::now() + MAX_READONLY_DISCOVERY_WALL_CLOCK;
+    scan_model_git_repository_at(
+        working_dir,
+        &roots,
+        &mut pins,
+        &mut scanned,
+        &mut repos_remaining,
+        env_path.as_deref(),
+        deadline,
+    )?;
+    if pins.len() > MAX_READONLY_GIT_FILTER_PINS {
+        return Err(format!(
+            "the repository reaches more than {MAX_READONLY_GIT_FILTER_PINS} content filters, more than this runner can pin inert"
+        ));
     }
+    Ok(pins
+        .into_iter()
+        .map(|pin| (pin.name, pin.clean, pin.smudge, pin.process))
+        .collect())
+}
+
+fn scan_model_git_repository_at(
+    cwd: &std::path::Path,
+    roots: &[PathBuf],
+    pins: &mut Vec<ReadonlyGitFilterPin>,
+    scanned: &mut std::collections::HashSet<PathBuf>,
+    repos_remaining: &mut usize,
+    env_path: Option<&std::ffi::OsStr>,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let Some((gitdir, worktree_dir)) = readonly_git_dir_for(cwd, roots)? else {
+        return Ok(());
+    };
+    let key = gitdir.canonicalize().unwrap_or_else(|_| gitdir.clone());
+    if !scanned.insert(key) {
+        return Ok(());
+    }
+    if *repos_remaining == 0 {
+        return Err(
+            "the repository tree reaches more repositories than this runner can scan".to_string(),
+        );
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err("repository filter discovery exceeded its wall-clock budget".to_string());
+    }
+    *repos_remaining -= 1;
+    for name in readonly_git_config_filter_names(&gitdir, &worktree_dir)? {
+        if let Some(pinned) = pins.iter_mut().find(|pinned| pinned.name == name.name) {
+            pinned.clean |= name.clean;
+            pinned.smudge |= name.smudge;
+            pinned.process |= name.process;
+        } else {
+            pins.push(name);
+        }
+    }
+    for gitlink in readonly_gitlink_paths(&worktree_dir, roots, env_path)? {
+        scan_model_git_repository_at(
+            &worktree_dir.join(std::path::Path::new(&gitlink)),
+            roots,
+            pins,
+            scanned,
+            repos_remaining,
+            env_path,
+            deadline,
+        )?;
+    }
+    Ok(())
 }
 
 /// Filter declarations armed by one git directory's config files: its own
@@ -9669,6 +9709,53 @@ fn enforce_readonly_archive_operands(
     Ok(())
 }
 
+/// Targeted archive check for the engine-default read-only scope on platforms
+/// without an OS mask. Unlike the host-projection allowlist gate, this leaves
+/// ordinary read-only commands alone and refuses only commands/operands/cwds
+/// that name a protected archive/ledger/staging path.
+fn enforce_readonly_default_archive_operands(
+    spec: &CommandSpec,
+    archive: &ReadDenylist,
+) -> Result<()> {
+    let denied = || {
+        anyhow!(
+            "Read-only shell cannot read the private sub-agent state without a filesystem sandbox. Use read or search tools."
+        )
+    };
+    if archive.check(&spec.cwd).is_err() {
+        return Err(denied());
+    }
+    let mut strings: Vec<String> = spec.args.clone();
+    if let Some(command) = spec.requested_command.as_deref() {
+        strings.push(command.to_string());
+    }
+    for token in strings.iter().flat_map(|text| {
+        text.split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '"' | '\'')
+        })
+    }) {
+        let token = token.trim_matches(['\'', '"']);
+        if token.is_empty() || token.starts_with('-') {
+            continue;
+        }
+        if archive.check(&spec.cwd.join(token)).is_err() {
+            return Err(denied());
+        }
+    }
+    if let Some(command) = spec.requested_command.as_deref() {
+        for leaf in [
+            "subagent-transcripts",
+            "subagents.v1.json",
+            "subagent-state-staging",
+        ] {
+            if command.contains(leaf) {
+                return Err(denied());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn readonly_sanitized_path_from(
     roots: &[PathBuf],
     path: &std::ffi::OsStr,
@@ -9856,16 +9943,13 @@ async fn execute_foreground_via_background(
     let readonly_roots = direct_argv.then(|| {
         codewhale_core::normalize_workspace_roots(&context.workspace, &context.workspace_roots)
     });
+    let protected_scope = context.protected_subagent_transcripts();
     let readonly_scope = readonly_roots.as_deref().map(|roots| ReadonlyShellScope {
         roots,
-        // The read-only operand gate is for host-projected transcript scopes
-        // on hosts without an OS read mask. An engine-default scope must not
-        // arm it: on default Linux/Windows (no Seatbelt/bwrap) it would reject
-        // every command outside the tiny known-safe argv set (`git status`,
-        // `rg`, pipelines) even when the command never touches the archive.
-        // Default-on protection still applies to tools, git, prompts, and
-        // OS-masked shells; unsandboxed shells remain the disclosed platform
-        // limitation.
+        // Host-projected scopes keep the strict operand allowlist gate; an
+        // engine-default scope uses the targeted archive check below so
+        // ordinary `git status`/`ls | head` commands remain usable on default
+        // Linux/Windows while direct protected-state reads are refused.
         archive: context
             .model_history_projection
             .as_ref()
@@ -9878,6 +9962,17 @@ async fn execute_foreground_via_background(
                     || roots.iter().any(|root| denylist.intersects_subtree(root)))
                 .then_some(denylist)
             }),
+        default_archive: context
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.as_ref())
+            .is_none()
+            .then(|| {
+                protected_scope
+                    .as_deref()
+                    .map(|scope| scope.read_denylist())
+            })
+            .flatten(),
     });
     let spawned = {
         let mut manager = context

@@ -60,7 +60,7 @@ impl ToolSpec for GitTool {
     }
 
     fn description(&self) -> &'static str {
-        "Inspect repository state and history with status, diff, log, show, or blame. No action mutates the repository, but actions run `git`, which may execute repository-configured helpers (textconv/diff drivers); read-only shell sessions therefore refuse this tool."
+        "Inspect repository state and history with status, diff, log, show, or blame. No action mutates the repository; repository helpers are pinned inert and external diff/textconv are disabled."
     }
 
     fn input_schema(&self) -> Value {
@@ -422,12 +422,6 @@ mod tests {
             "HEAD:.codewhale/state/subagent-transcripts",
             "HEAD:.codewhale/state",
             "HEAD:./.codewhale/state",
-            // Colon-bearing brace groups before the rev/path separator must
-            // not hide the protected path side from the guard.
-            "HEAD^{/fix:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
-            "HEAD@{2024-01-01T12:00:00}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
-            "HEAD^{/fix:}:.codewhale/state",
-            "HEAD@{2024-01-01T12:00:00}:.codewhale/state",
         ] {
             let err = git
                 .execute(json!({"action": "show", "rev": rev}), &context)
@@ -435,6 +429,31 @@ mod tests {
                 .expect_err("protected rev:path must be refused");
             assert!(
                 err.to_string().contains("reserved for the host"),
+                "rev {rev}: {err}"
+            );
+        }
+
+        // Brace/reflog rev syntax can split differently in git than in a
+        // small in-process parser, so it is refused before git runs.
+        for rev in [
+            "HEAD^{/fix:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD@{2024-01-01T12:00:00}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD^{/fix:}:.codewhale/state",
+            "HEAD@{2024-01-01T12:00:00}:.codewhale/state",
+            // The round-8 bypass payloads: parser saw a non-protected suffix
+            // while git saw `.codewhale/state/...` as the path.
+            "HEAD^{/}[{]:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD^{/}[{]:}:.codewhale/state/subagent-transcripts",
+            "HEAD^{/}\\{:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD^{/}a{:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+        ] {
+            let err = git
+                .execute(json!({"action": "show", "rev": rev}), &context)
+                .await
+                .expect_err("ambiguous rev syntax must be refused");
+            assert!(
+                err.to_string().contains("ambiguous")
+                    || err.to_string().contains("reserved for the host"),
                 "rev {rev}: {err}"
             );
         }
@@ -1212,7 +1231,12 @@ mod tests {
         .to_string();
         let context = protected_context(root);
         let git = GitTool::new("Git");
-        for rev in [blob, tree] {
+        for rev in [
+            blob.clone(),
+            tree.clone(),
+            format!("{tree}:subagent-transcripts/aaa111.jsonl"),
+            format!("{tree}:"),
+        ] {
             let err = git
                 .execute(json!({"action": "show", "rev": rev}), &context)
                 .await
@@ -1226,5 +1250,169 @@ mod tests {
                 "refusal leaked content: {err}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_runner_refuses_symlinked_dot_git_and_pins_invalid_dot_git_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path().join("workspace");
+        fs::create_dir_all(&root).expect("mkdir workspace");
+        run_git_ok(&root, &["init", "-q"]);
+        run_git_ok(&root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(&root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(&root, &["config", "user.name", "Test User"]);
+        let marker = tmp.path().join("symlinked-git-filter-ran");
+        let filter = tmp.path().join("filter.sh");
+        fs::write(
+            &filter,
+            format!("#!/bin/sh\necho fired > {}\ncat\n", marker.display()),
+        )
+        .expect("write filter");
+        fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).expect("chmod filter");
+        fs::write(root.join(".gitattributes"), "*.txt filter=leak\n").expect("attrs");
+        fs::write(root.join("notes.txt"), "one\n").expect("notes");
+        run_git_ok(&root, &["add", "."]);
+        run_git_ok(&root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(&root, &["config", "filter.leak.clean", "./filter.sh"]);
+
+        // `.git` symlinked to an external gitdir: the hardened discovery must
+        // fail closed before git can run the repository's clean filter.
+        let real_gitdir = tmp.path().join("real-gitdir");
+        fs::rename(root.join(".git"), &real_gitdir).expect("move gitdir");
+        std::os::unix::fs::symlink(&real_gitdir, root.join(".git")).expect("symlink .git");
+        fs::write(root.join("notes.txt"), "two\n").expect("modify notes");
+        let context = protected_context(&root);
+        let git = GitTool::new("Git");
+        let result = git.execute(json!({"action": "status"}), &context).await;
+        assert!(
+            !marker.exists(),
+            "repo filter executed through symlinked .git: {result:?}"
+        );
+        assert!(
+            result.is_err(),
+            "symlinked .git outside the workspace must fail closed: {result:?}"
+        );
+
+        // An invalid nested `.git` directory makes git fall back to the outer
+        // repository; discovery must do the same and pin the outer filters.
+        let marker2 = tmp.path().join("invalid-git-filter-ran");
+        fs::remove_file(root.join(".git")).expect("remove symlink");
+        fs::remove_dir_all(&real_gitdir).expect("remove external gitdir");
+        fs::remove_file(root.join("notes.txt")).expect("remove notes");
+        run_git_ok(&root, &["init", "-q"]);
+        run_git_ok(&root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(&root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(&root, &["config", "user.name", "Test User"]);
+        let filter2 = tmp.path().join("filter2.sh");
+        fs::write(
+            &filter2,
+            format!("#!/bin/sh\necho fired > {}\ncat\n", marker2.display()),
+        )
+        .expect("write filter2");
+        fs::set_permissions(&filter2, fs::Permissions::from_mode(0o755)).expect("chmod filter2");
+        fs::write(root.join(".gitattributes"), "*.txt filter=leak\n").expect("attrs");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::write(sub.join("a.txt"), "one\n").expect("write sub file");
+        run_git_ok(&root, &["add", "."]);
+        run_git_ok(&root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(
+            &root,
+            &[
+                "config",
+                "filter.leak.clean",
+                &filter2.display().to_string(),
+            ],
+        );
+        fs::create_dir_all(sub.join(".git")).expect("invalid nested .git");
+        fs::write(sub.join("a.txt"), "two\n").expect("modify sub file");
+        let sub_context = protected_context(&root);
+        let status = git
+            .execute(json!({"action": "diff", "path": "sub/a.txt"}), &sub_context)
+            .await;
+        assert!(
+            !marker2.exists(),
+            "outer repo filter executed through invalid nested .git: {status:?}"
+        );
+        let status = status.expect("invalid nested .git must fall back to outer repo and run");
+        assert!(status.success, "{}", status.content);
+        assert!(status.content.contains("two"), "{}", status.content);
+    }
+
+    #[tokio::test]
+    async fn protected_rename_destination_is_excluded_from_show_and_diff() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(archive.join("a.jsonl"), "RENAME_OUT_SECRET\n").expect("write");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        run_git_ok(
+            root,
+            &[
+                "mv",
+                ".codewhale/state/subagent-transcripts/a.jsonl",
+                "published.txt",
+            ],
+        );
+        run_git_ok(root, &["commit", "-q", "-m", "publish"]);
+
+        let context = protected_context(root);
+        let git = GitTool::new("Git");
+        let shown = git
+            .execute(json!({"action": "show", "rev": "HEAD"}), &context)
+            .await
+            .expect("show executes");
+        assert!(shown.success, "{}", shown.content);
+        assert!(
+            !shown.content.contains("RENAME_OUT_SECRET"),
+            "show leaked renamed transcript content: {}",
+            shown.content
+        );
+        assert!(
+            !shown.content.contains("published.txt"),
+            "show exposed renamed destination: {}",
+            shown.content
+        );
+
+        // Staged rename in the index is also excluded from diff output.
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(archive.join("b.jsonl"), "STAGED_RENAME_SECRET\n").expect("write b");
+        run_git_ok(
+            root,
+            &["add", ".codewhale/state/subagent-transcripts/b.jsonl"],
+        );
+        run_git_ok(root, &["commit", "-q", "-m", "second source"]);
+        run_git_ok(
+            root,
+            &[
+                "mv",
+                ".codewhale/state/subagent-transcripts/b.jsonl",
+                "staged-published.txt",
+            ],
+        );
+        let diff = git
+            .execute(json!({"action": "diff", "cached": true}), &context)
+            .await
+            .expect("diff executes");
+        assert!(diff.success, "{}", diff.content);
+        assert!(
+            !diff.content.contains("STAGED_RENAME_SECRET"),
+            "diff leaked renamed transcript content: {}",
+            diff.content
+        );
     }
 }

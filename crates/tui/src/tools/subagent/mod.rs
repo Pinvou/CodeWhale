@@ -4808,7 +4808,13 @@ impl SubAgentManager {
     pub(crate) fn rebase_session_roots(&mut self, workspace: PathBuf, state_root: PathBuf) {
         let workspace = normalize_subagent_workspace(&workspace);
         let state_root = normalize_subagent_workspace(&state_root);
-        if self.workspace == workspace && self.state_root == state_root {
+        // `new_with_state_root` may have stored a caller-supplied non-canonical
+        // spelling (macOS `/var`, Windows `\\?\`, symlinked workspace). Compare
+        // normalized forms before taking the clear-and-reload branch so a
+        // no-op logical sync does not drop the live fleet and coordination lock.
+        if normalize_subagent_workspace(&self.workspace) == workspace
+            && normalize_subagent_workspace(&self.state_root) == state_root
+        {
             return;
         }
         self.workspace = workspace;
@@ -9592,10 +9598,15 @@ impl ProtectedTranscripts {
         // All protected leaves are added unconditionally (including absent
         // legacy paths); the OS sandbox wrappers skip nonexistent mounts, and
         // an in-process rule must not miss a legacy path created after
-        // construction. Rules are literal-only so a workspace-controlled leaf
-        // symlink cannot expand the deny set to its (arbitrary) target.
+        // construction. `protected_spellings` contains only literal spellings
+        // plus canonical targets that stayed inside the frozen state directory
+        // (`safe_canonical`), so a workspace-controlled leaf symlink pointing
+        // outside the state directory cannot widen the deny set to its
+        // arbitrary target, while a symlinked state directory's safe canonical
+        // target still protects in-process reads just as base `ReadDenylist::build`
+        // did.
         let raw_paths =
-            crate::sandbox::read_guard::ReadDenylist::build_literal_subtrees(&protected_literals);
+            crate::sandbox::read_guard::ReadDenylist::build_literal_subtrees(&protected_spellings);
         Self {
             state_root,
             state_directory_literal,
@@ -9607,6 +9618,14 @@ impl ProtectedTranscripts {
             owner_session_id,
             raw_paths,
         }
+    }
+
+    pub(crate) fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    pub(crate) fn state_root_matches(&self, root: &Path) -> bool {
+        normalize_subagent_workspace(root) == self.state_root
     }
 
     fn archive_literal(&self) -> PathBuf {
@@ -9651,7 +9670,10 @@ impl ProtectedTranscripts {
     /// pre-existing directories are never re-permissioned. Newly created
     /// directories are private (`0700`) on Unix.
     pub(crate) fn ensure_archive_directory(&self) -> std::io::Result<()> {
-        self.ensure_private_directory(&self.archive_literal(), true)
+        // Refuse a pre-existing symlink leaf just like the writer does: the
+        // transcript writer must never follow a workspace-planted archive
+        // symlink into an unprotected directory.
+        self.ensure_private_directory(&self.archive_literal(), false)
     }
 
     fn ensure_private_directory(
@@ -10359,6 +10381,12 @@ fn checked_subagent_state_path(state_root: &Path, path: &Path) -> Result<PathBuf
     let file_name = absolute
         .file_name()
         .ok_or_else(|| anyhow!("sub-agent state path must include a file name"))?;
+    // Reject lexical symlink components BEFORE canonicalizing the parent:
+    // canonicalizing first resolves an archive/state-dir symlink away, so
+    // `reject_root_relative_symlinks` would inspect the target path and miss
+    // the redirect entirely (a workspace-planted `subagent-transcripts ->
+    // ../../data` symlink would write raw transcripts into `data/`).
+    reject_root_relative_symlinks(&state_root, &absolute)?;
     let parent = absolute
         .parent()
         .ok_or_else(|| anyhow!("sub-agent state path must include a parent directory"))?;

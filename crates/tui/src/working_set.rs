@@ -58,6 +58,9 @@ impl SearchContext<'_> {
     }
 
     fn remember(&mut self, path: PathBuf) -> bool {
+        if crate::utils::is_state_transcript_path(&path) {
+            return false;
+        }
         self.seen.insert(path)
     }
 
@@ -513,7 +516,10 @@ impl Workspace {
             }
             visited = visited.saturating_add(1);
             let path = entry.path();
-            if path == dir || path_is_excluded_from_discovery(&self.root, path) {
+            if path == dir
+                || path_is_excluded_from_discovery(&self.root, path)
+                || crate::utils::is_state_transcript_path(path)
+            {
                 continue;
             }
             let Some(file_type) = entry.file_type() else {
@@ -842,7 +848,8 @@ fn local_reference_paths_with_cancel(
     let _ = builder.add_custom_ignore_filename(".deepseekignore");
     let root_for_filter = root.to_path_buf();
     builder.filter_entry(move |entry| {
-        !should_skip_unignored_discovery_entry(&root_for_filter, entry.path())
+        !crate::utils::is_state_transcript_path(entry.path())
+            && !should_skip_unignored_discovery_entry(&root_for_filter, entry.path())
     });
 
     for entry in builder.build().flatten() {
@@ -850,7 +857,7 @@ fn local_reference_paths_with_cancel(
             break;
         }
         let path = entry.path();
-        if path == root {
+        if path == root || crate::utils::is_state_transcript_path(path) {
             continue;
         }
         if entry

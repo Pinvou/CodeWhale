@@ -628,14 +628,18 @@ async fn gather_diff_evidence(
     staged: bool,
     base: Option<&str>,
 ) -> Result<Vec<EvidenceBlock>, ToolError> {
-    let base = base.filter(|b| !b.trim().is_empty());
+    let base = base.map(str::trim).filter(|b| !b.is_empty());
+    let base_commit = match base {
+        Some(base) => resolve_verify_base(context, base).await?,
+        None => None,
+    };
     let mut blocks = Vec::new();
 
     if staged {
         // Staged scope: the index (optionally vs an explicit base).
         let mut args: Vec<String> = vec!["--cached".to_string()];
-        if let Some(base) = base {
-            args.push(base.to_string());
+        if let Some(base_commit) = base_commit {
+            args.push(base_commit);
         }
         if let Some(diff) = run_git_diff(context, &args).await? {
             blocks.push(EvidenceBlock {
@@ -647,11 +651,15 @@ async fn gather_diff_evidence(
     }
 
     // Working-tree scope.
-    if let Some(base) = base {
+    if let Some(base_commit) = base_commit {
         // Committed changes on this branch since the merge-base with `base`.
-        if let Some(diff) = run_git_diff(context, &[format!("{base}...HEAD")]).await? {
+        if let Some(diff) = run_git_diff(context, &[format!("{base_commit}...HEAD")]).await? {
             blocks.push(EvidenceBlock {
-                label: format!("committed changes since {base} (git diff {base}...HEAD)"),
+                label: format!(
+                    "committed changes since {} (git diff {}...HEAD)",
+                    base.unwrap_or_default(),
+                    base_commit
+                ),
                 body: diff,
             });
         }
@@ -670,6 +678,49 @@ async fn gather_diff_evidence(
         });
     }
     Ok(blocks)
+}
+
+/// Resolve a user-supplied base ref to an actual commit id before placing it
+/// in `git diff` argv. This mirrors `review::resolve_diff_target`: option-shaped
+/// input is rejected by `--end-of-options`, and downstream diff args only ever
+/// carry the all-hex resolved commit, so `--output=...`, `--textconv`, or
+/// `--ext-diff` cannot be smuggled through `base`.
+async fn resolve_verify_base(
+    context: &ToolContext,
+    base: &str,
+) -> Result<Option<String>, ToolError> {
+    if !crate::dependencies::Git::available() {
+        return Ok(None);
+    }
+    if base.trim().is_empty() {
+        return Ok(None);
+    }
+    let workspace = context.workspace.as_path();
+    let revision = format!("{base}^{{commit}}");
+    let output = super::git::run_git_command(
+        workspace,
+        &[
+            "rev-parse".to_string(),
+            "--verify".to_string(),
+            "--end-of-options".to_string(),
+            revision,
+        ],
+    )
+    .await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ToolError::invalid_input(format!(
+            "Invalid git base ref '{base}': {}",
+            stderr.trim()
+        )));
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ToolError::execution_failed(format!(
+            "git resolved base ref '{base}' to an invalid commit id"
+        )));
+    }
+    Ok(Some(commit))
 }
 
 /// Run `git diff <args>` in `workspace`. Returns `Ok(None)` for an empty diff or
@@ -1260,5 +1311,63 @@ mod tests {
         assert!(joined.contains("ordinary v2"), "{joined}");
         assert!(!joined.contains("VERIFY_TRANSCRIPT_SECRET"), "{joined}");
         assert!(!joined.contains("subagent-transcripts"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn verify_rejects_option_shaped_base_before_constructing_diff_args() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().expect("temp git repository");
+        let git = |args: &[&str]| {
+            let output = crate::dependencies::Git::command()
+                .expect("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Codewhale Test"]);
+        git(&["config", "user.email", "codewhale-test@example.invalid"]);
+        std::fs::write(repo.path().join("ordinary.txt"), "one\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let context = ToolContext::new(repo.path().to_path_buf());
+        let out_path = repo.path().join("verify-base-out.patch");
+        let ext_marker = repo.path().join("verify-ext-diff-ran");
+        git(&[
+            "config",
+            "diff.external",
+            &format!("sh -c 'echo ran > {}; cat'", ext_marker.display()),
+        ]);
+        for (staged, base) in [
+            (true, format!("--output={}", out_path.display())),
+            (false, format!("--output={}", out_path.display())),
+            (true, "--ext-diff".to_string()),
+            (false, "--ext-diff".to_string()),
+            (true, "--textconv".to_string()),
+            (false, "--textconv".to_string()),
+        ] {
+            let err = match gather_diff_evidence(&context, staged, Some(&base)).await {
+                Ok(_) => panic!("option-shaped base must be rejected: {base}"),
+                Err(err) => err,
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Invalid git base ref") || msg.contains("base ref"),
+                "unexpected error for {base}: {msg}"
+            );
+            assert!(
+                !out_path.exists(),
+                "option-shaped base wrote a file: {base}"
+            );
+            assert!(
+                !ext_marker.exists(),
+                "option-shaped base executed diff.external: {base}"
+            );
+        }
     }
 }

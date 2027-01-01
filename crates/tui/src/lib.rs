@@ -12217,6 +12217,7 @@ async fn build_direct_workflow_tool(
     .with_plugin_registry(std::sync::Arc::clone(&plugin_registry))
     .with_shell_policy(shell_policy)
     .with_trusted_external_paths(trusted.paths().to_vec())
+    .with_default_protected_state()
     .with_elevated_sandbox_policy(crate::core::authority::sandbox_policy_for_turn(
         mode,
         if yolo {
@@ -12229,6 +12230,9 @@ async fn build_direct_workflow_tool(
         &[],
         crate::core::authority::SandboxNetworkAccess::from_config(config.sandbox_network_access),
     ));
+    // Match Engine::new: standalone workflow children consult the configured
+    // process read deny-list, not only the built-in fallback.
+    crate::sandbox::read_guard::set_active(config.read_denylist());
     let network_policy = config.network.clone().map(|network| {
         crate::network_policy::NetworkPolicyDecider::with_default_audit(network.into_runtime())
     });
@@ -14955,6 +14959,18 @@ mod terminal_mode_tests {
         assert!(
             Arc::ptr_eq(&wired, &context.execution.shell_manager),
             "the bound source is the workflow context's own shell manager — where its children's jobs live"
+        );
+        assert!(
+            context.protected_subagent_transcripts().is_some(),
+            "the standalone workflow runtime must install default protected sub-agent state"
+        );
+        let ledger = workspace.path().join(".codewhale/state/subagents.v1.json");
+        let err = context
+            .resolve_path(ledger.to_str().expect("utf8"))
+            .expect_err("direct workflow context must refuse the protected ledger");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "unexpected refusal: {err}"
         );
     }
 

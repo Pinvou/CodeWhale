@@ -129,26 +129,35 @@ pub fn is_state_transcript_path(path: &Path) -> bool {
     crate::tools::subagent::is_protected_subagent_state_path(path)
 }
 
-/// Read a workspace-local prompt artifact (`.codewhale/handoff.md`,
-/// `.codewhale/anchors.md`) without following symlinks into protected state or
-/// outside the workspace. Used by system-prompt/compaction readers that run in
-/// the host process outside the tool boundary.
+/// Resolve a model-supplied workspace path (task/automation/send_later) to an
+/// absolute canonical path relative to the active session workspace. The raw
+/// input must never be persisted: downstream engines resolve a relative
+/// workspace against the process cwd, which can be an ancestor of the session
+/// workspace and would turn `"."` into an ancestor-workspace bypass.
+pub(crate) fn absolute_workspace_path(candidate: &Path, workspace: &Path) -> PathBuf {
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace.join(candidate)
+    };
+    crate::sandbox::read_guard::canonicalize_for_check(&absolute)
+}
+
 /// True when `candidate` resolves to a strict ancestor of `workspace`.
 /// Approving a durable-task/automation workspace at an ancestor would give the
 /// child a workspace boundary that contains the parent's protected sub-agent
 /// state (whose dynamic scope only covers the child's own root).
 pub(crate) fn workspace_is_strict_ancestor(candidate: &Path, workspace: &Path) -> bool {
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace.join(candidate)
-    };
-    let candidate = crate::sandbox::read_guard::canonicalize_for_check(&candidate);
+    let candidate = absolute_workspace_path(candidate, workspace);
     let workspace = crate::sandbox::read_guard::canonicalize_for_check(workspace);
     candidate != workspace
         && crate::sandbox::read_guard::path_is_within_for_check(&workspace, &candidate)
 }
 
+/// Read a workspace-local prompt artifact (`.codewhale/handoff.md`,
+/// `.codewhale/anchors.md`) without following symlinks into protected state or
+/// outside the workspace. Used by system-prompt/compaction readers that run in
+/// the host process outside the tool boundary.
 pub(crate) fn read_workspace_prompt_file(workspace: &Path, relative: &str) -> Option<String> {
     let workspace_canon = workspace.canonicalize().ok()?;
     let path = workspace.join(relative);
@@ -2050,6 +2059,27 @@ mod state_transcript_path_tests {
         assert!(super::is_state_transcript_path(Path::new(
             "/ws/.CodeWhale/STATE/SubAgents.v1.JSON"
         )));
+    }
+
+    #[test]
+    fn absolute_workspace_path_resolves_relative_against_session_workspace() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("repo/sub");
+        std::fs::create_dir_all(&workspace).expect("mkdir");
+        let workspace_canonical = workspace.canonicalize().expect("canon");
+        assert_eq!(
+            super::absolute_workspace_path(Path::new("."), &workspace),
+            workspace_canonical,
+            "`.` must become the session workspace, not the process cwd"
+        );
+        assert_eq!(
+            super::absolute_workspace_path(Path::new("child"), &workspace),
+            workspace_canonical.join("child")
+        );
+        assert!(!super::workspace_is_strict_ancestor(
+            Path::new("."),
+            &workspace
+        ));
     }
 
     #[test]

@@ -570,6 +570,12 @@ impl SandboxManager {
     /// matches the kernel-resolved path, so a rule written against
     /// `/var/...` alone never fires for the real `/private/var/...` file —
     /// the deny must name both spellings to actually deny.
+    pub fn extend_denied_read_subpaths(&mut self, paths: Vec<PathBuf>) {
+        let mut merged = self.denied_read_subpaths.clone();
+        merged.extend(paths);
+        self.set_denied_read_subpaths(merged);
+    }
+
     pub fn set_denied_read_subpaths(&mut self, paths: Vec<PathBuf>) {
         let mut resolved: Vec<PathBuf> = Vec::with_capacity(paths.len());
         for path in paths.into_iter().map(expand_home_prefix) {

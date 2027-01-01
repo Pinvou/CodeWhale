@@ -1368,12 +1368,20 @@ fn trim_unquoted_mention(raw: &str) -> &str {
     trimmed
 }
 
+fn mention_path_is_blocked(path: &Path) -> bool {
+    crate::utils::is_state_transcript_path(path)
+        || crate::sandbox::read_guard::active().check(path).is_err()
+}
+
 fn render_file_mention_context(
     raw: &str,
     path: &Path,
     display_path: &str,
     range: Option<FileRange>,
 ) -> String {
+    if mention_path_is_blocked(path) {
+        return format!("<protected-file mention=\"@{raw}\" path=\"{display_path}\" />");
+    }
     if !path.exists() {
         return format!("<missing-file mention=\"@{raw}\" path=\"{display_path}\" />");
     }
@@ -1425,6 +1433,7 @@ fn render_directory_mention_context(raw: &str, path: &Path, display_path: &str) 
 
     let mut names = entries
         .filter_map(|entry| entry.ok())
+        .filter(|entry| !mention_path_is_blocked(&entry.path()))
         .map(|entry| {
             let marker = entry
                 .file_type()
@@ -1453,6 +1462,12 @@ fn read_file_content(
     path: &Path,
     range: Option<FileRange>,
 ) -> std::io::Result<(String, bool, bool)> {
+    if mention_path_is_blocked(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "protected sub-agent state is not readable from a file mention",
+        ));
+    }
     let (text, truncated) = read_text_prefix(path)?;
     let Some(FileRange { start, end }) = range else {
         return Ok((text, truncated, false));
@@ -1999,6 +2014,30 @@ mod tests {
             read_file_content(&path, Some(FileRange { start: 9, end: 12 })).expect("beyond range");
         assert!(beyond_eof);
         assert!(text.is_empty());
+    }
+
+    #[test]
+    fn protected_state_mentions_are_refused_and_hidden_from_directory_listing() {
+        let tmp = TempDir::new().expect("tempdir");
+        let archive = tmp.path().join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir");
+        let transcript = archive.join("aaa111.jsonl");
+        std::fs::write(&transcript, "MENTION_TRANSCRIPT_SECRET").expect("write");
+        let ledger = tmp.path().join(".codewhale/state/subagents.v1.json");
+        std::fs::write(&ledger, "MENTION_LEDGER_SECRET").expect("write");
+
+        for (path, display) in [
+            (transcript.as_path(), "transcript"),
+            (ledger.as_path(), "ledger"),
+        ] {
+            let rendered = render_file_mention_context(display, path, display, None);
+            assert!(rendered.contains("<protected-file"), "{rendered}");
+            assert!(!rendered.contains("MENTION_"), "{rendered}");
+        }
+        let state = tmp.path().join(".codewhale/state");
+        let listing = render_directory_mention_context("state", &state, "state");
+        assert!(!listing.contains("subagent-transcripts"), "{listing}");
+        assert!(!listing.contains("subagents.v1.json"), "{listing}");
     }
 
     #[test]

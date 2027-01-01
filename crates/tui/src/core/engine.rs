@@ -1284,6 +1284,9 @@ pub struct Engine {
     /// configured sub-agent state root; hosts may also supply one through the
     /// history projection). Shared with every tool context this engine builds.
     protected_subagent_state: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
+    /// Effective state root for the sub-agent manager, aligned with the
+    /// protected scope (including host-projection overrides).
+    effective_subagent_state_root: Option<std::path::PathBuf>,
     /// The deterministic Auto-Review policy shared with every child runtime
     /// so children are gated by the same rules as the parent turn.
     shared_auto_review_policy: Arc<crate::tui::auto_review::AutoReviewPolicy>,
@@ -2234,7 +2237,10 @@ impl Engine {
         self.config.workspace_roots = self.session.workspace_roots.clone();
         self.refresh_protected_state_scope();
         {
-            let state_root = Self::configured_subagent_state_root(&self.config);
+            let state_root = self
+                .effective_subagent_state_root
+                .clone()
+                .unwrap_or_else(|| Self::configured_subagent_state_root(&self.config));
             let mut manager = self.subagent_manager.write().await;
             manager.rebase_session_roots(self.config.workspace.clone(), state_root);
         }
@@ -2349,6 +2355,7 @@ impl Engine {
         let state_root = Self::configured_subagent_state_root(&self.config);
         let scope =
             Self::effective_protected_transcripts(&self.config, &state_root, &self.session.id);
+        let effective_state_root = scope.state_root().to_path_buf();
         Self::install_working_set_discovery_boundary(&mut self.session, Some(&scope));
         if let Err(err) = scope.ensure_protected_state_files() {
             tracing::warn!(
@@ -2365,6 +2372,7 @@ impl Engine {
             }
         }
         self.protected_subagent_state = Some(scope);
+        self.effective_subagent_state_root = Some(effective_state_root);
     }
 
     /// Effective protected sub-agent state scope for this engine: the host
@@ -2383,7 +2391,14 @@ impl Engine {
             .as_ref()
             .and_then(|projection| projection.subagent_transcripts.clone())
         {
-            return scope;
+            if scope.state_root_matches(subagent_state_root) {
+                return scope;
+            }
+            tracing::warn!(
+                protected_root = %scope.state_root().display(),
+                live_root = %subagent_state_root.display(),
+                "host protected sub-agent scope root does not match the live sub-agent state root; using the default scope for the live root"
+            );
         }
         std::sync::Arc::new(crate::tools::subagent::ProtectedTranscripts::new(
             subagent_state_root.to_path_buf(),
@@ -2736,6 +2751,9 @@ impl Engine {
         // for hosts that inspect the engine before the first turn.
         let turn_wall_clock_budget = config.turn_wall_clock;
         let mcp_tool_policy = config.host.mcp_tool_policy.clone();
+        let effective_subagent_state_root = protected_subagent_state
+            .as_ref()
+            .map(|scope| scope.state_root().to_path_buf());
         let engine = Engine {
             config,
             active_turn_tool_security,
@@ -2752,6 +2770,7 @@ impl Engine {
             repl_kernel: None,
             subagent_manager,
             protected_subagent_state,
+            effective_subagent_state_root,
             shared_auto_review_policy,
             shell_manager,
             file_read_tracker,
@@ -10659,6 +10678,26 @@ mod protected_state_regression_tests {
                 result.content
             );
         }
+        for command in [
+            "cat .codewhale/state/subagents.v1.json",
+            "cat .codewhale/state/subagent-transcripts/secret.jsonl",
+            "rg secret .codewhale/state/subagent-transcripts",
+        ] {
+            let result = LowercaseBashTool
+                .execute(json!({"command": command}), &ctx)
+                .await
+                .expect("shell call returns a result");
+            assert!(
+                !result.success,
+                "default Engine readonly scope must refuse `{command}`: {}",
+                result.content
+            );
+            assert!(
+                !result.content.contains("schema_version"),
+                "refusal leaked ledger content for `{command}`: {}",
+                result.content
+            );
+        }
     }
 
     #[tokio::test]
@@ -10736,6 +10775,93 @@ mod protected_state_regression_tests {
         assert!(
             mask.contains(&archive_b) || mask.contains(&archive_b_canonical),
             "shell mask must follow the synced workspace, got {mask:?}"
+        );
+    }
+
+    #[test]
+    fn host_projection_mismatched_root_falls_back_to_live_workspace_scope() {
+        let workspace = tempdir().expect("workspace");
+        let foreign = tempdir().expect("foreign");
+        let mut config = EngineConfig {
+            workspace: workspace.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    foreign.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        let scope = engine
+            .protected_subagent_state
+            .as_ref()
+            .expect("effective scope installed");
+        assert_eq!(
+            scope.state_root(),
+            workspace
+                .path()
+                .canonicalize()
+                .expect("canonical workspace"),
+            "mismatched host projection must not leave the live manager root unprotected"
+        );
+        let live_ledger = workspace.path().join(".codewhale/state/subagents.v1.json");
+        assert!(scope.protects(&live_ledger));
+        let foreign_ledger = foreign.path().join(".codewhale/state/subagents.v1.json");
+        assert!(
+            !scope.protects(&foreign_ledger),
+            "the rejected foreign projection root must not redefine the live scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_session_with_stale_host_projection_rebinds_to_new_workspace() {
+        let wa = tempdir().expect("workspace a");
+        let wb = tempdir().expect("workspace b");
+        let rel_b = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "b".repeat(64)
+        );
+        let transcript_b = wb.path().join(&rel_b);
+        fs::create_dir_all(transcript_b.parent().expect("parent b")).expect("mkdir b");
+        fs::write(&transcript_b, "SECRET_B").expect("write b");
+        let mut config = EngineConfig {
+            workspace: wa.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    wa.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let (mut engine, _handle) = Engine::new(config, &Config::default());
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                wb.path().to_path_buf(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+        let ctx_b = engine.build_tool_context(AppMode::Agent, false);
+        let err = ctx_b
+            .resolve_path(&rel_b)
+            .expect_err("new workspace transcript must be refused after stale projection sync");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+        let scope = ctx_b
+            .protected_subagent_transcripts()
+            .expect("scope installed");
+        assert!(scope.protects(&transcript_b));
+        assert_eq!(
+            scope.state_root(),
+            wb.path().canonicalize().expect("canonical workspace b")
         );
     }
 }

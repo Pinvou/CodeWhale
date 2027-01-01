@@ -1550,9 +1550,9 @@ impl ToolContext {
             }
             let denied = scope.read_guard_paths();
             match self.shell_manager.lock() {
-                Ok(mut manager) => manager.set_denied_read_subpaths(denied),
+                Ok(mut manager) => manager.extend_denied_read_subpaths(denied),
                 Err(poisoned) => {
-                    poisoned.into_inner().set_denied_read_subpaths(denied);
+                    poisoned.into_inner().extend_denied_read_subpaths(denied);
                 }
             }
             self.protected_subagent_state = Some(scope);

@@ -413,37 +413,34 @@ pub(super) async fn guard_git_output_paths(
     }
     if let Some(rev) = rev {
         match rev_colon_path(rev) {
-            RevColonPath::Path(path_part) if !path_part.is_empty() => {
-                let root_relative = repo_root.join(path_part.trim_start_matches('/'));
-                let cwd_relative = working_dir.join(path_part);
-                if transcripts.protects(&root_relative)
-                    || transcripts.protects(&cwd_relative)
-                    || transcripts.scoped_status_reveals_transcripts(&root_relative)
-                    || transcripts.scoped_status_reveals_transcripts(&cwd_relative)
-                {
-                    return Err(transcript_permission_error());
+            RevColonPath::CommitPath {
+                rev: rev_side,
+                path,
+            } => {
+                // Peel the revision side before touching any path: a raw tree
+                // OID + `:path` is relative to that tree, so checking only
+                // `repo_root.join(path)` would miss protected blobs inside it.
+                // Tree/blob revisions ignore the exclusion pathspecs below.
+                ensure_commit_rev(working_dir, rev_side).await?;
+                if !path.is_empty() {
+                    check_rev_path(path, working_dir, &repo_root, &transcripts)?;
                 }
             }
-            RevColonPath::Path(_) => {}
-            RevColonPath::NoPath => {
+            RevColonPath::IndexPath(path) => {
+                if !path.is_empty() {
+                    check_rev_path(path, working_dir, &repo_root, &transcripts)?;
+                }
+            }
+            RevColonPath::NoPath {
+                rev: rev_side,
+                message_search,
+            } => {
                 // A rev with no `:<path>` can still name a tree or blob
                 // directly (raw OID, or a tag pointing at one); git ignores
                 // pathspec exclusions when showing such an object, so require
                 // the rev to peel to a commit when protected state is active.
-                if !rev.starts_with(":/") {
-                    let peel = vec![
-                        "rev-parse".to_string(),
-                        "--verify".to_string(),
-                        "--quiet".to_string(),
-                        "--end-of-options".to_string(),
-                        format!("{rev}^{{commit}}"),
-                    ];
-                    let output = run_git_command(working_dir, &peel).await?;
-                    if !output.status.success() {
-                        return Err(ToolError::permission_denied(
-                            "git show accepts only commit/tag revisions while protected sub-agent state is active.",
-                        ));
-                    }
+                if !message_search {
+                    ensure_commit_rev(working_dir, rev_side).await?;
                 }
             }
             RevColonPath::Ambiguous => {
@@ -478,89 +475,274 @@ pub(super) async fn guard_git_output_paths(
     } else {
         ":(top,exclude,literal)"
     };
-    Ok(prefixes
+    let mut exclusions: Vec<String> = prefixes
         .into_iter()
         .map(|prefix| format!("{magic}{prefix}"))
-        .collect())
+        .collect();
+    // Excluding only the protected source path makes git treat a rename/copy
+    // out of the archive as a brand-new file at the unprotected destination,
+    // printing the full transcript content. Exclude those destinations too.
+    let rename_destinations =
+        if matches!(rev.map(rev_colon_path), Some(RevColonPath::NoPath { .. })) || rev.is_none() {
+            protected_rename_destinations(working_dir, &repo_root, &transcripts, rev).await?
+        } else {
+            Vec::new()
+        };
+    for destination in rename_destinations {
+        let exclusion = format!("{magic}{destination}");
+        if !exclusions.contains(&exclusion) {
+            exclusions.push(exclusion);
+        }
+    }
+    Ok(exclusions)
+}
+
+/// Return the destination paths of renames/copies whose source is protected.
+/// Runs with the same hardened runner/pins as the diff itself and with no
+/// exclusion pathspecs so git still pairs the rename before we add the
+/// destination to the caller's exclusions.
+async fn protected_rename_destinations(
+    working_dir: &Path,
+    repo_root: &Path,
+    transcripts: &crate::tools::subagent::ProtectedTranscripts,
+    rev: Option<&str>,
+) -> Result<Vec<String>, ToolError> {
+    let mut destinations = Vec::new();
+    if let Some(rev) = rev {
+        let args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
+            "show".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
+            "--format=".to_string(),
+            "--name-status".to_string(),
+            "-z".to_string(),
+            "-M".to_string(),
+            "-C".to_string(),
+            rev.to_string(),
+        ];
+        let output = run_git_command(working_dir, &args).await?;
+        if output.status.success() {
+            collect_protected_rename_destinations(
+                &output.stdout,
+                repo_root,
+                transcripts,
+                &mut destinations,
+            )?;
+        }
+        return Ok(destinations);
+    }
+    for cached in [false, true] {
+        let mut args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
+            "diff".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
+            "--name-status".to_string(),
+            "-z".to_string(),
+            "-M".to_string(),
+            "-C".to_string(),
+        ];
+        if cached {
+            args.push("--cached".to_string());
+        }
+        let output = run_git_command(working_dir, &args).await?;
+        if output.status.success() {
+            collect_protected_rename_destinations(
+                &output.stdout,
+                repo_root,
+                transcripts,
+                &mut destinations,
+            )?;
+        }
+    }
+    Ok(destinations)
+}
+
+fn collect_protected_rename_destinations(
+    output: &[u8],
+    repo_root: &Path,
+    transcripts: &crate::tools::subagent::ProtectedTranscripts,
+    destinations: &mut Vec<String>,
+) -> Result<(), ToolError> {
+    let tokens: Vec<&[u8]> = output
+        .split(|byte| *byte == 0)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let status = tokens[index];
+        index += 1;
+        let is_rename = status
+            .first()
+            .is_some_and(|code| matches!(*code, b'R' | b'C'));
+        if !is_rename {
+            // Ordinary `M\0path\0` / `A\0path\0` record.
+            if index < tokens.len() {
+                index += 1;
+            }
+            continue;
+        }
+        if index + 1 >= tokens.len() {
+            return Err(ToolError::execution_failed(
+                "git rename metadata ended before both paths were reported",
+            ));
+        }
+        let old_path = path_from_git_metadata(tokens[index])?;
+        let new_path = path_from_git_metadata(tokens[index + 1])?;
+        index += 2;
+        let protected = transcripts.protects(&repo_root.join(&old_path))
+            || transcripts.scoped_status_reveals_transcripts(&repo_root.join(&old_path));
+        if protected {
+            let Some(destination) = new_path.to_str() else {
+                return Err(ToolError::execution_failed(
+                    "protected rename destination path is not UTF-8; refusing diff/show",
+                ));
+            };
+            #[cfg(windows)]
+            let destination = destination.replace('\\', "/");
+            #[cfg(not(windows))]
+            let destination = destination.to_string();
+            destinations.push(destination);
+        }
+    }
+    Ok(())
+}
+
+fn path_from_git_metadata(bytes: &[u8]) -> Result<PathBuf, ToolError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|_| ToolError::execution_failed("git rename metadata is not UTF-8"))
+    }
 }
 
 /// Classification of a git revision that may carry a `:<path>` suffix.
 #[derive(Debug, PartialEq, Eq)]
 enum RevColonPath<'a> {
-    /// The revision names no tree path (`HEAD`, `HEAD~1`, `:/regex`, or a
-    /// closed brace expression with no trailing path).
-    NoPath,
-    /// The revision names a tree path; the slice is the path side.
-    Path(&'a str),
-    /// Brace/escape syntax could not be parsed unambiguously; callers must
-    /// fail closed rather than guess whether a protected path is named.
+    /// Revision with no tree path. `message_search` marks `:/regex`, which
+    /// searches commit messages instead of naming a tree object.
+    NoPath { rev: &'a str, message_search: bool },
+    /// Index lookup (`:path` / `:<stage>:path`); no revision side.
+    IndexPath(&'a str),
+    /// `<rev>:<path>` with a validated, ambiguity-free revision side.
+    CommitPath { rev: &'a str, path: &'a str },
+    /// Brace/escape/quote or other syntax where our parser could disagree
+    /// with git's actual rev/path split; callers must fail closed.
     Ambiguous,
+}
+
+/// Whether `rev` is a revision spelling whose rev/path split we can trust.
+///
+/// Git's revision grammar accepts brace and escape forms (`^{/regex}@{...}`,
+/// quotes, character classes) whose `:` handling differs from a small
+/// in-process parser. We deliberately admit only ordinary revision spellings
+/// (optionally with a `^{}`/`^{commit}` peel suffix) whenever protected state
+/// is active; anything outside that tiny grammar is refused instead of
+/// risking a split that hides a protected path from the guard.
+fn rev_side_is_trusted(rev: &str) -> bool {
+    let core = rev
+        .strip_suffix("^{commit}")
+        .or_else(|| rev.strip_suffix("^{}"))
+        .unwrap_or(rev);
+    !core.is_empty()
+        && !core.contains("..")
+        && !core.chars().any(|ch| {
+            matches!(
+                ch,
+                '{' | '}' | '\\' | '[' | ']' | '"' | '\'' | '*' | '?' | '!'
+            )
+        })
 }
 
 /// Extract the path side of `<rev>:<path>` / `:<path>` / `:<stage>:<path>`.
 /// `:/regex` searches commit messages rather than naming a tree path.
 ///
-/// A revision may embed `@{...}` or `^{...}` groups whose contents can contain
-/// colons (e.g. `HEAD^{/fix:}:path` or a reflog date
-/// `HEAD@{2024-01-01T12:00:00}:path`), so the rev/path separator is the first
-/// colon at brace depth 0, not the first colon overall. Only `{` following
-/// `^`, `@`, or a completed group opens a group; quotes and stray `}` are
-/// ordinary ref characters (git does not unquote revs), and a backslash inside
-/// a group escapes the next character. An unclosed group fails closed as
-/// [`RevColonPath::Ambiguous`].
+/// When protected state is active we refuse any rev side outside
+/// [`rev_side_is_trusted`]: a parser that mirrors only some of git's brace /
+/// escape / regex rev grammar can be forced to split at a different colon
+/// than git does (for example `HEAD^{/}[{]:}:...`), turning a protected path
+/// into an unprotected-looking suffix. Fail-closed on ambiguous syntax is the
+/// only safe contract here.
 fn rev_colon_path(rev: &str) -> RevColonPath<'_> {
     if let Some(rest) = rev.strip_prefix(':') {
         if rest.starts_with('/') {
-            return RevColonPath::NoPath;
+            return RevColonPath::NoPath {
+                rev,
+                message_search: true,
+            };
         }
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && matches!(bytes[0], b'0'..=b'3') && bytes[1] == b':' {
-            return RevColonPath::Path(&rest[2..]);
+            return RevColonPath::IndexPath(&rest[2..]);
         }
-        return RevColonPath::Path(rest);
+        return RevColonPath::IndexPath(rest);
     }
-    let mut depth: usize = 0;
-    let mut idx = 0;
-    while idx < rev.len() {
-        let Some(ch) = rev[idx..].chars().next() else {
-            break;
+    let Some(colon) = rev.find(':') else {
+        return RevColonPath::NoPath {
+            rev,
+            message_search: false,
         };
-        let next = idx + ch.len_utf8();
-        match ch {
-            '{' => {
-                if depth > 0 {
-                    depth += 1;
-                } else {
-                    let opens_group =
-                        matches!(rev[..idx].chars().next_back(), Some('^' | '@' | '}'));
-                    if opens_group {
-                        depth = 1;
-                    }
-                }
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-            }
-            '\\' if depth > 0 => {
-                // A backslash inside a `^{...}`/`@{...}` group escapes the next
-                // character (e.g. `HEAD^{/fix\.bug}`); skip it so an escaped
-                // brace cannot close the group early.
-                if let Some(escaped) = rev[next..].chars().next() {
-                    idx = next + escaped.len_utf8();
-                    continue;
-                }
-                return RevColonPath::Ambiguous;
-            }
-            ':' if depth == 0 => return RevColonPath::Path(&rev[next..]),
-            _ => {}
-        }
-        idx = next;
+    };
+    let rev_side = &rev[..colon];
+    let path = &rev[colon + 1..];
+    if !rev_side_is_trusted(rev_side) {
+        return RevColonPath::Ambiguous;
     }
-    if depth == 0 {
-        RevColonPath::NoPath
-    } else {
-        RevColonPath::Ambiguous
+    RevColonPath::CommitPath {
+        rev: rev_side,
+        path,
     }
+}
+
+/// Require a revision side to peel to a commit. This rejects raw tree/blob
+/// OIDs and tags-to-trees, whose `git show` output ignores pathspec
+/// exclusions.
+async fn ensure_commit_rev(working_dir: &Path, rev_side: &str) -> Result<(), ToolError> {
+    let peel = vec![
+        "rev-parse".to_string(),
+        "--verify".to_string(),
+        "--quiet".to_string(),
+        "--end-of-options".to_string(),
+        format!("{rev_side}^{{commit}}"),
+    ];
+    let output = run_git_command(working_dir, &peel).await?;
+    if !output.status.success() {
+        return Err(ToolError::permission_denied(
+            "git show accepts only commit/tag revisions while protected sub-agent state is active.",
+        ));
+    }
+    Ok(())
+}
+
+fn check_rev_path(
+    path_part: &str,
+    working_dir: &Path,
+    repo_root: &Path,
+    transcripts: &crate::tools::subagent::ProtectedTranscripts,
+) -> Result<(), ToolError> {
+    let root_relative = repo_root.join(path_part.trim_start_matches('/'));
+    let cwd_relative = working_dir.join(path_part);
+    if transcripts.protects(&root_relative)
+        || transcripts.protects(&cwd_relative)
+        || transcripts.scoped_status_reveals_transcripts(&root_relative)
+        || transcripts.scoped_status_reveals_transcripts(&cwd_relative)
+    {
+        return Err(transcript_permission_error());
+    }
+    Ok(())
 }
 
 fn transcript_permission_error() -> ToolError {
@@ -675,8 +857,12 @@ pub(super) async fn run_git_command(
     // `Command::output()` runs the child with a null stdin; keep that
     // semantics so git never reads (or waits on) our own stdin.
     cmd.stdin(Stdio::null());
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.env("GIT_CONFIG_GLOBAL", null_device);
+    // Keep the operator's user/system config (safe.directory, core.excludesFile,
+    // core.autocrlf, and user-configured global filters) intact: blacking it out
+    // broke ordinary mounted/container repos and Windows line-ending setups.
+    // Repository-controlled helpers are still neutralized by the explicit `-c`
+    // pins above and the callers' `--no-textconv`/`--no-ext-diff` flags; ambient
+    // per-command env config stays scrubbed.
     cmd.env("GIT_ATTR_NOSYSTEM", "1");
     cmd.env_remove("GIT_CONFIG_PARAMETERS");
     cmd.env_remove("GIT_CONFIG_COUNT");
@@ -949,88 +1135,89 @@ mod tests {
     fn rev_colon_path_extracts_blob_and_stage_paths_and_skips_message_search() {
         assert_eq!(
             rev_colon_path("HEAD:foo/bar"),
-            RevColonPath::Path("foo/bar")
+            RevColonPath::CommitPath {
+                rev: "HEAD",
+                path: "foo/bar"
+            }
         );
-        assert_eq!(rev_colon_path("HEAD:./foo"), RevColonPath::Path("./foo"));
-        assert_eq!(rev_colon_path(":foo/bar"), RevColonPath::Path("foo/bar"));
-        assert_eq!(rev_colon_path(":0:foo/bar"), RevColonPath::Path("foo/bar"));
+        assert_eq!(
+            rev_colon_path("HEAD:./foo"),
+            RevColonPath::CommitPath {
+                rev: "HEAD",
+                path: "./foo"
+            }
+        );
+        assert_eq!(
+            rev_colon_path(":foo/bar"),
+            RevColonPath::IndexPath("foo/bar")
+        );
+        assert_eq!(
+            rev_colon_path(":0:foo/bar"),
+            RevColonPath::IndexPath("foo/bar")
+        );
         assert_eq!(
             rev_colon_path(":2:.codewhale/x"),
-            RevColonPath::Path(".codewhale/x")
+            RevColonPath::IndexPath(".codewhale/x")
         );
-        assert_eq!(rev_colon_path(":/search msg"), RevColonPath::NoPath);
-        assert_eq!(rev_colon_path("HEAD~1"), RevColonPath::NoPath);
-        assert_eq!(rev_colon_path("HEAD:"), RevColonPath::Path(""));
+        assert_eq!(
+            rev_colon_path(":/search msg"),
+            RevColonPath::NoPath {
+                rev: ":/search msg",
+                message_search: true
+            }
+        );
+        assert_eq!(
+            rev_colon_path("HEAD~1"),
+            RevColonPath::NoPath {
+                rev: "HEAD~1",
+                message_search: false
+            }
+        );
+        assert_eq!(
+            rev_colon_path("HEAD:"),
+            RevColonPath::CommitPath {
+                rev: "HEAD",
+                path: ""
+            }
+        );
     }
 
     #[test]
-    fn rev_colon_path_skips_colons_inside_closed_brace_groups() {
+    fn rev_colon_path_fails_closed_on_ambiguous_rev_side_syntax() {
+        for rev in [
+            // The old brace-aware parser could be made to split at a colon
+            // git treats as part of the revision expression.
+            "HEAD^{/}[{]:}:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD^{/fix:}",
+            "HEAD^{/fix:}:.codewhale/state",
+            "HEAD@{2024-01-01T12:00:00}:src/lib.rs",
+            "HEAD^{/a{b}:c}:.codewhale/state",
+            "HEAD^{/a}{/b}:p",
+            "HEAD^{/fix\\.bug}:.codewhale/state",
+            "a}b:src/lib.rs",
+            "HEAD\"{/fix:}\".codewhale/state",
+            "HEAD\"a/b:src/lib.rs",
+        ] {
+            assert_eq!(
+                rev_colon_path(rev),
+                RevColonPath::Ambiguous,
+                "ambiguous rev-side syntax must fail closed: {rev}"
+            );
+        }
+
+        // No-colon simple revs still classify as NoPath; the guard peels
+        // them to a commit before running git show.
+        assert_eq!(
+            rev_colon_path("HEAD^{commit}"),
+            RevColonPath::NoPath {
+                rev: "HEAD^{commit}",
+                message_search: false
+            }
+        );
         assert_eq!(
             rev_colon_path("HEAD^{/fix:}"),
-            RevColonPath::NoPath,
-            "message-search brace group with a colon is not a path separator"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD^{/fix:}:.codewhale/state"),
-            RevColonPath::Path(".codewhale/state")
-        );
-        assert_eq!(
-            rev_colon_path("HEAD@{2024-01-01T12:00:00}"),
-            RevColonPath::NoPath
-        );
-        assert_eq!(
-            rev_colon_path("HEAD@{2024-01-01T12:00:00}:src/lib.rs"),
-            RevColonPath::Path("src/lib.rs")
-        );
-        assert_eq!(
-            rev_colon_path("HEAD^{/a{b}:c}:.codewhale/state"),
-            RevColonPath::Path(".codewhale/state"),
-            "nested closed braces are tracked by depth"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD^{/a}{/b}:p"),
-            RevColonPath::Path("p"),
-            "sequential closed brace groups return to depth 0"
-        );
-    }
-
-    #[test]
-    fn rev_colon_path_fails_closed_on_ambiguous_brace_or_escape_syntax() {
-        assert_eq!(
-            rev_colon_path("HEAD^{/fix:.codewhale/state"),
             RevColonPath::Ambiguous,
-            "an unclosed brace group could hide the rev/path separator"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD}"),
-            RevColonPath::NoPath,
-            "a stray closing brace is an ordinary ref character"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD^{/fix\\}:.codewhale/state"),
-            RevColonPath::Ambiguous,
-            "an escaped closing brace leaves the group unclosed"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD^{/fix\\.bug}:.codewhale/state"),
-            RevColonPath::Path(".codewhale/state"),
-            "escaped characters inside a brace group do not close it early"
-        );
-        assert_eq!(rev_colon_path("HEAD^{/fix\\.bug}"), RevColonPath::NoPath);
-        assert_eq!(
-            rev_colon_path("a}b:src/lib.rs"),
-            RevColonPath::Path("src/lib.rs"),
-            "braces in ref names are ordinary characters"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD\"{/fix:}\".codewhale/state"),
-            RevColonPath::Path("}\".codewhale/state"),
-            "quotes are ordinary rev characters; the first top-level colon splits"
-        );
-        assert_eq!(
-            rev_colon_path("HEAD\"a/b:src/lib.rs"),
-            RevColonPath::Path("src/lib.rs"),
-            "quoted ref names keep a usable rev/path separator"
+            "any colon-bearing brace group is refused before git sees it"
         );
     }
 

@@ -29844,7 +29844,7 @@ fn ensure_archive_directory_creates_private_directory_idempotently() {
 
 #[cfg(unix)]
 #[test]
-fn ensure_archive_directory_tolerates_existing_symlink_leaf() {
+fn ensure_archive_directory_refuses_existing_symlink_leaf() {
     let root = tempdir().expect("state root");
     let state = root.path().join(".codewhale/state");
     std::fs::create_dir_all(&state).expect("mkdir");
@@ -29853,11 +29853,55 @@ fn ensure_archive_directory_tolerates_existing_symlink_leaf() {
     std::os::unix::fs::symlink("../../data", &leaf).expect("symlink leaf");
     let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
 
-    scope
+    let err = scope
         .ensure_archive_directory()
-        .expect("existing symlink leaf must be tolerated");
+        .expect_err("a symlinked archive leaf must be refused");
+    assert!(
+        err.to_string().contains("symlink"),
+        "refusal must name the symlink: {err}"
+    );
     let metadata = std::fs::symlink_metadata(&leaf).expect("metadata");
     assert!(metadata.file_type().is_symlink(), "leaf stays a symlink");
+    assert!(
+        checked_subagent_transcript_artifact_path(root.path(), "agent-1").is_err(),
+        "the transcript writer path must refuse the symlinked archive leaf"
+    );
+    assert!(
+        !root
+            .path()
+            .join("data")
+            .read_dir()
+            .expect("data dir")
+            .any(|entry| entry.is_ok()),
+        "no transcript may be written through the symlink target"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_state_directory_canonical_target_is_protected() {
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    let real_state = root.path().join("leak/state");
+    std::fs::create_dir_all(real_state.join("subagent-transcripts")).expect("mkdir real");
+    std::fs::create_dir_all(root.path().join(".codewhale")).expect("mkdir namespace");
+    std::os::unix::fs::symlink("../leak/state", &state).expect("symlink state");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let canonical_archive = real_state.join("subagent-transcripts");
+    let canonical = canonical_archive.join("aaa111.jsonl");
+    assert!(
+        scope.protects(&canonical),
+        "safe canonical target of a symlinked state dir must stay protected"
+    );
+    assert!(
+        scope.protects(&state.join("subagent-transcripts/aaa111.jsonl")),
+        "the literal symlink spelling must also stay protected"
+    );
+    assert!(
+        scope.read_guard_paths().contains(&canonical_archive),
+        "OS read masks must include the canonical archive target: {:?}",
+        scope.read_guard_paths()
+    );
 }
 
 #[cfg(unix)]

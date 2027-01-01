@@ -735,10 +735,16 @@ fn add_app_runtime_entries(builder: &mut ReportBuilder, app: &App) {
 
 fn add_handoff_entry(builder: &mut ReportBuilder, workspace: &Path) {
     let primary = workspace.join(crate::prompts::HANDOFF_RELATIVE_PATH);
-    let legacy = workspace.join(".deepseek/handoff.md");
-    let path = if primary.exists() { primary } else { legacy };
-    let Some(raw) = std::fs::read_to_string(&path)
-        .ok()
+    let relative = if std::fs::symlink_metadata(&primary).is_ok() {
+        crate::prompts::HANDOFF_RELATIVE_PATH
+    } else {
+        ".deepseek/handoff.md"
+    };
+    let path = workspace.join(relative);
+    // Use the same guarded reader as the prompt/compaction handoff loaders:
+    // symlinked handoff files and protected-state targets must not be read,
+    // and the diagnostic report must agree with the system prompt.
+    let Some(raw) = crate::utils::read_workspace_prompt_file(workspace, relative)
         .filter(|raw| !raw.trim().is_empty())
     else {
         builder.push(SourceEntry::omitted(

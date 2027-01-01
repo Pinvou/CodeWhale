@@ -337,9 +337,12 @@ impl TasksTool {
             .task_manager
             .as_ref()
             .ok_or_else(|| ToolError::not_available("TaskManager is not attached"))?;
-        let workspace = optional_str(input, "workspace")?
-            .map(PathBuf::from)
-            .unwrap_or_else(|| context.workspace.clone());
+        let workspace = match optional_str(input, "workspace")?.map(PathBuf::from) {
+            Some(workspace) => {
+                crate::utils::absolute_workspace_path(&workspace, &context.workspace)
+            }
+            None => crate::utils::absolute_workspace_path(&context.workspace, &context.workspace),
+        };
         if context.protected_subagent_transcripts().is_some()
             && crate::utils::workspace_is_strict_ancestor(&workspace, &context.workspace)
         {

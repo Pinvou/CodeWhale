@@ -7341,6 +7341,7 @@ fn readonly_compound_lane_refuses_a_shell_binary_inside_the_workspace_roots() {
             Some(ReadonlyShellScope {
                 roots: &[shell_dir],
                 archive: None,
+                default_archive: None,
             }),
             false,
             (1_000, 600_000),
@@ -15203,6 +15204,7 @@ fn npm_registry_reads_refuse_a_workspace_npmrc_destination_key() {
             Some(ReadonlyShellScope {
                 roots: &[workspace.path().to_path_buf()],
                 archive: None,
+                default_archive: None,
             }),
             false,
             (1_000, 600_000),
@@ -15235,6 +15237,7 @@ fn npm_registry_reads_refuse_a_workspace_npmrc_destination_key() {
             Some(ReadonlyShellScope {
                 roots: &[workspace.path().to_path_buf()],
                 archive: None,
+                default_archive: None,
             }),
             false,
             (1_000, 600_000),
