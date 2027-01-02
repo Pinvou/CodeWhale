@@ -341,7 +341,9 @@ impl TasksTool {
             Some(workspace) => {
                 crate::utils::absolute_workspace_path(&workspace, &context.workspace)
             }
-            None => crate::utils::absolute_workspace_path(&context.workspace, &context.workspace),
+            None => {
+                crate::utils::absolute_workspace_path(std::path::Path::new("."), &context.workspace)
+            }
         };
         let trust_mode = optional_bool_opt(input, "trust_mode")?;
         if context.protected_subagent_transcripts().is_some()

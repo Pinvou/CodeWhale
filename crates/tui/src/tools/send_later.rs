@@ -309,7 +309,10 @@ async fn execute_schedule(input: &Value, context: &ToolContext) -> Result<ToolRe
             if ws == std::path::Path::new(".") {
                 None
             } else {
-                Some(crate::utils::absolute_workspace_path(ws, ws))
+                Some(crate::utils::absolute_workspace_path(
+                    std::path::Path::new("."),
+                    ws,
+                ))
             }
         }
     };

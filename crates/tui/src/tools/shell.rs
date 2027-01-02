@@ -76,11 +76,11 @@ const READONLY_ENV_MARKER: &str = "CODEWHALE_INTERNAL_READONLY_ARGV";
 
 struct ReadonlyShellScope<'a> {
     roots: &'a [PathBuf],
-    archive: Option<&'a ReadDenylist>,
+    archive: Option<ReadDenylist>,
     /// Engine-default protected scope on platforms without an OS read mask:
     /// use a targeted operand/token check instead of the strict host-projection
     /// allowlist gate so ordinary read-only commands still run.
-    default_archive: Option<&'a ReadDenylist>,
+    default_archive: Option<ReadDenylist>,
 }
 
 #[cfg(unix)]
@@ -3049,13 +3049,13 @@ impl ShellManager {
         let spec = spec.with_policy(policy).with_env(extra_env);
         let exec_env = self.sandbox_manager.prepare(&spec);
         if let Some(scope) = readonly_scope {
-            if let Some(archive) = scope.archive
+            if let Some(archive) = scope.archive.as_ref()
                 && !self
                     .sandbox_manager
                     .protects_read_directories(&exec_env, &archive.subtree_paths())
             {
                 enforce_readonly_archive_operands(literal_program.as_deref(), &spec, archive)?;
-            } else if let Some(archive) = scope.default_archive
+            } else if let Some(archive) = scope.default_archive.as_ref()
                 && !self
                     .sandbox_manager
                     .protects_read_directories(&exec_env, &archive.subtree_paths())
@@ -7885,6 +7885,7 @@ fn readonly_git_config_filter_names(
         // same text before.
         let settings = parse_git_config_settings(&text)?;
         validate_git_lazy_fetch_config(&settings)?;
+        validate_git_config_protected_reads(&settings, gitdir, worktree_dir)?;
         if !linked_worktree {
             validated_core_worktree(&settings, gitdir, worktree_dir)?;
         }
@@ -8207,6 +8208,62 @@ fn parse_git_config_settings(config_text: &str) -> Result<Vec<ParsedGitConfigSet
 /// `GIT_NO_LAZY_FETCH=1` as defense in depth. Values that are missing,
 /// continued, or not clearly boolean-false refuse rather than guessing at
 /// the string git applies.
+/// Repository-local config keys that make git READ another file during a
+/// nominally read-only command (`blame.ignoreRevsFile`, `diff.orderFile`,
+/// `core.excludesFile`, `core.attributesFile`, `mailmap.file`). If such a
+/// value resolves to a protected sub-agent state path, git would consume
+/// protected bytes (and `blame.ignoreRevsFile` echoes the first invalid line
+/// through stderr). Refuse the repository configuration before spawning git.
+fn validate_git_config_protected_reads(
+    settings: &[ParsedGitConfigSetting],
+    gitdir: &std::path::Path,
+    worktree_dir: &std::path::Path,
+) -> Result<(), String> {
+    for setting in settings {
+        let is_file_read_key = matches!(
+            (setting.base.as_str(), setting.key.as_str()),
+            ("blame", "ignorerevsfile")
+                | ("diff", "orderfile")
+                | ("core", "excludesfile")
+                | ("core", "attributesfile")
+                | ("mailmap", "file")
+        );
+        if !is_file_read_key {
+            continue;
+        }
+        if setting.continued {
+            return Err(format!(
+                "the repository config sets `{}.{}` with a continued value this scan cannot resolve",
+                setting.base, setting.key
+            ));
+        }
+        let Some(raw) = setting.value.as_deref() else {
+            continue;
+        };
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let configured = std::path::PathBuf::from(trimmed);
+        let expanded = crate::sandbox::read_guard::expand_home_prefix(configured.clone());
+        let mut candidates = vec![expanded.clone()];
+        if !expanded.is_absolute() {
+            candidates.push(worktree_dir.join(&expanded));
+            candidates.push(gitdir.join(&expanded));
+        }
+        if candidates
+            .iter()
+            .any(|candidate| crate::tools::subagent::is_protected_subagent_state_path(candidate))
+        {
+            return Err(format!(
+                "the repository config sets `{}.{}` to a protected sub-agent state path",
+                setting.base, setting.key
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_git_lazy_fetch_config(settings: &[ParsedGitConfigSetting]) -> Result<(), String> {
     for setting in settings {
         if setting.base == "extensions" && setting.key == "partialclone" {
@@ -8432,6 +8489,15 @@ fn readonly_push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// True when a protected form would widen the ReadOnly gate to `/` or to an
+/// ancestor of the workspace roots (a workspace-controlled symlink target).
+fn readonly_form_widens_to_ancestor(form: &std::path::Path, root_forms: &[PathBuf]) -> bool {
+    form == std::path::Path::new("/")
+        || root_forms
+            .iter()
+            .any(|root| crate::sandbox::read_guard::path_is_within_for_check(root, form))
+}
+
 impl ReadonlyProtectedArchive {
     fn from_denylist(denylist: &ReadDenylist, roots: &[PathBuf]) -> Self {
         let root_forms: Vec<PathBuf> = roots
@@ -8442,14 +8508,21 @@ impl ReadonlyProtectedArchive {
         let mut state_directories = Vec::new();
         for protected in denylist.subtree_paths() {
             for form in readonly_protected_forms(&protected) {
-                readonly_push_unique_path(&mut subtrees, form);
+                if !readonly_form_widens_to_ancestor(&form, &root_forms) {
+                    readonly_push_unique_path(&mut subtrees, form);
+                }
             }
             if let Some(parent) = protected.parent() {
                 for form in readonly_protected_forms(parent) {
                     // The workspace root and its ordinary subdirectories must
                     // never be mistaken for a protected state directory just
-                    // because a custom rule lives directly beneath one.
-                    if !root_forms.contains(&form) {
+                    // because a custom rule lives directly beneath one, and a
+                    // resolved parent that is `/` or an ancestor of a root
+                    // (workspace-controlled symlink widening) must not gate
+                    // every ReadOnly command.
+                    if !root_forms.contains(&form)
+                        && !readonly_form_widens_to_ancestor(&form, &root_forms)
+                    {
                         readonly_push_unique_path(&mut state_directories, form);
                     }
                 }
@@ -8552,6 +8625,7 @@ fn readonly_recursive_search_operands(argv: &[String]) -> Option<Vec<String>> {
         "grep" => {
             readonly_grep_recursive(&argv[1..]).then(|| readonly_grep_path_operands(&argv[1..]))
         }
+        "du" => Some(readonly_du_path_operands(&argv[1..])),
         "git" => {
             let preamble = readonly_git_preamble_len(argv);
             match argv.get(preamble).map(String::as_str) {
@@ -8902,6 +8976,60 @@ fn readonly_git_ls_files_path_operands(tokens: &[String]) -> Vec<String> {
     operands
 }
 
+fn readonly_du_path_operands(tokens: &[String]) -> Vec<String> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "-d",
+        "--max-depth",
+        "-B",
+        "--block-size",
+        "--exclude",
+        "--exclude-from",
+        "--threshold",
+        "--time-style",
+        "--files0-from",
+    ];
+    let mut operands = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if options && token == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if VALUE_OPTIONS.contains(&token) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        operands.push(token.to_string());
+        index += 1;
+    }
+    operands
+}
+
+fn find_follows_symlinks(tokens: &[String]) -> bool {
+    let mut options = true;
+    for token in tokens {
+        if options && token == "--" {
+            options = false;
+            continue;
+        }
+        if !options {
+            continue;
+        }
+        if token == "-L" || token == "--follow" || token == "-follow" {
+            return true;
+        }
+        // `find` accepts trailing predicates/actions as expressions, but -L is
+        // a global option before the paths; any occurrence is conservative.
+    }
+    false
+}
+
 fn enforce_readonly_protected_recursive_program(
     argv: &[String],
     cwd: &std::path::Path,
@@ -8916,6 +9044,15 @@ fn enforce_readonly_protected_recursive_program(
             argv.first().map(String::as_str).unwrap_or_default()
         ))
     };
+    // `find -L`/`-follow` traverses symlinks inside an otherwise safe operand
+    // and can enter protected state through a workspace-planted link; refuse
+    // it whenever protected state lies under the working directory.
+    if argv.first().is_some_and(|program| program == "find")
+        && find_follows_symlinks(&argv[1..])
+        && protected.contains_protected_under(cwd)
+    {
+        return Err(denied());
+    }
     if operands.is_empty() {
         if protected.contains_protected_under(cwd) {
             return Err(denied());
@@ -9196,6 +9333,13 @@ fn enforce_readonly_segment_operands(
                                 "[shell.readonly.operand.outside_workspace] {reason}"
                             ))
                         })?;
+                    if let Some(protected) = protected_archive
+                        && protected.is_at_or_below_state_directory(&stage_root)
+                    {
+                        return Err(ToolError::permission_denied(format!(
+                            "[shell.readonly.cwd.protected_state] Read-only git `-C` root {stage_root:?} is inside protected sub-agent state."
+                        )));
+                    }
                     refuse_git_stage_pathspec_magic(&argv)?;
                     enforce_readonly_argv_operands(
                         &argv[readonly_git_preamble_len(&argv)..],
@@ -9298,6 +9442,13 @@ fn enforce_readonly_segment_operands(
                     "[shell.readonly.operand.outside_workspace] {reason}"
                 ))
             })?;
+        if let Some(protected) = protected_archive
+            && protected.is_at_or_below_state_directory(&stage_root)
+        {
+            return Err(ToolError::permission_denied(format!(
+                "[shell.readonly.cwd.protected_state] Read-only git `-C` root {stage_root:?} is inside protected sub-agent state."
+            )));
+        }
         refuse_git_stage_pathspec_magic(&argv)?;
         enforce_readonly_argv_operands(
             &argv[readonly_git_preamble_len(&argv)..],
@@ -10656,11 +10807,14 @@ fn readonly_shell_scope<'a>(
             projection.belongs_to_session(&context.state_namespace)
                 || roots.iter().any(|root| denylist.intersects_subtree(root))
         });
-    let archive = strict_scope.map(|scope| scope.read_denylist());
+    let filtered = |scope: &crate::tools::subagent::ProtectedTranscripts| {
+        ReadDenylist::build_literal_subtrees(&scope.shell_deny_paths())
+    };
+    let archive = strict_scope.map(filtered);
     let default_archive = if archive.is_some() {
         None
     } else {
-        effective_scope.map(|scope| scope.read_denylist())
+        effective_scope.map(filtered)
     };
     ReadonlyShellScope {
         roots,
@@ -11707,7 +11861,7 @@ impl ToolSpec for BashTool {
             let roots = roots.to_vec();
             let protected_archive = context
                 .protected_subagent_transcripts()
-                .map(|scope| scope.read_denylist().clone());
+                .map(|scope| ReadDenylist::build_literal_subtrees(&scope.shell_deny_paths()));
             let validated = tokio::task::spawn_blocking(move || {
                 let roots = canonical_readonly_roots(&roots).map_err(|error| {
                     ToolError::execution_failed(format!(
@@ -11732,7 +11886,14 @@ impl ToolSpec for BashTool {
                     &effective_cwd,
                     protected_archive.as_ref(),
                 )?;
-                discover_readonly_git_filter_pins(&command, &effective_cwd, &roots)
+                let pins = discover_readonly_git_filter_pins(&command, &effective_cwd, &roots)?;
+                if let Some(pin) = pins.iter().find(|pin| pin.process) {
+                    return Err(ToolError::permission_denied(format!(
+                        "[shell.readonly.git_filter.process] Read-only git command targets repository content filter `{}` configured as a long-running process filter; this lane cannot neutralize it safely.",
+                        pin.name
+                    )));
+                }
+                Ok(pins)
             })
             .await
             .map_err(|error| {

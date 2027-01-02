@@ -30347,6 +30347,120 @@ fn read_guard_paths_keep_literal_leaf_alias_when_target_escapes_state_dir() {
         !paths.contains(&data),
         "symlink target outside the state directory must not be escalated: {paths:?}"
     );
+    let shell_paths = scope.shell_deny_paths();
+    assert!(
+        !shell_paths
+            .iter()
+            .any(|path| path == std::path::Path::new("/")),
+        "an escaping leaf target must not enter shell masks: {shell_paths:?}"
+    );
+    assert!(
+        !shell_paths
+            .iter()
+            .any(|path| path.canonicalize().ok() == Some(std::path::PathBuf::from("/"))),
+        "no shell mask path may canonicalize to `/`: {shell_paths:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_deny_paths_drop_root_leaf_symlink_alias() {
+    let root = tempdir().expect("state root");
+    let root_canonical = root.path().canonicalize().expect("canonical root");
+    let state = root_canonical.join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    std::os::unix::fs::symlink("/", state.join("subagent-transcripts"))
+        .expect("symlink archive leaf to root");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let shell_paths = scope.shell_deny_paths();
+    assert!(
+        !shell_paths
+            .iter()
+            .any(|path| path == std::path::Path::new("/")),
+        "root must never become a shell deny path: {shell_paths:?}"
+    );
+    assert!(
+        scope
+            .read_guard_paths()
+            .iter()
+            .any(|path| path.ends_with("subagent-transcripts")),
+        "the literal alias stays in the in-process list: {:?}",
+        scope.read_guard_paths()
+    );
+}
+
+#[test]
+fn oversized_ledger_is_refused_by_load_state_reader() {
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let ledger = state.join(SUBAGENT_STATE_FILE);
+    let file = std::fs::File::create(&ledger).expect("create");
+    file.set_len(MAX_LEGACY_SUBAGENT_LEDGER_BYTES + 1)
+        .expect("size ledger");
+    drop(file);
+    let err = read_subagent_state_file(root.path(), &ledger)
+        .expect_err("oversized ledger must be refused by the load reader");
+    assert!(err.to_string().contains("exceeds"), "{err}");
+}
+
+#[test]
+fn missing_state_root_is_not_created_by_manager_construction() {
+    let tmp = tempdir().expect("tmp");
+    let missing = tmp.path().join("typo-workspace");
+    let _manager = new_shared_subagent_manager_with_state_root_and_timeout(
+        missing.clone(),
+        missing.clone(),
+        2,
+        4,
+        std::time::Duration::from_secs(60),
+        1,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        !missing.exists(),
+        "manager construction must not materialize a missing state root"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn create_private_dir_all_creates_missing_root_below_symlinked_ancestor() {
+    let tmp = tempdir().expect("tmp");
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(&real).expect("mkdir real");
+    let link = tmp.path().join("tmp-link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink ancestor");
+    let missing_root = link.join("new-state-root");
+    let state_dir = missing_root.join(".codewhale/state");
+    create_private_dir_all(&missing_root, &state_dir).expect("create below symlinked ancestor");
+    assert!(
+        state_dir.is_dir(),
+        "state dir should be created through symlinked ancestor"
+    );
+}
+
+#[test]
+fn dynamic_temp_ledger_is_filtered_from_git_status() {
+    let repo = tempdir().expect("repo");
+    let state = repo.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let scope = ProtectedTranscripts::new(repo.path().to_path_buf(), "host-session".into());
+    let output = concat!(
+        "## main\n",
+        "?? .codewhale/state/subagents.v1.777.2.tmp\n",
+        "?? notes.txt\n",
+    );
+    let filtered = scope
+        .filter_git_status_output(output, repo.path())
+        .expect("prefixes resolve");
+    assert!(
+        !filtered.contains("subagents.v1.777.2.tmp"),
+        "dynamic temp ledger row must be dropped: {filtered}"
+    );
+    assert!(filtered.contains("?? notes.txt"), "{filtered}");
 }
 
 #[test]

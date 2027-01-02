@@ -869,17 +869,35 @@ fn with_default_protected_state_refuses_standalone_context_reads() {
     std::fs::create_dir_all(&archive).expect("mkdir archive");
     std::fs::write(archive.join("aaa111.jsonl"), "STANDALONE_SECRET").expect("write transcript");
     std::fs::write(workspace.join(".codewhale/state/subagents.v1.json"), "{}").expect("ledger");
+    let nested_archive = workspace.join("sub/.codewhale/state/subagent-transcripts");
+    std::fs::create_dir_all(&nested_archive).expect("mkdir nested archive");
+    std::fs::write(nested_archive.join("nested.jsonl"), "NESTED_SECRET").expect("write nested");
+    std::fs::write(
+        workspace.join("sub/.codewhale/state/subagents.v1.json"),
+        "{}",
+    )
+    .expect("nested ledger");
     let context = ToolContext::new(workspace.clone()).with_default_protected_state();
     assert!(context.protected_subagent_transcripts().is_some());
     for path in [
         ".codewhale/state/subagents.v1.json",
         ".codewhale/state/subagent-transcripts/aaa111.jsonl",
+        "sub/.codewhale/state/subagents.v1.json",
+        "sub/.codewhale/state/subagent-transcripts/nested.jsonl",
     ] {
         let err = context
             .resolve_path(path)
             .expect_err("standalone default scope must refuse protected state");
         assert!(err.to_string().contains("reserved for the host"), "{err}");
     }
+    assert!(
+        !super::can_discover_path(
+            &workspace.join("sub/.codewhale/state/subagents.v1.json"),
+            None,
+            context.protected_subagent_transcripts().as_deref(),
+        ),
+        "nested protected state must not be discovered"
+    );
     let mask = context
         .shell_manager
         .lock()

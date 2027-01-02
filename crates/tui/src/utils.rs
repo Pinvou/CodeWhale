@@ -167,6 +167,15 @@ pub(crate) fn workspace_conflicts_with_protected_state(candidate: &Path, workspa
     let candidate = absolute_workspace_path(candidate, workspace);
     let candidate_literal =
         crate::sandbox::read_guard::normalize_lexically_for_check(candidate.as_path());
+    // A candidate rooted exactly at a `.codewhale` / `.deepseek` namespace
+    // directory (e.g. `/repo/.codewhale` from `/repo/sub`) is not caught by
+    // the per-workspace prefix check below, yet a child engine rooted there
+    // would expose `/repo/.codewhale/state/*` inside its own workspace.
+    if candidate_reaches_protected_namespace(&candidate)
+        || candidate_reaches_protected_namespace(&candidate_literal)
+    {
+        return true;
+    }
     let workspace_canonical = crate::sandbox::read_guard::canonicalize_for_check(workspace);
     let workspace_literal = crate::sandbox::read_guard::normalize_lexically_for_check(workspace);
     [workspace_canonical, workspace_literal]
@@ -181,6 +190,32 @@ pub(crate) fn workspace_conflicts_with_protected_state(candidate: &Path, workspa
                     )
             })
         })
+}
+
+fn candidate_reaches_protected_namespace(candidate: &Path) -> bool {
+    let component_matches = |component: &std::ffi::OsStr, expected: &str| {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            component
+                .to_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case(expected))
+        } else {
+            component == std::ffi::OsStr::new(expected)
+        }
+    };
+    let components: Vec<&std::ffi::OsStr> = candidate
+        .components()
+        .map(std::path::Component::as_os_str)
+        .collect();
+    let ends_at_namespace = components.last().is_some_and(|component| {
+        component_matches(component, ".codewhale") || component_matches(component, ".deepseek")
+    });
+    let has_namespace_state = components.windows(2).any(|window| {
+        (component_matches(window[0], ".codewhale") || component_matches(window[0], ".deepseek"))
+            && component_matches(window[1], "state")
+    });
+    ends_at_namespace
+        || has_namespace_state
+        || crate::tools::subagent::is_protected_subagent_state_path(candidate)
 }
 
 /// Read a workspace-local prompt artifact (`.codewhale/handoff.md`,
@@ -2131,6 +2166,18 @@ mod state_transcript_path_tests {
             assert!(
                 super::workspace_conflicts_with_protected_state(Path::new(candidate), &workspace),
                 "candidate {candidate} must be refused while protected state is active"
+            );
+        }
+        let sub_workspace = workspace.join("sub");
+        std::fs::create_dir_all(&sub_workspace).expect("mkdir sub");
+        for candidate in [
+            workspace.join(".codewhale"),
+            workspace.join(".deepseek"),
+            workspace.join(".codewhale/state"),
+        ] {
+            assert!(
+                super::workspace_conflicts_with_protected_state(&candidate, &sub_workspace),
+                "namespace-rooted candidate {candidate:?} must be refused"
             );
         }
         for candidate in [

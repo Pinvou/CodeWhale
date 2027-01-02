@@ -71,13 +71,15 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
     };
 
     let gitignore = git_root.join(".gitignore");
-    if std::fs::symlink_metadata(&gitignore)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+    let symlinked_gitignore = match std::fs::symlink_metadata(&gitignore) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if symlinked_gitignore {
         // Never follow a symlinked `.gitignore`: a workspace can point it at
         // protected host state (the ledger) and turn this append into
-        // protected-state corruption.
+        // protected-state corruption. Metadata errors also fail closed.
         return;
     }
     if crate::utils::is_state_transcript_path(&gitignore)

@@ -2765,8 +2765,10 @@ fn read_workflow_source_path(
     // trust mode, matching file tools' `resolve_candidate_path`: reading a
     // workflow source must not become a side door into host-reserved
     // transcripts or credential files.
-    if let Some(transcripts) = context.protected_subagent_transcripts()
-        && transcripts.protects(&canonical)
+    if crate::tools::subagent::is_protected_subagent_state_path(&canonical)
+        || context
+            .protected_subagent_transcripts()
+            .is_some_and(|transcripts| transcripts.protects(&canonical))
     {
         return Err(ToolError::permission_denied(
             "The raw sub-agent transcript is reserved for the host.",

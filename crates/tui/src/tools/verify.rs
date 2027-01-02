@@ -774,7 +774,11 @@ fn gather_files(files: &[String], context: &ToolContext) -> Vec<EvidenceBlock> {
             continue;
         }
         match context.resolve_path(raw) {
-            Ok(path) => match std::fs::read_to_string(&path) {
+            Ok(path) => match context
+                .check_model_read_boundary(&path, "verify")
+                .map_err(|err| err.to_string())
+                .and_then(|_| std::fs::read_to_string(&path).map_err(|err| err.to_string()))
+            {
                 Ok(content) => {
                     let display = path
                         .strip_prefix(&context.workspace)

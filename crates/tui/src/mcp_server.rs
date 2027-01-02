@@ -138,6 +138,17 @@ impl McpServer {
         let context = ToolContext::new(workspace.clone())
             .with_default_protected_state()
             .with_configured_read_denylist(&configured_read_denylist);
+        // Linux shell read masks are only enforced when bwrap is enabled;
+        // forward the operator preference like the Engine and ACP server do.
+        match context.shell_manager.lock() {
+            Ok(mut manager) => {
+                manager.set_prefer_bwrap(config.prefer_bwrap.unwrap_or(false));
+            }
+            Err(poisoned) => {
+                let mut manager = poisoned.into_inner();
+                manager.set_prefer_bwrap(config.prefer_bwrap.unwrap_or(false));
+            }
+        }
         let registry = builder.build(context);
 
         Ok(Self {

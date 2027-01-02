@@ -7955,23 +7955,6 @@ async fn create_thread_workspace_rejects_empty_path() -> Result<()> {
 }
 
 #[tokio::test]
-async fn create_thread_workspace_rejects_a_relative_path() -> Result<()> {
-    let manager = test_manager(test_runtime_dir())?;
-    let err = manager
-        .create_thread(CreateThreadRequest {
-            workspace: Some(PathBuf::from("relative/ws")),
-            ..CreateThreadRequest::default()
-        })
-        .await
-        .expect_err("a relative persisted workspace must be rejected");
-    assert!(
-        format!("{err:#}").contains("non-empty absolute path"),
-        "typed rejection: {err:#}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn update_thread_workspace_rejects_empty_path() -> Result<()> {
     let manager = test_manager(test_runtime_dir())?;
     let thread = manager

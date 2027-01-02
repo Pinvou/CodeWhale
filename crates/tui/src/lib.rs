@@ -12232,9 +12232,26 @@ async fn build_direct_workflow_tool(
         &[],
         crate::core::authority::SandboxNetworkAccess::from_config(config.sandbox_network_access),
     ));
+    // Match Engine::new/ACP: Linux shell read masks (including the protected
+    // sub-agent state paths installed above) only apply when bwrap is enabled.
+    match context.shell_manager.lock() {
+        Ok(mut manager) => {
+            manager.set_prefer_bwrap(config.prefer_bwrap.unwrap_or(false));
+        }
+        Err(poisoned) => {
+            let mut manager = poisoned.into_inner();
+            manager.set_prefer_bwrap(config.prefer_bwrap.unwrap_or(false));
+        }
+    }
     // Match Engine::new: standalone workflow children consult the configured
-    // process read deny-list, not only the built-in fallback.
-    crate::sandbox::read_guard::set_active(config.read_denylist());
+    // process read deny-list, not only the built-in fallback, and keep the
+    // default protected scope paths in the process-wide guard.
+    let protected_read_paths = context
+        .protected_subagent_state
+        .as_ref()
+        .map(|scope| scope.read_guard_paths())
+        .unwrap_or_default();
+    crate::sandbox::read_guard::set_active_merged(config.read_denylist(), &protected_read_paths);
     let network_policy = config.network.clone().map(|network| {
         crate::network_policy::NetworkPolicyDecider::with_default_audit(network.into_runtime())
     });

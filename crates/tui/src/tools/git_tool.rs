@@ -60,7 +60,7 @@ impl ToolSpec for GitTool {
     }
 
     fn description(&self) -> &'static str {
-        "Inspect repository state and history with status, diff, log, show, or blame. No action mutates the repository; repository helpers are pinned inert and external diff/textconv are disabled."
+        "Inspect repository state and history with status, diff, log, show, or blame. No action mutates the repository; repository-local helpers are pinned inert and external diff/textconv are disabled."
     }
 
     fn input_schema(&self) -> Value {

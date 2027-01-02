@@ -6738,6 +6738,10 @@ fn readonly_default_scope_gate_refuses_protected_state_bypasses() {
         "ls -R".to_string(),
         "git ls-files".to_string(),
         "git ls-files --exclude-from=.codewhale".to_string(),
+        "du -a .".to_string(),
+        "find src -L".to_string(),
+        "find src -follow".to_string(),
+        "git -C .codewhale/state/subagent-transcripts status".to_string(),
         format!("cat {absolute_ledger}"),
     ];
     for command in &denied {
@@ -6877,6 +6881,7 @@ async fn readonly_default_scope_tool_refuses_protected_state_bypasses() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn readonly_no_scope_tool_keeps_protected_looking_reads_unaffected() {
     let workspace = tempdir().expect("workspace");

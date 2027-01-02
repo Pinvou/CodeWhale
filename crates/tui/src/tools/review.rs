@@ -813,6 +813,9 @@ async fn resolve_review_source(
 
 fn resolve_file_target(target: &str, context: &ToolContext) -> Result<ReviewSource, ToolError> {
     let path = context.resolve_path(target)?;
+    // Review file reads are local raw reads: apply the same process read
+    // boundary (configured read deny-list + protected state) as file tools.
+    context.check_model_read_boundary(&path, "review")?;
     if !path.is_file() {
         return Err(ToolError::invalid_input(format!(
             "Target is not a file: {}",

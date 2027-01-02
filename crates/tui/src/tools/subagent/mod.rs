@@ -4714,11 +4714,17 @@ impl SubAgentManager {
 
     fn require_coordination_process_lock(mut self) -> Self {
         self.coordination_process_lock_required = true;
-        *self
-            .coordination_process_lock
-            .get_mut()
-            .expect("coordination lock slot poisoned") =
-            CoordinationProcessLock::acquire(&self.state_root).ok();
+        // Never materialize a missing state root (or a typo'd workspace path)
+        // just to probe the coordination lock; acquisition creates the state
+        // directory chain, and Engine construction separately refuses to
+        // create a missing root.
+        if normalize_subagent_workspace(&self.state_root).is_dir() {
+            *self
+                .coordination_process_lock
+                .get_mut()
+                .expect("coordination lock slot poisoned") =
+                CoordinationProcessLock::acquire(&self.state_root).ok();
+        }
         self
     }
 
@@ -9394,6 +9400,14 @@ pub(crate) fn is_protected_subagent_state_path(path: &Path) -> bool {
     canonical != path && is_protected_state_components(&canonical)
 }
 
+/// Static protected-state predicate using a canonical target already resolved
+/// by the caller, so a discovery walk does not repeat realpath syscalls.
+pub(crate) fn is_protected_subagent_state_path_with_resolved(path: &Path, resolved: &Path) -> bool {
+    let lexical = crate::sandbox::read_guard::normalize_lexically_for_check(path);
+    is_protected_state_components(&lexical)
+        || (resolved != path && is_protected_state_components(resolved))
+}
+
 fn is_legacy_ledger_temp_name(component: &std::ffi::OsStr) -> bool {
     component.to_str().is_some_and(|name| {
         let folded = if cfg!(any(target_os = "macos", target_os = "windows")) {
@@ -9558,17 +9572,43 @@ impl ProtectedTranscripts {
         extra_state_directories: &[PathBuf],
     ) -> Self {
         let state_root = normalize_subagent_workspace(&state_root);
+        let state_root_literal =
+            crate::sandbox::read_guard::normalize_lexically_for_check(&state_root);
+        // A workspace-controlled symlink for `.codewhale/state` (or a leaf) can
+        // resolve to an ancestor of the workspace/state root (even `/`). Such
+        // a canonical spelling must never become a denied target: masking it
+        // would disable the entire shell sandbox, and it is not a location the
+        // host reserved. Only accept a canonical state directory when it is
+        // not the filesystem root and does not contain the state root.
+        let trusted_state_dir_canonical = |literal: &Path, canonical: &Path| -> PathBuf {
+            if canonical == literal {
+                return literal.to_path_buf();
+            }
+            if canonical == Path::new("/")
+                || crate::sandbox::read_guard::path_is_within_for_check(
+                    &state_root_literal,
+                    canonical,
+                )
+            {
+                return literal.to_path_buf();
+            }
+            canonical.to_path_buf()
+        };
         let state_directory_literal = crate::sandbox::read_guard::normalize_lexically_for_check(
             &subagent_state_directory(&state_root),
         );
-        let state_directory =
-            crate::sandbox::read_guard::canonicalize_for_check(&state_directory_literal);
+        let state_directory = trusted_state_dir_canonical(
+            &state_directory_literal,
+            &crate::sandbox::read_guard::canonicalize_for_check(&state_directory_literal),
+        );
         let legacy_state_directory_literal =
             crate::sandbox::read_guard::normalize_lexically_for_check(
                 &legacy_subagent_state_directory(&state_root),
             );
-        let legacy_state_directory =
-            crate::sandbox::read_guard::canonicalize_for_check(&legacy_state_directory_literal);
+        let legacy_state_directory = trusted_state_dir_canonical(
+            &legacy_state_directory_literal,
+            &crate::sandbox::read_guard::canonicalize_for_check(&legacy_state_directory_literal),
+        );
 
         // Primary state directories plus any enclosing `.codewhale/state` /
         // `.deepseek/state` when the workspace itself is rooted at/below one,
@@ -9591,7 +9631,10 @@ impl ProtectedTranscripts {
             {
                 continue;
             }
-            let canonical = crate::sandbox::read_guard::canonicalize_for_check(&literal);
+            let canonical = trusted_state_dir_canonical(
+                &literal,
+                &crate::sandbox::read_guard::canonicalize_for_check(&literal),
+            );
             push_unique(&mut extra_state_dirs, literal.clone());
             if canonical != literal {
                 push_unique(&mut extra_state_dirs, canonical.clone());
@@ -9960,7 +10003,9 @@ impl ProtectedTranscripts {
         }
         let mut filtered = String::with_capacity(output.len());
         for line in output.split_inclusive('\n') {
-            if !status_line_touches_protected_archive(line, &prefixes) {
+            if !status_line_touches_protected_archive(line, &prefixes)
+                && !status_line_names_dynamic_temp_ledger(line)
+            {
                 filtered.push_str(line);
             }
         }
@@ -10072,9 +10117,40 @@ impl ProtectedTranscripts {
         // unconditionally plus only safe canonical targets (canonical targets
         // that stayed within a frozen state directory). Keeping the literal
         // leaf alias even when its canonical target escapes the state root
-        // lets the literal alias stay protected without widening the deny set
-        // to the workspace-controlled symlink target.
+        // lets the literal alias stay protected without widening the in-process
+        // deny set to the workspace-controlled symlink target.
         self.protected_path_spellings()
+    }
+
+    /// Protected paths safe to hand to the OS sandbox wrappers. Shell masks
+    /// re-canonicalize their inputs (`SandboxManager::set_denied_read_subpaths`,
+    /// bwrap, the ReadOnly archive gate), so a literal leaf that is itself a
+    /// workspace-controlled symlink escaping the state directory (for example
+    /// a committed `.deepseek/state/subagent-transcripts -> /`) must not enter
+    /// the shell deny set: its re-canonicalized target would widen the mask to
+    /// `/` or another host directory. Keep only spellings that resolve at or
+    /// below one of the frozen state directories.
+    pub(crate) fn shell_deny_paths(&self) -> Vec<PathBuf> {
+        self.protected_path_spellings()
+            .into_iter()
+            .filter(|path| {
+                let canonical = crate::sandbox::read_guard::canonicalize_for_check(path);
+                if canonical == *path {
+                    return true;
+                }
+                [
+                    &self.state_directory_literal,
+                    &self.state_directory,
+                    &self.legacy_state_directory_literal,
+                    &self.legacy_state_directory,
+                ]
+                .into_iter()
+                .chain(self.extra_state_directories.iter())
+                .any(|state_dir| {
+                    crate::sandbox::read_guard::path_is_within_for_check(&canonical, state_dir)
+                })
+            })
+            .collect()
     }
 }
 
@@ -10242,6 +10318,50 @@ fn decode_git_status_path(raw: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// Match a porcelain row whose path is a dynamically created pre-upgrade
+/// ledger temp leaf (`<ns>/state/subagents.v1.<pid>.<seq>.tmp`), which is not
+/// enumerated in the frozen protected spellings at construction time.
+fn status_line_names_dynamic_temp_ledger(line: &str) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.starts_with("##") {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || bytes[2] != b' ' {
+        return false;
+    }
+    let Some(field) = line.get(3..) else {
+        return false;
+    };
+    let is_rename_copy =
+        bytes[0] == b'R' || bytes[0] == b'C' || bytes[1] == b'R' || bytes[1] == b'C';
+    let paths = if is_rename_copy {
+        status_field_paths(field)
+            .into_iter()
+            .map(decode_git_status_path)
+            .collect::<Vec<_>>()
+    } else {
+        vec![decode_git_status_path(field)]
+    };
+    paths.iter().any(|path| {
+        let components: Vec<&str> = path.split('/').collect();
+        components.len() >= 3
+            && is_legacy_ledger_temp_name(std::ffi::OsStr::new(components[components.len() - 1]))
+            && subagent_state_component_matches(
+                std::ffi::OsStr::new(components[components.len() - 2]),
+                "state",
+            )
+            && (subagent_state_component_matches(
+                std::ffi::OsStr::new(components[components.len() - 3]),
+                ".codewhale",
+            ) || subagent_state_component_matches(
+                std::ffi::OsStr::new(components[components.len() - 3]),
+                ".deepseek",
+            ))
+    })
+}
+
 fn status_path_is_protected(path: &str, archive_relative: &str) -> bool {
     if archive_relative.is_empty() {
         // The repository root itself sits inside the archive: every path is
@@ -10276,9 +10396,18 @@ fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts
         .as_ref()?
         .subagent_transcripts
         .as_deref()?;
-    scope
-        .belongs_to_session(&context.state_namespace)
-        .then_some(scope)
+    if !scope.belongs_to_session(&context.state_namespace) {
+        return None;
+    }
+    // A stale projection left behind after a workspace/session rebind must not
+    // keep serving the old workspace's transcript archive: the engine's
+    // effective protected scope is authoritative when attached.
+    if let Some(effective) = context.protected_subagent_transcripts()
+        && !scope.state_root_matches(effective.state_root())
+    {
+        return None;
+    }
+    Some(scope)
 }
 
 fn model_transcript_reference(context: &ToolContext, agent_id: &str) -> Option<Value> {
@@ -10609,7 +10738,19 @@ fn create_private_root_chain(root: &Path) -> std::io::Result<()> {
     loop {
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                // Symlinked ancestors above the configured root are ordinary
+                // host layout (macOS `/tmp` -> `/private/tmp`, a symlinked
+                // home). Follow them when they resolve to a directory; the
+                // symlink-component refusal for paths *below* the state root
+                // remains in `create_private_dir_all`/`reject_root_relative_symlinks`.
+                let is_dir = if metadata.file_type().is_symlink() {
+                    fs::metadata(&current)
+                        .map(|resolved| resolved.is_dir())
+                        .unwrap_or(false)
+                } else {
+                    metadata.is_dir()
+                };
+                if !is_dir {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotADirectory,
                         format!(
@@ -10833,9 +10974,16 @@ fn read_bounded_legacy_ledger(path: &Path) -> std::io::Result<Vec<u8>> {
 
 fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
     let mut file = open_verified_subagent_state_file(state_root, path)?;
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    Ok(raw)
+    let mut bytes = Vec::new();
+    std::io::Read::take(&mut file, MAX_LEGACY_SUBAGENT_LEDGER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LEGACY_SUBAGENT_LEDGER_BYTES {
+        return Err(anyhow!(
+            "sub-agent state ledger exceeds {MAX_LEGACY_SUBAGENT_LEDGER_BYTES} bytes: {}",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| anyhow!("sub-agent state ledger is not valid UTF-8: {err}"))
 }
 
 fn open_verified_subagent_state_file(state_root: &Path, path: &Path) -> Result<fs::File> {
@@ -11103,6 +11251,7 @@ pub fn new_shared_subagent_manager_with_state_root_and_timeout(
             None
         }
     };
+    let state_root_exists = normalize_subagent_workspace(&state_root).is_dir();
     let manager = if state_root == workspace {
         SubAgentManager::new(workspace, max_agents)
     } else {
@@ -11119,7 +11268,11 @@ pub fn new_shared_subagent_manager_with_state_root_and_timeout(
         manager = manager.with_state_path(state_path);
     }
     manager = manager.require_coordination_process_lock();
-    if let Err(error) = manager.ensure_coordination_process_lock() {
+    // Do not materialize a missing state root (or a typo'd workspace path)
+    // just to acquire the coordination lock; Engine construction separately
+    // refuses to create a missing root, so skip the lock/load entirely when
+    // the root does not exist yet.
+    if state_root_exists && let Err(error) = manager.ensure_coordination_process_lock() {
         tracing::warn!(target: "subagent", %error, "this session cannot append to the shared coordination ledger");
     }
     // Loading is a read. It was previously gated behind the *write* flock,

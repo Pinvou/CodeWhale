@@ -2393,8 +2393,10 @@ impl Engine {
         // Reinstall the process-wide read guard for the new scope so
         // in-process readers (`@` mentions, raw reads) see the rebound state
         // paths, including canonical targets of symlinked state directories.
-        crate::sandbox::read_guard::set_active(self.config.read_denylist.clone());
-        crate::sandbox::read_guard::extend_active_subtrees(&scope.read_guard_paths());
+        crate::sandbox::read_guard::set_active_merged(
+            self.config.read_denylist.clone(),
+            &scope.read_guard_paths(),
+        );
         if let Err(err) = scope.ensure_protected_state_files() {
             tracing::warn!(
                 target: "subagent",
@@ -2423,6 +2425,19 @@ impl Engine {
         subagent_state_root: &std::path::Path,
         session_id: &str,
     ) -> std::sync::Arc<crate::tools::subagent::ProtectedTranscripts> {
+        // An explicitly configured external state root must not leave the
+        // live workspace's own `.codewhale/state` / `.deepseek/state` trees
+        // unprotected (a previous run in this workspace may have written
+        // them). Include them as extra state directories whenever the live
+        // root differs from the workspace.
+        let mut extra_state_directories: Vec<std::path::PathBuf> = Vec::new();
+        if crate::sandbox::read_guard::canonicalize_for_check(&config.workspace)
+            != crate::sandbox::read_guard::canonicalize_for_check(subagent_state_root)
+        {
+            for namespace in [".codewhale", ".deepseek"] {
+                extra_state_directories.push(config.workspace.join(namespace).join("state"));
+            }
+        }
         if let Some(scope) = config
             .host
             .model_history_projection
@@ -2430,18 +2445,30 @@ impl Engine {
             .and_then(|projection| projection.subagent_transcripts.clone())
         {
             if scope.state_root_matches(subagent_state_root) {
-                return scope;
+                if extra_state_directories.is_empty() {
+                    return scope;
+                }
+                return std::sync::Arc::new(
+                    scope.extended_with_state_directories(&extra_state_directories),
+                );
             }
             tracing::warn!(
                 protected_root = %scope.state_root().display(),
                 live_root = %subagent_state_root.display(),
                 "host protected sub-agent scope root does not match the live sub-agent state root; using the default scope for the live root"
             );
+            // Never drop a host-projection scope's protected directories on a
+            // stale/mismatched root: union them into the fallback so previously
+            // protected host state stays hidden from tools.
+            extra_state_directories.extend(scope.state_directories());
         }
-        std::sync::Arc::new(crate::tools::subagent::ProtectedTranscripts::new(
-            subagent_state_root.to_path_buf(),
-            session_id.to_string(),
-        ))
+        std::sync::Arc::new(
+            crate::tools::subagent::ProtectedTranscripts::new_with_extra_state_directories(
+                subagent_state_root.to_path_buf(),
+                session_id.to_string(),
+                &extra_state_directories,
+            ),
+        )
     }
 
     /// Denied read paths for sandboxed shell children: the configured/host
@@ -2471,7 +2498,7 @@ impl Engine {
                 .and_then(|projection| projection.subagent_transcripts.clone())
         });
         if let Some(transcripts) = scope {
-            denied.extend(transcripts.read_guard_paths());
+            denied.extend(transcripts.shell_deny_paths());
         }
         denied
     }
@@ -2681,10 +2708,14 @@ impl Engine {
         // The OS wrappers below only cover child processes. Codewhale's own
         // `read_file`/`read`/`read_media` tools read in-process, so the same
         // deny-list is installed process-wide for them to consult (S1).
-        crate::sandbox::read_guard::set_active(config.read_denylist.clone());
-        if let Some(transcripts) = protected_subagent_state.as_deref() {
-            crate::sandbox::read_guard::extend_active_subtrees(&transcripts.read_guard_paths());
-        }
+        let protected_read_paths = protected_subagent_state
+            .as_deref()
+            .map(|transcripts| transcripts.read_guard_paths())
+            .unwrap_or_default();
+        crate::sandbox::read_guard::set_active_merged(
+            config.read_denylist.clone(),
+            &protected_read_paths,
+        );
         // Materialize the protected transcript archive before any shell/PTY/
         // background child can spawn: bubblewrap only masks an existing
         // directory, so a lazily-created archive would leave early shells
@@ -10901,8 +10932,29 @@ mod protected_state_regression_tests {
         assert!(scope.protects(&live_ledger));
         let foreign_ledger = foreign.path().join(".codewhale/state/subagents.v1.json");
         assert!(
-            !scope.protects(&foreign_ledger),
-            "the rejected foreign projection root must not redefine the live scope"
+            scope.protects(&foreign_ledger),
+            "a mismatched host projection root must stay protected via the fallback union"
+        );
+    }
+
+    #[test]
+    fn explicit_external_state_root_also_protects_the_live_workspace_state() {
+        let workspace = tempdir().expect("workspace");
+        let external = tempdir().expect("external");
+        let config = EngineConfig {
+            workspace: workspace.path().to_path_buf(),
+            subagent_state_root: Some(external.path().to_path_buf()),
+            ..Default::default()
+        };
+        let scope =
+            Engine::effective_protected_transcripts(&config, external.path(), "host-session");
+        assert!(
+            scope.protects(&workspace.path().join(".codewhale/state/subagents.v1.json")),
+            "the live workspace's own state tree must stay protected with an external root"
+        );
+        assert!(
+            scope.protects(&external.path().join(".codewhale/state/subagents.v1.json")),
+            "the configured external state tree must be protected"
         );
     }
 

@@ -509,6 +509,12 @@ pub(super) async fn guard_git_output_paths_with_range(
             "git diff/show could not be filtered: protected path mapping failed",
         ));
     }
+    if prefixes.is_empty() {
+        // No protected path lies inside this repository (verified above via
+        // archive_is_outside_repo): skip the expensive rename/copy probes and
+        // emit no pathspec exclusions.
+        return Ok(Vec::new());
+    }
     let magic = if cfg!(any(target_os = "macos", target_os = "windows")) {
         ":(icase,top,exclude,literal)"
     } else {
@@ -518,6 +524,48 @@ pub(super) async fn guard_git_output_paths_with_range(
         .into_iter()
         .map(|prefix| format!("{magic}{prefix}"))
         .collect();
+    // Pre-upgrade ledger temp leaves (`subagents.v1.<pid>.<seq>.tmp`) created
+    // after scope construction are not in the frozen literal spellings;
+    // exclude them with a glob under every protected state directory that
+    // lies inside this repository.
+    let glob_magic = if cfg!(any(target_os = "macos", target_os = "windows")) {
+        ":(icase,top,exclude,glob)"
+    } else {
+        ":(top,exclude,glob)"
+    };
+    let repo_literal = crate::sandbox::read_guard::normalize_lexically_for_check(&repo_root);
+    for state_dir in transcripts.state_directories() {
+        for repo in [repo_literal.as_path(), repo_canonical.as_path()] {
+            let Some(components) =
+                crate::sandbox::read_guard::path_strip_prefix_folded(&state_dir, repo)
+            else {
+                continue;
+            };
+            let mut relative = String::new();
+            let mut utf8 = true;
+            for (index, component) in components.iter().enumerate() {
+                let Some(part) = component.to_str() else {
+                    utf8 = false;
+                    break;
+                };
+                if index > 0 {
+                    relative.push('/');
+                }
+                relative.push_str(part);
+            }
+            if !utf8 {
+                continue;
+            }
+            let pattern = if relative.is_empty() {
+                format!("{glob_magic}subagents.v1.*.tmp")
+            } else {
+                format!("{glob_magic}{relative}/subagents.v1.*.tmp")
+            };
+            if !exclusions.contains(&pattern) {
+                exclusions.push(pattern);
+            }
+        }
+    }
     // Excluding only the protected source path makes git treat a rename/copy
     // out of the archive as a brand-new file at the unprotected destination,
     // printing the full transcript content. Exclude those destinations too.
@@ -1113,22 +1161,44 @@ pub(super) async fn run_git_command_with_workspace(
         "-c".to_string(),
         "log.showSignature=false".to_string(),
         "-c".to_string(),
+        format!("gpg.program={inert_git_helper}"),
+        "-c".to_string(),
+        "format.pretty=medium".to_string(),
+        "-c".to_string(),
         "diff.relative=false".to_string(),
         "-c".to_string(),
         "diff.renameLimit=0".to_string(),
     ];
-    let filter_pins =
-        super::shell::repository_filter_pin_tuples_with_workspace(workspace_root, working_dir)
-            .map_err(|reason| {
-                ToolError::permission_denied(format!(
-                    "Git repository configuration could not be safely neutralized: {reason}"
-                ))
-            })?;
-    for (name, clean, smudge, process) in filter_pins {
+    let workspace_root_owned = workspace_root.to_path_buf();
+    let working_dir_owned = working_dir.to_path_buf();
+    let filter_pins = tokio::task::spawn_blocking(move || {
+        super::shell::repository_filter_pin_tuples_with_workspace(
+            &workspace_root_owned,
+            &working_dir_owned,
+        )
+    })
+    .await
+    .map_err(|error| {
+        ToolError::execution_failed(format!(
+            "Git repository configuration discovery could not be scheduled: {error}"
+        ))
+    })?
+    .map_err(|reason| {
+        ToolError::permission_denied(format!(
+            "Git repository configuration could not be safely neutralized: {reason}"
+        ))
+    })?;
+    if let Some((name, _clean, _smudge, true)) =
+        filter_pins.iter().find(|(_, _, _, process)| *process)
+    {
+        return Err(ToolError::permission_denied(format!(
+            "Git repository configures a long-running content filter (`filter.{name}.process`), which cannot be neutralized safely for a read-only Git call"
+        )));
+    }
+    for (name, clean, smudge, _process) in filter_pins {
         for (armed, key, value) in [
             (clean, "clean", "cat".to_string()),
             (smudge, "smudge", "cat".to_string()),
-            (process, "process", inert_git_helper.to_string()),
         ] {
             if armed {
                 config_pins.push("-c".to_string());
@@ -1935,5 +2005,31 @@ mod tests {
             "outside ssh helper ran before the lazy-fetch refusal: {result:?}"
         );
         result.expect_err("partial-clone/promisor repo must fail closed before git runs");
+    }
+
+    #[tokio::test]
+    async fn git_runner_pins_repository_format_and_gpg_helpers() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        for (key, expected) in [
+            ("format.pretty", "medium"),
+            ("gpg.program", "/usr/bin/false"),
+        ] {
+            let output = run_git_command(
+                tmp.path(),
+                &["config".to_string(), "--get".to_string(), key.to_string()],
+            )
+            .await
+            .expect("git config spawn");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if key == "gpg.program" && cfg!(windows) {
+                assert!(stdout.contains("cmd.exe"), "{stdout}");
+            } else {
+                assert!(stdout.trim() == expected, "{key}: {stdout}");
+            }
+        }
     }
 }

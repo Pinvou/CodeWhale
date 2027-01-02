@@ -602,13 +602,19 @@ pub(super) fn can_discover_path(
         return false;
     }
     let guard = crate::sandbox::read_guard::active();
-    if protected_transcripts.is_none() && guard.is_empty() {
-        return true;
-    }
     // Both deny-lists check the literal and canonical spellings. Resolve once
     // per entry so a walk with transcript protection attached does not repeat
     // realpath syscalls for the same path.
     let resolved = crate::sandbox::read_guard::canonicalize_for_check(path);
+    // Static namespace predicate: any `<ns>/state/<protected leaf>` anywhere
+    // in the walk is host-reserved, not only the configured state root's tree
+    // (nested projects/previous external roots would otherwise stay readable).
+    if crate::tools::subagent::is_protected_subagent_state_path_with_resolved(path, &resolved) {
+        return false;
+    }
+    if protected_transcripts.is_none() && guard.is_empty() {
+        return true;
+    }
     if protected_transcripts
         .is_some_and(|transcripts| transcripts.protects_with_resolved(path, &resolved))
     {
@@ -1295,8 +1301,10 @@ impl ToolContext {
                 "This path is reserved for the host.",
             ));
         }
-        if let Some(transcripts) = self.protected_subagent_transcripts()
-            && transcripts.protects(path)
+        if crate::tools::subagent::is_protected_subagent_state_path(path)
+            || self
+                .protected_subagent_transcripts()
+                .is_some_and(|transcripts| transcripts.protects(path))
         {
             return Err(ToolError::permission_denied(
                 "The raw sub-agent transcript is reserved for the host.",
@@ -1318,10 +1326,11 @@ impl ToolContext {
     }
 
     fn resolve_candidate_path(&self, candidate: PathBuf) -> Result<PathBuf, ToolError> {
-        if self
-            .protected_subagent_transcripts()
-            .as_deref()
-            .is_some_and(|transcripts| transcripts.protects(&candidate))
+        if crate::tools::subagent::is_protected_subagent_state_path(&candidate)
+            || self
+                .protected_subagent_transcripts()
+                .as_deref()
+                .is_some_and(|transcripts| transcripts.protects(&candidate))
         {
             return Err(ToolError::permission_denied(
                 "The raw sub-agent transcript is reserved for the host.",
@@ -1548,11 +1557,18 @@ impl ToolContext {
                     "failed to materialize protected sub-agent state for standalone tool context"
                 );
             }
-            let denied = scope.read_guard_paths();
+            let active_paths = scope.read_guard_paths();
+            // Match Engine::new: standalone ACP/MCP/workflow contexts must
+            // also extend the process-wide guard for active-guard-only
+            // consumers (mentions, cache-maximal working-set reads).
+            crate::sandbox::read_guard::extend_active_subtrees(&active_paths);
+            let shell_denied = scope.shell_deny_paths();
             match self.shell_manager.lock() {
-                Ok(mut manager) => manager.extend_denied_read_subpaths(denied),
+                Ok(mut manager) => manager.extend_denied_read_subpaths(shell_denied),
                 Err(poisoned) => {
-                    poisoned.into_inner().extend_denied_read_subpaths(denied);
+                    poisoned
+                        .into_inner()
+                        .extend_denied_read_subpaths(shell_denied);
                 }
             }
             self.protected_subagent_state = Some(scope);

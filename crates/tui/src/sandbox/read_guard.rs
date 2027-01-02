@@ -455,6 +455,24 @@ pub fn set_active(list: ReadDenylist) {
     }
 }
 
+/// Install the configured deny-list while preserving previously registered
+/// protected subtree rules, then extend with `protected_paths`. Unlike
+/// `set_active`, this never shrinks the active deny-list in a multi-engine
+/// host where one engine's construction/sync must not drop another engine's
+/// extended protected scope. Deny rules only grow, which is conservative.
+pub(crate) fn set_active_merged(list: ReadDenylist, protected_paths: &[PathBuf]) {
+    let mut merged = list;
+    let previous = active();
+    let previous_paths = previous.subtree_paths();
+    if !previous_paths.is_empty() {
+        merged.extend_with_literal_subtrees(&previous_paths);
+    }
+    if !protected_paths.is_empty() {
+        merged.extend_with_literal_subtrees(protected_paths);
+    }
+    set_active(merged);
+}
+
 /// Extend the process-wide active deny-list with literal subtree rules for
 /// protected sub-agent state paths (canonical spellings of symlinked state
 /// dirs, custom external state roots, carried-over rebind scopes). In-process

@@ -281,16 +281,18 @@ impl AutomationTool {
                 "automation cwd cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
             ));
         }
-        if context.protected_subagent_transcripts().is_some()
-            && trust_mode == Some(true)
-            && cwds.iter().any(|cwd| {
-                crate::sandbox::read_guard::canonicalize_for_check(cwd)
-                    != crate::sandbox::read_guard::canonicalize_for_check(&context.workspace)
-            })
-        {
-            return Err(ToolError::permission_denied(
-                "a trusted automation cwd must match the current workspace while protected sub-agent state is active",
-            ));
+        if context.protected_subagent_transcripts().is_some() && trust_mode == Some(true) {
+            let session_workspace =
+                crate::sandbox::read_guard::canonicalize_for_check(&context.workspace);
+            let trusted_cwds_match = !cwds.is_empty()
+                && cwds.iter().all(|cwd| {
+                    crate::sandbox::read_guard::canonicalize_for_check(cwd) == session_workspace
+                });
+            if !trusted_cwds_match {
+                return Err(ToolError::permission_denied(
+                    "a trusted automation cwd must match the current workspace while protected sub-agent state is active",
+                ));
+            }
         }
         let req = CreateAutomationRequest {
             name: required_str(input, "name")?.to_string(),
@@ -397,19 +399,38 @@ impl AutomationTool {
         } else {
             None
         };
-        if context.protected_subagent_transcripts().is_some() && trust_mode == Some(true) {
-            let session_workspace =
-                crate::sandbox::read_guard::canonicalize_for_check(&context.workspace);
-            let trusted_cwds_match = cwds_update.as_ref().is_some_and(|cwds| {
-                !cwds.is_empty()
-                    && cwds.iter().all(|cwd| {
-                        crate::sandbox::read_guard::canonicalize_for_check(cwd) == session_workspace
-                    })
-            });
-            if !trusted_cwds_match {
-                return Err(ToolError::permission_denied(
-                    "a trusted automation cwd must match the current workspace while protected sub-agent state is active",
-                ));
+        if context.protected_subagent_transcripts().is_some() {
+            let automation_id = required_str(input, "automation_id")?;
+            let existing = manager
+                .get_automation(automation_id)
+                .map_err(|e| ToolError::execution_failed(e.to_string()))?;
+            // Effective trust after this update: a request that omits
+            // `trust_mode` on an already-trusted automation stays trusted, so
+            // its (possibly newly supplied) cwds must still be re-validated.
+            let effective_trust = trust_mode.or(existing.trust_mode).unwrap_or(false);
+            if effective_trust {
+                let session_workspace =
+                    crate::sandbox::read_guard::canonicalize_for_check(&context.workspace);
+                let matches_session = |cwds: &[PathBuf]| {
+                    !cwds.is_empty()
+                        && cwds.iter().all(|cwd| {
+                            crate::sandbox::read_guard::canonicalize_for_check(cwd)
+                                == session_workspace
+                        })
+                };
+                let effective_cwds = cwds_update.clone().unwrap_or_else(|| existing.cwds.clone());
+                // Re-affirming trust_mode in this request still requires the
+                // request itself to name session cwds; an update that omits
+                // trust_mode must not be able to move an already-trusted
+                // record to a foreign cwd unchecked.
+                let toggled_trust = trust_mode == Some(true);
+                let request_reaffirmed =
+                    !toggled_trust || cwds_update.as_deref().is_some_and(matches_session);
+                if !matches_session(&effective_cwds) || !request_reaffirmed {
+                    return Err(ToolError::permission_denied(
+                        "a trusted automation cwd must match the current workspace while protected sub-agent state is active",
+                    ));
+                }
             }
         }
         let req = UpdateAutomationRequest {
@@ -771,6 +792,39 @@ mod tests {
         assert!(
             toggled.is_err(),
             "enabling trust_mode without re-affirming session cwds must fail closed: {toggled:?}"
+        );
+
+        let empty_cwds = tool
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "trusted-no-cwds",
+                    "prompt": "work",
+                    "rrule": "FREQ=HOURLY;INTERVAL=1",
+                    "cwds": [],
+                    "trust_mode": true
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            empty_cwds.is_err(),
+            "a trusted automation with empty cwds must be refused: {empty_cwds:?}"
+        );
+
+        let foreign_update = tool
+            .execute(
+                json!({
+                    "action": "update",
+                    "automation_id": automation_id,
+                    "cwds": [foreign.to_string_lossy()]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            foreign_update.is_err(),
+            "moving an already-trusted automation to a foreign cwd must be refused: {foreign_update:?}"
         );
     }
 }

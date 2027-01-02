@@ -94,6 +94,8 @@ impl ToolSpec for GitLogTool {
         let until = optional_str(&input, "until")?.map(ToOwned::to_owned);
 
         let mut args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "log".to_string(),
             "--no-color".to_string(),
             // Match diff/show: repo-configured external diff, textconv, and
@@ -234,6 +236,10 @@ impl ToolSpec for GitShowTool {
             "-c".to_string(),
             "core.quotepath=false".to_string(),
             "show".to_string(),
+            // Explicit format: repository config `format.pretty` must not be
+            // able to select `%G?`-style placeholders that invoke gpg helpers
+            // during a nominally read-only show.
+            "--format=medium".to_string(),
             "--no-color".to_string(),
             "--no-ext-diff".to_string(),
             "--no-textconv".to_string(),
@@ -909,5 +915,106 @@ mod tests {
             .await
             .expect_err("directory path should fail");
         assert!(matches!(result, ToolError::InvalidInput { .. }));
+    }
+
+    #[tokio::test]
+    async fn git_show_overrides_repository_format_pretty() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
+        commit_all(tmp.path(), "first");
+        run_git(
+            tmp.path(),
+            &["config", "format.pretty", "format:REPO_FORMAT_INJECTED%n"],
+        );
+
+        let ctx = ToolContext::new(tmp.path());
+        let result = GitShowTool
+            .execute(json!({ "rev": "HEAD", "stat": false }), &ctx)
+            .await
+            .expect("execute");
+        assert!(result.success, "{}", result.content);
+        assert!(
+            !result.content.contains("REPO_FORMAT_INJECTED"),
+            "repository format.pretty must not control git show output: {}",
+            result.content
+        );
+        assert!(result.content.contains("first"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn git_blame_refuses_repo_ignore_revs_file_pointing_at_protected_state() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(
+            state.join("abc.jsonl"),
+            "{\"agent_id\":\"SECRET_AGENT_ID_XYZ\"}\n",
+        )
+        .expect("write transcript");
+        fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
+        commit_all(tmp.path(), "first");
+        run_git(
+            tmp.path(),
+            &[
+                "config",
+                "blame.ignoreRevsFile",
+                ".codewhale/state/subagent-transcripts/abc.jsonl",
+            ],
+        );
+
+        let ctx = ToolContext::new(tmp.path());
+        let err = GitBlameTool
+            .execute(
+                json!({ "path": "file.txt", "start_line": 1, "max_lines": 10 }),
+                &ctx,
+            )
+            .await
+            .expect_err("repo config reading protected state must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("protected sub-agent state"), "{msg}");
+        assert!(
+            !msg.contains("SECRET_AGENT_ID_XYZ"),
+            "protected content must not echo through blame: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_show_excludes_dynamic_temp_ledger_paths() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        let state = tmp.path().join(".codewhale/state");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("subagents.v1.999.1.tmp"), "TEMP_LEDGER_SECRET").expect("write temp");
+        commit_all(tmp.path(), "add temp ledger");
+        fs::remove_file(state.join("subagents.v1.999.1.tmp")).expect("remove temp");
+        commit_all(tmp.path(), "remove temp");
+
+        let ctx = ToolContext::new(tmp.path().to_path_buf()).with_default_protected_state();
+        let result = GitShowTool
+            .execute(json!({ "rev": "HEAD", "stat": false }), &ctx)
+            .await
+            .expect("execute");
+        assert!(result.success, "{}", result.content);
+        assert!(
+            !result.content.contains("TEMP_LEDGER_SECRET"),
+            "temp ledger content leaked: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("subagents.v1.999.1.tmp"),
+            "temp ledger path leaked: {}",
+            result.content
+        );
     }
 }
