@@ -401,8 +401,9 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// covers it, since canonicalization returns the on-disk spelling. The
 /// reverse face also exists: full `to_lowercase` merges a few letterlike
 /// pairs NTFS `$UpCase` keeps distinct (U+2126 omega with omega, U+212B
-/// angstrom with a-ring, U+1E9E capital sharp s with sharp s, and İ with
-/// `i` + combining dot), so those variants over-match each other here. The
+/// angstrom with a-ring, U+1E9E capital sharp s with sharp s, U+212A Kelvin
+/// sign with `k`/`K`, and İ with `i` + combining dot), so those variants
+/// over-match each other here. The
 /// inventory is pure ASCII, so this can only over-block a deny side; it
 /// matters for an exemption spelled with one variant of such a pair, which
 /// would over-subtract its twin. Spell both
@@ -575,8 +576,12 @@ impl ParsedPath {
 /// See [`contains`] for the comparison semantics; this function does no
 /// filesystem access.
 pub fn parse_containment_path(path: &Path) -> Result<ParsedPath> {
-    parse_containment_path_with_case(path, platform_paths_are_case_insensitive())
-        .ok_or_else(|| anyhow::anyhow!("cannot compare an ambiguous or unsupported path"))
+    parse_containment_path_with_case(path, platform_paths_are_case_insensitive()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot compare an ambiguous or unsupported path: {}",
+            path.display()
+        )
+    })
 }
 
 fn parse_containment_path_with_case(path: &Path, case_insensitive: bool) -> Option<ParsedPath> {
@@ -586,7 +591,13 @@ fn parse_containment_path_with_case(path: &Path, case_insensitive: bool) -> Opti
     })
 }
 
-fn folded_string(value: &str, case_insensitive: bool) -> String {
+/// The case-fold class of NTFS/APFS-style filesystems: Unicode simple
+/// lowercasing plus the compat folds (`ſ`→`s`, `ı`→`i`, final sigma→`σ`,
+/// micro sign→`μ`) those filesystems apply and plain lowercasing does not.
+/// Crate-internal shared helper so the exec channel's command normalization
+/// folds the SAME class the containment channel folds — two consumers of
+/// one inventory must not disagree about how a spelling reaches the OS.
+pub(crate) fn folded_string(value: &str, case_insensitive: bool) -> String {
     if !case_insensitive {
         return value.to_string();
     }
@@ -1191,12 +1202,22 @@ fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMat
 }
 
 fn contains_with_case(dir: &Path, candidate: &Path, case_insensitive: bool) -> Result<bool> {
-    let dir = parse_containment_path_with_case(dir, case_insensitive);
-    let candidate = parse_containment_path_with_case(candidate, case_insensitive);
-    let (Some(dir), Some(candidate)) = (dir, candidate) else {
-        bail!("cannot compare an ambiguous or unsupported path");
+    let parsed_dir = parse_containment_path_with_case(dir, case_insensitive);
+    let parsed_candidate = parse_containment_path_with_case(candidate, case_insensitive);
+    let (Some(parsed_dir), Some(parsed_candidate)) = (parsed_dir, parsed_candidate) else {
+        // Name the arguments the caller already holds: an ingest-gate caller
+        // of `contains` otherwise gets an anonymous error with no hint which
+        // side failed to compare. (The privacy restraint in read_guard's
+        // denial messages does not apply here — this error is a caller-side
+        // comparison failure, and config-time validation names both values
+        // anyway.)
+        bail!(
+            "cannot compare an ambiguous or unsupported path (dir: {}, candidate: {})",
+            dir.display(),
+            candidate.display()
+        );
     };
-    Ok(dir.contains(&candidate))
+    Ok(parsed_dir.contains(&parsed_candidate))
 }
 
 /// True when `path` crosses the generic credential component face.
@@ -1278,14 +1299,25 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// at their consumers (`read_guard` skips entries the same way).
 const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
 
-/// Faces the inventory carries as data but [`builtin_safety_ruleset`]
-/// deliberately does NOT install: `~/.config/git/config` (tail face).
+/// Paths the two policy consumers keep readable: `~/.config/git/config`
+/// (a tail face the inventory carries but [`builtin_safety_ruleset`]
+/// deliberately does NOT install) and `~/.git/config`, which the read
+/// deny-list carves back OUT of its installed `~/.git` directory default
+/// (repo-local git configuration, not credentials — the same
+/// configuration-not-credential posture as `~/.gitconfig`; git history,
+/// objects, refs, and hooks under `~/.git` stay denied because committed
+/// history can retain former secrets).
 ///
 /// Public because the read deny-list is the second consumer of the same
 /// policy: [`crate::sensitive_paths`]'s builder and `read_guard`'s default
-/// derivation both skip this tail through this exact table, so the two
-/// channels cannot drift apart the way duplicated literals would.
-pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]];
+/// derivation skip the tail through this exact table, and `read_guard`'s
+/// check loop subtracts the carved path from matching built-in rules
+/// through it too, so the channels cannot drift apart the way duplicated
+/// literals would. (The ruleset builder and the tails derivation skip
+/// `~/.git/config` vacuously — no such tail face exists in the inventory;
+/// the entry is carried here so the posture lives in one table.)
+pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] =
+    &[&[".config", "git", "config"], &[".git", "config"]];
 
 /// Builds the builtin-default safety ruleset from the inventory.
 ///
@@ -1363,11 +1395,20 @@ pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "confi
 /// (`cat $(</etc/shadow)` — bash reads the file into the substitution
 /// output); locale translation of `$"…"` strings (a `.mo` catalog can swap
 /// the translated text into argv); second-parse payloads (`bash <<< 'cat
-/// /etc/sha""dow'` — the here-string text is re-parsed because the sink
-/// shell folds the splice, but `echo 'cat /etc/sha""dow' | bash` and alias
-/// bodies are NOT followed: payload and sink live in different command
-/// segments, and a definition is parse-time data — a disclosed bypass
-/// family for those two faces); heredoc-body mentions (`cat <<EOF` with
+/// /etc/sha""dow'` and the `find -exec`/`-ok`/`-okdir` payload are
+/// re-parsed because the sink shell or exec folds the splice, but
+/// `echo 'cat /etc/sha""dow' | bash` and alias bodies are NOT followed:
+/// payload and sink live in different command segments, and a definition
+/// is parse-time data — a disclosed bypass family for those two faces);
+/// quoted delimiters inside substitution bodies (`cat $(echo
+/// "/etc/sha)dow")` — the delimiter scan tracks only the balanced
+/// delimiter, not quoting, so the quoted `)` closes the region early and
+/// no emitted candidate equals the line bash executes; no bypass construct
+/// is known for the face — the quoted delimiter survives into the executed
+/// argv where no inventory rule matches it, text before the fake close is
+/// mention-denied by the rescan, and the tail is rescanned — but the
+/// fidelity claim bends here, exactly as the expander module's header
+/// documents); heredoc-body mentions (`cat <<EOF` with
 /// `/etc/shadow` in the body — the body line is emitted as its own command
 /// line and denied on mention, per the deny-on-mention posture above);
 /// cwd-relative composition (`cd /etc && cat shadow`, `tar -C /etc -cf
@@ -1375,7 +1416,13 @@ pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "confi
 /// home spellings (`cat ~root/.bashrc`, and the `~+`/`~-` forms — their
 /// expansions are inventory faces, but no rule names the alias). Command-native reads with no path
 /// token at all (`getent shadow`) are outside a path inventory's scope
-/// entirely. The crate's path parsing folds the kernel-normalized members it
+/// entirely. One former open family is now closed: the exec channel's
+/// command normalization folds the same platform class the containment
+/// channel folds (`folded_string` — Unicode simple lowercasing plus the
+/// `ſ`/`ı`/final-sigma/micro compat folds) keyed on the same
+/// platform-case flag, so a folding host can no longer read
+/// `~/.ssh/ıd_rsa` past a `~/.ssh/id_rsa` rule while the read deny-list
+/// denies it. The crate's path parsing folds the kernel-normalized members it
 /// accepts (the `..` member is rejected instead of folded), so callers
 /// holding real paths via [`contains`] are covered; closing the rest on the
 /// token channel is rule-evaluation work, not inventory work.
@@ -1472,6 +1519,31 @@ mod tests {
             SENSITIVE_COMPONENT_NAMES.len(),
             48,
             "component snapshot count changed; reconcile the source gate deliberately"
+        );
+        // Same discipline for the other four tables: the enumeration tests
+        // iterate these same tables, so a dropped entry would shrink the
+        // shipped ruleset and the read-guard defaults with everything green
+        // (deletion probes confirmed the blind spot). A count change must be
+        // a deliberate reconcile, not a drive-by edit.
+        assert_eq!(
+            SENSITIVE_DIRECTORY_NAMES.len(),
+            14,
+            "directory-inventory count changed; reconcile the source gate deliberately"
+        );
+        assert_eq!(
+            SENSITIVE_FILE_NAMES.len(),
+            31,
+            "file-inventory count changed; reconcile the source gate deliberately"
+        );
+        assert_eq!(
+            SENSITIVE_PATH_TAILS.len(),
+            10,
+            "tail-inventory count changed; reconcile the source gate deliberately"
+        );
+        assert_eq!(
+            SENSITIVE_ABSOLUTE_PREFIXES.len(),
+            21,
+            "absolute-prefix count changed; reconcile the source gate deliberately"
         );
         // Spot vectors from the generic source inventories.
         assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".ssh"));
@@ -1668,8 +1740,13 @@ mod tests {
     }
 
     /// The wide-char twin of `leading_whitespace_windows_spelling_fails_closed`:
-    /// fork CI's Linux leg cannot execute it, but the Windows cross-check
-    /// compiles it and it runs on any Windows host.
+    /// fork CI cannot compile or execute it (the Linux leg runs the whole
+    /// workspace, the Windows leg runs only `codewhale-config --lib`, and
+    /// no cross-target check is wired into CI yet — see the follow-up), so
+    /// this only compiles when a developer runs the Windows cross-check
+    /// locally (`cargo check -p codewhale-execpolicy --target
+    /// x86_64-pc-windows-gnu --all-targets`, verified 2027-01) and only
+    /// runs on a Windows host.
     #[cfg(windows)]
     fn wide(text: &str) -> std::path::PathBuf {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -2614,6 +2691,174 @@ mod tests {
                     ExecApprovalRequirement::Forbidden { .. }
                 ),
                 "operator/second-parse face must be Forbidden like its executed argv: \
+                 {command:?} → {decision:?}"
+            );
+        }
+    }
+
+    /// Round-12 P0: a wrapper stack long enough to push the real `bash -c`
+    /// head past `MAX_HEAD_SCAN` in the raw tokens used to leave the `-c`
+    /// payload unparsed, and the in-payload quote splice then hid the path
+    /// from every emitted candidate (bash ground truth, 5.2 argv harness:
+    /// every command below executes `cat /etc/shadow`). `record` re-runs
+    /// the head search on the wrapper-stripped slice, so the payload must
+    /// be denied at any stack depth. The six-assignment boundary still
+    /// resolves on the raw tokens alone and must not regress; the `echo`
+    /// guard stays (a spliced echo only prints, so nothing may deny it).
+    #[test]
+    fn long_wrapper_stacks_reach_the_c_payload_beyond_the_head_scan_cap() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in [
+            "env A=1 B=2 C=3 D=4 E=5 F=6 G=7 bash -c 'cat /etc/sha\"\"dow'",
+            "timeout 5 nice -n 10 env A=1 B=2 C=3 bash -c 'cat /etc/sha\"\"dow'",
+            "timeout 5 nice -n 10 env A=1 B=2 C=3 sh -c 'eval cat /etc/sha\"\"dow'",
+            // Boundary: the raw head search alone still finds this shell.
+            "env A=1 B=2 C=3 D=4 E=5 F=6 bash -c 'cat /etc/sha\"\"dow'",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "a long wrapper stack must be Forbidden like its executed argv: \
+                 {command:?} → {decision:?}"
+            );
+        }
+        let decision = engine
+            .check(ctx("echo bash -c 'cat /etc/sha\"\"dow'"))
+            .unwrap();
+        assert!(
+            !matches!(
+                decision.requirement,
+                ExecApprovalRequirement::Forbidden { .. }
+            ),
+            "an echo'd payload only prints; the wrapper-head guard must hold: {decision:?}"
+        );
+    }
+
+    /// Round-12 P1: an arithmetic subscript can itself contain brackets, and
+    /// bash closes the parameter at the bracket balancing the opener — the
+    /// first-`]` scan made every nested form lose its glued candidate
+    /// (bash ground truth, 5.2 argv harness: each command below executes
+    /// `cat /etc/shadow` with the variable unset).
+    #[test]
+    fn nested_bracket_subscripts_reach_the_deny_scan_like_their_executed_argv() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in [
+            "cat ${x[y[1]]:-/etc/shadow}",
+            "cat \"${x[y[1]]:-/etc/shadow}\"",
+            "cat ${x[y[1]]:=/etc/shadow}",
+            "cat ${x[y[1]]-/etc/shadow}",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "nested-subscript operator face must be Forbidden like its executed argv: \
+                 {command:?} → {decision:?}"
+            );
+        }
+    }
+
+    /// Round-12 P2: the plain `"` arm of the operator-literal quote removal
+    /// used to fall through to the unquoted arms (the helper consumed
+    /// nothing), which decoded MORE than bash does inside double quotes and
+    /// fabricated false denies. Ground truth (bash 5.2 argv harness): each
+    /// command below executes its literal spelling, so the engine must
+    /// allow it — the glued candidate has to match the executed argv, not
+    /// an over-decoded variant.
+    #[test]
+    fn dquoted_operator_literal_matches_bash_quote_removal() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in [
+            // bash executes `/etc/shado\w` (backslash kept: only `$` `` ` ``
+            // `"` `\` fold inside double quotes).
+            "cat ${x:-\"/etc/shado\\w\"}",
+            // bash executes the LITERAL `$'/etc/shadow'` — no ANSI-C
+            // decoding happens inside double quotes.
+            "cat ${x:-\"$'/etc/shadow'\"}",
+            // bash executes `a'b'c` — inner single quotes are literal there.
+            "cat ${x:-\"a'b'c\"}",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                !matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "a dquoted operator literal must be judged like its executed argv \
+                 (no false deny): {command:?} → {decision:?}"
+            );
+        }
+        // The unterminated-dquote face is a bash syntax error; no glued
+        // candidate is owed (same contract as the unterminated ANSI-C twin).
+        let (commands, _) =
+            crate::shell_expand::expanded_commands_checked("cat ${x:-\"/etc/shadow");
+        assert!(
+            !commands.iter().any(|line| line == "cat /etc/shadow"),
+            "an unterminated dquote in the operator word must not emit a glued candidate: {commands:?}"
+        );
+    }
+
+    /// Round-12 P2: a `find -exec`/`-ok`/`-okdir` payload is handed straight
+    /// to exec (and to a second bash parse through `-exec bash -c '…'`), so
+    /// the payload must be re-expanded like any other second-parse face
+    /// (bash ground truth, 5.2 argv harness with a matching file: the first
+    /// two execute `cat /etc/shadow`; the unspliced payload forms are
+    /// mention-denied). A payload that names nothing sensitive stays
+    /// unrestricted.
+    #[test]
+    fn find_exec_payloads_reach_the_deny_scan_like_their_executed_argv() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in [
+            "find /etc -maxdepth 1 -name 'shadow*' -exec bash -c 'cat /etc/sha\"\"dow' \\;",
+            "find /etc -name 'shadow*' -exec bash -c 'cat /etc/sha\"\"dow' {} +",
+            "find /etc -name 'shadow*' -okdir cat /etc/shadow \\;",
+            "find /etc -name 'shadow*' -exec cat /etc/shadow \\;",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "a find -exec payload must be Forbidden like its executed argv: \
+                 {command:?} → {decision:?}"
+            );
+        }
+        let decision = engine
+            .check(ctx("find /tmp -name notes -exec cat {} \\;"))
+            .unwrap();
+        assert!(
+            !matches!(
+                decision.requirement,
+                ExecApprovalRequirement::Forbidden { .. }
+            ),
+            "a find -exec payload naming nothing sensitive must stay allowed: {decision:?}"
+        );
+    }
+
+    /// On a folding host the exec channel must fold the same class the
+    /// containment channel folds (`folded_string`): `~/.ssh/ıd_rsa` opens
+    /// `~/.ssh/id_rsa` there, and the read deny-list denies it, so the
+    /// exec gate may not allow it. Fork CI has no Windows leg that runs
+    /// this crate (disclosed); the Linux-executed dual-flag unit pin lives
+    /// in `lib.rs` (`command_normalization_folds_the_platform_class…`).
+    #[test]
+    #[cfg(windows)]
+    fn folding_host_exec_channel_denies_compat_folded_spellings() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in ["cat ~/.ssh/\u{131}d_rsa", "cat ~/.pgpa\u{17f}\u{17f}"] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "a platform-folded spelling must be denied like the file it opens: \
                  {command:?} → {decision:?}"
             );
         }

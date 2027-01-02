@@ -191,7 +191,16 @@ fn sandbox_denied_read_paths_validate_wiring_and_representable_lists() {
     // The two hooks are pinned by a whitespace-stripped needle (comments
     // stripped first so a stale comment cannot satisfy the pin) so rustfmt
     // line breaks/spacing do not break it while the call and its argument
-    // must still stay adjacent.
+    // must still stay adjacent. A behavioral negative arm is genuinely
+    // untriggerable on Linux: `configured_root` cwd-joins every relative
+    // spelling, so every Windows-shaped unrepresentable form
+    // (`\\.\PhysicalDrive0`, `\\?\Volume{…}`) becomes a representable
+    // native path before `require_representable` sees it — the needles
+    // ARE the only portable wiring pin. They are deliberately brittle to
+    // innocent renames (that is the trade, acknowledged here); the
+    // rejection behavior itself is pinned one level down, portably, by
+    // `require_representable_rejects_unsupported_spelling_portably` in
+    // read_guard.
     let src: String = include_str!("../config.rs")
         .lines()
         .map(|line| line.split("//").next().unwrap_or(""))

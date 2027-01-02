@@ -588,7 +588,10 @@ impl ExecPolicyEngine {
         // Under-emitting is a bypass by construction: when the expansion cap
         // dropped part of the command, no candidate list can be trusted, so
         // the command is refused outright rather than evaluated against the
-        // truncated set.
+        // truncated set. Both in-tree deny callers (`execpolicy`'s engine
+        // here, the TUI rules layer's `evaluate`) MUST keep this refusal —
+        // `expanded_commands`'s doc points deny callers at the checked form
+        // for exactly this contract.
         if expansion_truncated {
             return Ok(ExecPolicyDecision {
                 allow: false,
@@ -1067,13 +1070,28 @@ fn sanitize_shell_wrappers(token: &str) -> &str {
 }
 
 fn normalize_command(value: &str) -> String {
-    // Normalize: lowercase, collapse internal whitespace to single spaces.
-    // This prevents bypass via "git  status" (double space) vs "git status".
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+    normalize_command_with_case(value, platform_paths_are_case_insensitive())
+}
+
+/// Lowercase and collapse internal whitespace to single spaces, so
+/// `git  status` cannot bypass a `git status` rule by re-spacing.
+///
+/// The fold class keys off the same platform flag the containment parser
+/// uses: on NTFS/APFS-style hosts the filesystem folds long s, dotless i,
+/// final sigma, and micro sign exactly like [`sensitive_paths::
+/// folded_string`], so an exec-channel rule spelled `~/.ssh/id_rsa` must
+/// also catch `~/.ssh/ıd_rsa` — the read deny-list denies that spelling,
+/// and one inventory consumed by two channels must not produce opposite
+/// verdicts. On case-sensitive hosts only ASCII case folds, matching the
+/// filesystem: `Cat` and `cat` are different files there, and the ASCII
+/// fold that remains is the documented over-emission face.
+fn normalize_command_with_case(value: &str, case_insensitive: bool) -> String {
+    let lowered = if case_insensitive {
+        sensitive_paths::folded_string(value, true)
+    } else {
+        value.to_ascii_lowercase()
+    };
+    lowered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn first_token(command: &str) -> String {
@@ -3884,5 +3902,47 @@ mod tests {
             sandbox_mode: Some("workspace-write"),
             workspace_roots: Vec::new(),
         }
+    }
+
+    /// Round-12 P1: the exec channel must fold the same class the
+    /// containment channel folds on folding hosts — otherwise a host whose
+    /// filesystem equates `~/.ssh/ıd_rsa` with `~/.ssh/id_rsa` (the read
+    /// deny-list denies both spellings) lets the spelling past the exec
+    /// gate. Dual-flag pin so the folding arm runs on Linux CI; the
+    /// end-to-end engine pin is Windows-gated in `sensitive_paths`.
+    #[test]
+    fn command_normalization_folds_the_platform_class_on_folding_hosts() {
+        // Case-sensitive host: only ASCII folds. The dotless-i spelling
+        // names a different file there and must stay unfolded.
+        assert_eq!(
+            normalize_command_with_case("cat ~/.ssh/\u{131}d_rsa", false),
+            "cat ~/.ssh/\u{131}d_rsa"
+        );
+        // Folding host: long s and dotless i fold exactly like
+        // `sensitive_paths::folded_string`, so the executed file matches
+        // the rule token.
+        assert_eq!(
+            normalize_command_with_case("cat ~/.ssh/\u{131}d_rsa", true),
+            "cat ~/.ssh/id_rsa"
+        );
+        assert_eq!(
+            normalize_command_with_case("cat ~/.pgpa\u{17f}\u{17f}", true),
+            "cat ~/.pgpass"
+        );
+        // İ stays distinct (i + combining dot) — the stricter class the
+        // containment channel documents, never a looser merge.
+        assert_ne!(
+            normalize_command_with_case("cat ~/.ssh/\u{130}d_rsa", true),
+            "cat ~/.ssh/id_rsa"
+        );
+        // Whitespace collapse is preserved under both flags.
+        assert_eq!(
+            normalize_command_with_case("git   status", true),
+            "git status"
+        );
+        assert_eq!(
+            normalize_command_with_case("git   status", false),
+            "git status"
+        );
     }
 }

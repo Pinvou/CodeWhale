@@ -58,15 +58,29 @@
 //! refuse the command outright: a cap-truncated candidate list cannot be
 //! trusted, because under-emitting is a bypass.
 //!
-//! One second-parse face is followed and one stays a disclosed limit. A
+//! One second-parse face is followed and two stay disclosed limits. A
 //! here-string payload (`bash <<< 'cat /etc/sha""dow'`) reaches a second
 //! bash parse that folds splices the outer parse only sees as data, so the
-//! payload text is re-expanded as a command line. Pipe-to-shell sinks
+//! payload text is re-expanded as a command line, and a `find -exec` /
+//! `-ok` payload is followed the same way. Pipe-to-shell sinks
 //! (`echo '…' | bash`) and alias bodies are *not* followed — the payload
 //! word and its sink live in different command segments, and a definition
 //! is data at parse time — so an in-payload quote splice stays an
 //! undisclosed-by-structure but disclosed-by-docs bypass family for those
 //! two faces.
+//!
+//! Delimiter scanning is quote-blind: [`read_delimited`] tracks only the
+//! balanced delimiter (and backslash pairs), not quoting, so a quoted
+//! delimiter closes a `$(…)`, `${…}`, or backtick region early — bash
+//! honors the quote (`cat $(echo "/etc/sha)dow")` executes
+//! `cat /etc/sha)dow` as one word) and no emitted candidate equals that
+//! executed line. No bypass construct is known for this face: the quoted
+//! delimiter survives into the executed argv (an executed path containing
+//! `)` or `}` matches no inventory rule), text before the fake close is
+//! still rescanned and mention-denied, and the tail is rescanned by the
+//! same tokenizer. The fidelity claim, not the deny gate, is what bends
+//! here; making the scan quote-aware is the eventual fix and must not
+//! trade over-emission for under-emission.
 
 use std::collections::HashSet;
 
@@ -102,6 +116,13 @@ const SHELL_NAMES: &[&str] = &[
 /// stripped command lines drawn from top-level chaining, command substitutions,
 /// process substitutions, grouping, and wrapper payloads. Results are
 /// de-duplicated and order-stable.
+///
+/// Deny callers must NOT use this unchecked form: when a depth or budget cap
+/// drops part of the expansion the result is incomplete, and under-emitting
+/// is a bypass by construction. Use [`expanded_commands_checked`] and refuse
+/// the command when `truncated` is set (the in-tree deny channels do —
+/// `execpolicy`'s engine and the TUI rules layer stay in lockstep by
+/// contract).
 pub fn expanded_commands(command: &str) -> Vec<String> {
     expanded_commands_checked(command).0
 }
@@ -488,14 +509,21 @@ impl Expander {
         }
 
         // `eval …` and `sh -c …` take a *command line* as data. Parse it.
+        // The head search runs on BOTH the raw and the wrapper-stripped
+        // slice: `find_wrapper_head` deliberately caps its scan, so a long
+        // wrapper stack (`env A=1 … bash -c '…'`) can push the real head
+        // past the cap in the raw tokens while the stripped slice still
+        // carries it at the front. The stripped slice is already computed
+        // and emitted above; re-running the head search on it closes that
+        // family without lifting the cap (a lifted cap would read
+        // `echo bash -c 'rm -rf /'` — a command that only prints — as a
+        // shell invocation, which is exactly what the cap guards).
         if let Some(head) = find_wrapper_head(tokens) {
-            let name = basename(&tokens[head]).to_ascii_lowercase();
-            if name == "eval" {
-                let payload = tokens[head + 1..].join(" ");
-                self.expand(&payload, depth + 1);
-            } else if let Some(script) = shell_c_argument(&tokens[head..]) {
-                self.expand(script, depth + 1);
-            }
+            self.follow_wrapper_payload(tokens, head, depth);
+        } else if stripped.len() != tokens.len()
+            && let Some(head) = find_wrapper_head(stripped)
+        {
+            self.follow_wrapper_payload(stripped, head, depth);
         }
 
         // A here-string feeds its word to the command's stdin — and when the
@@ -520,6 +548,43 @@ impl Expander {
                     self.expand(payload, depth + 1);
                 }
             }
+        }
+
+        // `find … -exec cmd … ;` runs its payload once per match and
+        // `-exec cmd … {} +` aggregates it — both hand the payload straight
+        // to exec, and `-exec bash -c '…'` to a second parse that folds
+        // quote splices the outer parse only saw as data. `-ok`/`-okdir`
+        // are the same execution behind a prompt. The terminator may be
+        // spelled `\;` (the shell escape), `;`, or the aggregate `+`; an
+        // unterminated payload is a bash syntax error, but treating the
+        // tail as payload is pure over-emission. Same deny-on-mention
+        // posture as the here-string re-parse above.
+        for (idx, token) in tokens.iter().enumerate() {
+            if matches!(token.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                let payload: Vec<&str> = tokens[idx + 1..]
+                    .iter()
+                    .map(String::as_str)
+                    .take_while(|t| !matches!(*t, ";" | "\\;" | "+"))
+                    .collect();
+                if !payload.is_empty() {
+                    let joined = payload.join(" ");
+                    self.expand(&joined, depth + 1);
+                }
+            }
+        }
+    }
+
+    /// Follow the nested command line a wrapper head introduces: `eval`'s
+    /// tail is a command line, a shell's `-c` argument is one. Shared by the
+    /// raw-token head search and the wrapper-stripped retry in [`Expander::
+    /// record`] so both spellings stay in lockstep.
+    fn follow_wrapper_payload(&mut self, tokens: &[String], head: usize, depth: usize) {
+        let name = basename(&tokens[head]).to_ascii_lowercase();
+        if name == "eval" {
+            let payload = tokens[head + 1..].join(" ");
+            self.expand(&payload, depth + 1);
+        } else if let Some(script) = shell_c_argument(&tokens[head..]) {
+            self.expand(script, depth + 1);
         }
     }
 }
@@ -624,7 +689,15 @@ fn decode_ansi_c_escape(chars: &[char], start: usize) -> (usize, String, bool) {
                 // No valid hex digit: bash keeps the escape verbatim.
                 (index, format!("\\{kind}"), false)
             } else if let Some(decoded) = char::from_u32(value) {
-                (index, decoded.to_string(), decoded == '\0')
+                if decoded == '\0' {
+                    // Contract: the text is empty whenever the flag is set —
+                    // every caller drops the text on the flag, and a raw NUL
+                    // in the String would be a second, silent contract for
+                    // the next caller to miss.
+                    (index, String::new(), true)
+                } else {
+                    (index, decoded.to_string(), false)
+                }
             } else {
                 (index, '\u{fffd}'.to_string(), false)
             }
@@ -686,9 +759,27 @@ fn parameter_default_value(body: &str) -> Option<(String, bool)> {
         // to the closing bracket — evaluating it cannot change whether the
         // literal fires when the variable is unset (every element of an
         // unset variable is unset), so it is scanned, not interpreted.
+        // The scan tracks bracket DEPTH: an arithmetic subscript can itself
+        // contain brackets (`${x[y[1]]:-…}`, `${x[arr[i]]:-…}`), and bash
+        // closes the parameter at the bracket that balances the opener.
+        // Stopping at the first `]` made every nested form fail the operator
+        // check and lose its glued candidate — a bypass face, since the
+        // literal still reaches argv when the variable is unset regardless
+        // of the subscript's text.
         if index < chars.len() && chars[index] == '[' {
             index += 1;
-            while index < chars.len() && chars[index] != ']' {
+            let mut depth = 1usize;
+            while index < chars.len() {
+                match chars[index] {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
                 index += 1;
             }
             if index >= chars.len() {
@@ -751,6 +842,15 @@ fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
                 i += 1;
             }
             '"' => {
+                // Step past the OPENING quote before handing off:
+                // `push_dquote_content` consumes starting just past it
+                // (see its doc). Passing the index AT the quote made the
+                // helper exit immediately — its bail contract was dead from
+                // this arm and the body was processed by the unquoted arms
+                // below, which decode more than bash would inside double
+                // quotes (`${x:-"/etc/shado\w"}` glued `/etc/shadow` for a
+                // line bash executes as `/etc/shado\w`).
+                i += 1;
                 push_dquote_content(chars, &mut i, &mut out)?;
                 i += 1;
             }
@@ -1324,5 +1424,112 @@ mod tests {
     #[test]
     fn plain_command_expands_to_itself() {
         assert_eq!(expand("git status -s"), vec!["git status -s".to_string()]);
+    }
+
+    /// Round-12: the operator-literal quote removal must honor
+    /// `push_dquote_content`'s contract (consume starting just past the
+    /// opening quote) instead of falling through to the unquoted arms.
+    /// Ground truth: bash 5.2 argv harness — each `bash:` comment is the
+    /// executed argv for `cat <spelling>`.
+    #[test]
+    fn operator_literal_dquote_face_matches_bash_quote_removal() {
+        let value = |body: &str| parameter_default_value(body).ok_or("expected a glued value");
+        // bash: `/etc/shado\w` — the backslash is KEPT (unquoted-arm
+        // fallthrough used to glue `/etc/shadow`, a false deny).
+        assert_eq!(
+            value("x:-\"/etc/shado\\w\"").unwrap(),
+            ("/etc/shado\\w".to_string(), false)
+        );
+        // bash: literal `$'/etc/shadow'` — no ANSI-C decode inside dquotes.
+        assert_eq!(
+            value("x:-\"$'/etc/shadow'\"").unwrap(),
+            ("$'/etc/shadow'".to_string(), false)
+        );
+        // bash: `a'b'c` — inner single quotes are literal there.
+        assert_eq!(value("x:-\"a'b'c\"").unwrap(), ("a'b'c".to_string(), false));
+        // bash: syntax error, nothing executes — no candidate is owed, the
+        // helper's None-on-unterminated contract is now live from this arm.
+        assert_eq!(parameter_default_value("x:-\"/etc/shadow"), None);
+        // The $"…"` arm honored the contract before; keep it pinned.
+        assert_eq!(
+            value("x:-$\"/etc/shadow\"").unwrap(),
+            ("/etc/shadow".to_string(), false)
+        );
+    }
+
+    /// Round-12: an arithmetic subscript can itself contain brackets; the
+    /// scan must close at the bracket balancing the opener. bash ground
+    /// truth: `${x[y[1]]:-lit}` fires with the variable unset, every
+    /// bracket-nested spelling reaches argv.
+    #[test]
+    fn nested_bracket_subscripts_still_fire_the_operator_literal() {
+        for body in [
+            "x[y[1]]:-/etc/shadow",
+            "x[arr[i]]:=/etc/shadow",
+            "x[y[1]]-/etc/shadow",
+            // The flat twin stays correct.
+            "x[0]:-/etc/shadow",
+        ] {
+            let (text, hit_nul) = parameter_default_value(body)
+                .ok_or_else(|| format!("operator literal must fire for {body:?}"))
+                .unwrap();
+            assert_eq!(text, "/etc/shadow", "{body:?}");
+            assert!(!hit_nul, "{body:?}");
+        }
+        // An unterminated bracket is a bash syntax error: no candidate.
+        assert_eq!(parameter_default_value("x[y[1]:-/etc/shadow"), None);
+    }
+
+    /// Round-12: a wrapper stack longer than `MAX_HEAD_SCAN` must still
+    /// reach its `-c` payload through the wrapper-stripped retry in
+    /// `record`; the `echo` guard must keep holding.
+    #[test]
+    fn long_wrapper_stacks_still_follow_the_c_payload() {
+        let (targets, truncated) = expanded_commands_checked(
+            "env A=1 B=2 C=3 D=4 E=5 F=6 G=7 bash -c 'cat /etc/sha\"\"dow'",
+        );
+        assert!(!truncated);
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/shadow"),
+            "the -c payload must be re-parsed past the head-scan cap: {targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked(
+            "timeout 5 nice -n 10 env A=1 B=2 C=3 bash -c 'cat /etc/sha\"\"dow'",
+        );
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/shadow"),
+            "the stripped-slice retry must find the shell head: {targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("echo bash -c 'cat /etc/sha\"\"dow'");
+        assert!(
+            !targets.iter().any(|line| line == "cat /etc/shadow"),
+            "an echo'd payload only prints: {targets:?}"
+        );
+    }
+
+    /// Round-12: `find -exec`/`-ok`/`-okdir` payloads are handed to exec (or
+    /// to a second bash parse), so they must be re-expanded. bash ground
+    /// truth: the spliced payload executes `cat /etc/shadow`; `\;` and the
+    /// aggregate `+` both terminate.
+    #[test]
+    fn find_exec_payloads_are_re_expanded() {
+        for command in [
+            "find /etc -name 'shadow*' -exec bash -c 'cat /etc/sha\"\"dow' \\;",
+            "find /etc -name 'shadow*' -exec bash -c 'cat /etc/sha\"\"dow' {} +",
+            "find /etc -name 'shadow*' -okdir cat /etc/shadow \\;",
+            "find /etc -name 'shadow*' -exec cat /etc/shadow \\;",
+        ] {
+            let (targets, truncated) = expanded_commands_checked(command);
+            assert!(!truncated);
+            assert!(
+                targets.iter().any(|line| line.contains("/etc/shadow")),
+                "the -exec payload must be re-expanded: {command} → {targets:?}"
+            );
+        }
+        let (targets, _) = expanded_commands_checked("find /tmp -name notes -exec cat {} \\;");
+        assert!(
+            !targets.iter().any(|line| line.contains("/etc/shadow")),
+            "a payload naming nothing sensitive stays unrestricted: {targets:?}"
+        );
     }
 }

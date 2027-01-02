@@ -47,9 +47,10 @@ impl ExecPolicyConfig {
         // command substitution (`` `cmd` ``, `$(cmd)`), grouping, chaining and
         // wrapper payloads (`bash -c …`, `eval …`, `sudo …`) all produce an
         // invocation whose text differs from the rule while its effect does
-        // not. `expanded_commands` word-splits the way a shell does and returns
-        // every command line involved, so one deny pattern covers all of the
-        // spellings instead of one string pattern per metacharacter.
+        // not. `expanded_commands_checked` word-splits the way a shell does
+        // and returns every command line involved, so one deny pattern covers
+        // all of the spellings instead of one string pattern per
+        // metacharacter.
         //
         // Only the deny loop is widened. The allow loop below still matches the
         // command as written, so a broader expansion can never turn into a
@@ -58,7 +59,9 @@ impl ExecPolicyConfig {
             codewhale_execpolicy::shell_expand::expanded_commands_checked(command);
         // Under-emitting is a bypass by construction: when the expansion cap
         // dropped part of the command, refuse it outright instead of
-        // evaluating the truncated candidate list.
+        // evaluating the truncated candidate list. The engine's own deny
+        // channel (execpolicy's `check`) carries the same refusal — the two
+        // in-tree deny callers must stay in lockstep.
         if expansion_truncated {
             return ExecPolicyDecision::Deny(
                 "execpolicy: command nesting exceeded the expansion safety cap".to_string(),

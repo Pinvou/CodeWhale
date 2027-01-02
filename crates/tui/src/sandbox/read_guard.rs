@@ -44,6 +44,11 @@
 //!   containment never matches while the OS opens the same file.
 //!   Pre-existing, and shared with the containment parser's documented
 //!   lexical limits.
+//! - **Win32 trailing dots/spaces and 8.3 aliases (Windows).** A component
+//!   spelled with trailing dots or blanks (`C:\Users\u\.ssh.\x`) or an
+//!   8.3 short name lexically differs from the denied component, while
+//!   Win32 normalization opens the same file — the containment parser's
+//!   documented lexical limits apply here too.
 //! - **A check-then-open race.** The tool layer checks the requested and
 //!   resolved paths and then opens with plain `std::fs::File::open`; a local
 //!   writer swapping a workspace symlink between the check and the open can
@@ -58,11 +63,23 @@
 //!
 //! # Matching rules
 //!
-//! - **Deny wins.** A path matching any deny rule is refused; there is no allow
+//! - **Deny wins.** A path matching any deny rule is refused; the only
+//!   built-in exception is the carve below, and there is no user-facing allow
 //!   rule that can override one. Exemptions (`sandbox_read_denylist_exempt`)
 //!   subtract from the *built-in defaults* only, before matching — a path the
 //!   user explicitly listed in `sandbox_denied_read_paths` can never be
 //!   exempted back open.
+//! - **Built-in carve.** `~/.git/config` is kept readable inside the
+//!   installed `~/.git` default through the shared
+//!   `RULESET_KEEP_READABLE_TAILS` table — repository configuration, not
+//!   credentials, the same posture that keeps `~/.gitconfig` and
+//!   `~/.config/git/config` readable. The rest of `~/.git` stays denied
+//!   (committed history, objects, refs, and hooks can retain former
+//!   secrets), so a sandboxed git session against a `$HOME` workspace
+//!   remains restricted by design; point the workspace at the project
+//!   directory, whose `.git` is ordinary workspace content. A
+//!   user-configured `sandbox_denied_read_paths` entry is never carved and
+//!   still denies `~/.git/config`.
 //! - **Symlinks.** Both the literal path and its `canonicalize()`d target are
 //!   tested, so a symlink pointing into `~/.ssh` is denied by its target even
 //!   though its own name is innocuous. The *rules* are resolved the same way
@@ -74,10 +91,11 @@
 //!   shape hosted macOS CI runs in (`$TMPDIR` under `/var/folders`).
 //!   Exemptions are matched the same way, so exempting `/private/etc/sudoers`
 //!   — the spelling a denial message may name — reopens the `/etc/sudoers`
-//!   rule it resolves from. Rules are resolved when the list is built
-//!   (startup and config reload); a symlink retargeted afterwards is seen
-//!   through the literal candidate only until the list is rebuilt, which is
-//!   within the defense-in-depth posture above.
+//!   rule it resolves from. Rules are resolved once, when the list is built
+//!   (the single install point is engine construction); a symlink
+//!   retargeted afterwards is seen through the literal candidate only until
+//!   the list is rebuilt, which is within the defense-in-depth posture
+//!   above.
 //! - **`..` and relative paths.** Two candidates are tested. The literal one is
 //!   lexically normalized (`.`/`..` folded without touching the disk), which
 //!   catches traversal into a denied tree even when nothing on the path exists
@@ -294,6 +312,14 @@ impl DenyRule {
 pub struct ReadDenylist {
     subtrees: Vec<DenyRule>,
     deny_env_files: bool,
+    /// Paths inside an installed built-in default that the posture keeps
+    /// readable (`~/.git/config` inside the `~/.git` default — repository
+    /// configuration, not credentials; git history, objects, refs, and
+    /// hooks stay denied because committed history can retain former
+    /// secrets). Parsed once at build; consulted by `check` only for
+    /// exemptible (built-in) rules, so a user-configured deny still wins
+    /// over the carve. Empty when the defaults are off.
+    carved_subtrees: Vec<ParsedPath>,
 }
 
 impl ReadDenylist {
@@ -306,9 +332,13 @@ impl ReadDenylist {
 
     /// Build the effective deny-list.
     ///
-    /// * `include_defaults` — apply the built-in credential-store set.
+    /// * `include_defaults` — apply the built-in credential-store set. The
+    ///   built-in carve faces (the shared `RULESET_KEEP_READABLE_TAILS`
+    ///   table — currently `~/.git/config` inside the `~/.git` default) are
+    ///   compiled from the same switch.
     /// * `extra` — user-configured `sandbox_denied_read_paths`; these are
-    ///   absolute (or `~`-prefixed) paths and are never exemptable.
+    ///   absolute (or `~`-prefixed) paths and are never exemptable or
+    ///   carved.
     /// * `exempt` — user-configured `sandbox_read_denylist_exempt`; subtracts
     ///   from the built-in defaults only.
     #[must_use]
@@ -353,7 +383,7 @@ impl ReadDenylist {
             deny_env_files = !exempt_normalized.iter().any(|p| {
                 parse_containment_path(p).is_ok()
                     && p.file_name()
-                        .is_some_and(|name| fold_case_str(&name.to_string_lossy()) == ".env")
+                        .is_some_and(|name| env_file_exact_name(&name.to_string_lossy()))
             });
             for (raw, label) in default_denied_subtrees() {
                 let rule = DenyRule::subtree(normalize_lexically(&raw), label, true);
@@ -376,9 +406,34 @@ impl ReadDenylist {
             }
         }
 
+        // Built-in carve faces: paths inside an installed default that the
+        // posture keeps readable (see `RULESET_KEEP_READABLE_TAILS` — one
+        // shared table across the ruleset builder and this guard). Only
+        // meaningful when the defaults are installed; the table carries
+        // home-relative component tails, so each is rooted under the active
+        // home and parsed once here so `check` stays allocation-free. A
+        // spelling the comparison cannot represent subtracts nothing (fail
+        // closed); a homeless environment installs no carve (and no home
+        // defaults either).
+        let carved_subtrees = if include_defaults {
+            match dirs::home_dir() {
+                Some(home) => RULESET_KEEP_READABLE_TAILS
+                    .iter()
+                    .filter_map(|tail| {
+                        configured_root(&home.join(tail.iter().collect::<PathBuf>()))
+                    })
+                    .filter_map(|path| parse_containment_path(&path).ok())
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
         Self {
             subtrees,
             deny_env_files,
+            carved_subtrees,
         }
     }
 
@@ -444,8 +499,11 @@ impl ReadDenylist {
         let mut default_denial = None;
         let mut comparison_unverifiable = false;
         let mut unverifiable_via_symlink = false;
+        // Without a symlink the two candidates are identical; scanning the
+        // second spelling would duplicate the whole rule loop for nothing.
+        let resolved_candidate = via_symlink.then_some((&resolved, &resolved_parsed));
         for (candidate_path, candidate_parsed) in
-            [(&literal, &literal_parsed), (&resolved, &resolved_parsed)]
+            std::iter::once((&literal, &literal_parsed)).chain(resolved_candidate)
         {
             let candidate_via_symlink = via_symlink && candidate_path == &resolved;
             if default_denial.is_none() && self.deny_env_files && is_env_file(candidate_path) {
@@ -487,6 +545,21 @@ impl ReadDenylist {
                         .as_deref()
                         .is_some_and(|real| real.contains(candidate));
                 if hit {
+                    // A built-in carve (`~/.git/config` inside the installed
+                    // `~/.git` default) reopens exactly that subpath for the
+                    // built-in rule set: the matching exemptible rule does
+                    // not win attribution, and later rules still scan. A
+                    // user-configured deny (`can_exempt() == false`) is
+                    // never carved — deny wins over allow, without
+                    // exception, for paths the user listed themselves.
+                    if rule.can_exempt()
+                        && self
+                            .carved_subtrees
+                            .iter()
+                            .any(|carve| carve.contains(candidate))
+                    {
+                        continue;
+                    }
                     let denial = ReadDenial {
                         requested: requested.to_path_buf(),
                         rule: rule.clone(),
@@ -534,6 +607,14 @@ static FALLBACK: OnceLock<Arc<ReadDenylist>> = OnceLock::new();
 pub fn set_active(list: ReadDenylist) {
     if let Ok(mut slot) = ACTIVE.write() {
         *slot = Some(Arc::new(list));
+    } else {
+        // A poisoned lock means some earlier panic happened while the list
+        // was being swapped. The stale (or fallback) list stays in force —
+        // fail-safe, not fail-open — but config was accepted without being
+        // applied, which must stay visible.
+        eprintln!(
+            "sandbox read deny-list lock poisoned; the freshly resolved deny-list was NOT installed"
+        );
     }
 }
 
@@ -552,11 +633,12 @@ pub fn active() -> Arc<ReadDenylist> {
 }
 
 /// `.env`, `.env.local`, `.env.production` — but deliberately NOT
-/// `.env.example`, `.env.sample`, `.env.template`, `.env.defaults`, or
-/// `.env.dist`. Those are committed placeholders that a coding agent has a
-/// legitimate, routine reason to read (they document which variables a project
-/// needs), and denying them would break ordinary development for no security
-/// gain — they contain no secrets by construction.
+/// `.env.example`, `.env.sample`, `.env.template`, `.env.defaults`,
+/// `.env.dist`, or `.env.schema`. Those are committed placeholders that a
+/// coding agent has a legitimate, routine reason to read (they document
+/// which variables a project needs), and denying them would break ordinary
+/// development for no security gain — they contain no secrets by
+/// construction.
 ///
 /// A non-UTF-8 filename compares through its raw bytes instead of returning
 /// false: on a case-insensitive volume a name spelled `.ENV.` + invalid
@@ -564,6 +646,14 @@ pub fn active() -> Arc<ReadDenylist> {
 /// `.env.` + junk suffix is the `.env.*` face everywhere — either spelling
 /// must deny. The pinned prefix is pure ASCII, so ASCII-only case-
 /// insensitive byte comparison is exactly the needed fold class.
+/// The exact-name face of the `.env` filename rule — the face both the rule
+/// itself and the exemption disarm in `build` test against, so the `.env`
+/// literal is decided in one place (the byte-level twin keeps its own
+/// channel-appropriate comparison).
+fn env_file_exact_name(name: &str) -> bool {
+    fold_case_str(name) == ".env"
+}
+
 fn is_env_file(path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
@@ -571,10 +661,10 @@ fn is_env_file(path: &Path) -> bool {
     let Some(text) = name.to_str() else {
         return is_env_file_bytes(name.as_encoded_bytes());
     };
-    let name = fold_case_str(text);
-    if name == ".env" {
+    if env_file_exact_name(text) {
         return true;
     }
+    let name = fold_case_str(text);
     let Some(suffix) = name.strip_prefix(".env.") else {
         return false;
     };
@@ -587,8 +677,11 @@ fn is_env_file(path: &Path) -> bool {
 /// Byte-level twin of [`is_env_file`] for non-UTF-8 filenames. The exact
 /// and prefix faces are pure ASCII, so on a case-folding platform the byte
 /// comparison folds ASCII-insensitively; on a case-sensitive one it is
-/// exact. A suffix that is invalid UTF-8 cannot be one of the placeholder
-/// spellings, so a matching `.env.`-prefixed name always denies.
+/// exact. A non-UTF-8 name cannot BE one of the placeholder files (their
+/// names are pure ASCII), so every `.env.`-prefixed match here denies —
+/// including a name whose tail merely starts with a placeholder word, such
+/// as `.env.example` + invalid bytes, where the broken tail means the file
+/// cannot be the committed placeholder. Deny direction throughout.
 fn is_env_file_bytes(bytes: &[u8]) -> bool {
     let case_folds = codewhale_execpolicy::platform_paths_are_case_insensitive();
     let eq = |expected: &[u8]| {
@@ -629,6 +722,13 @@ fn is_env_file_bytes(bytes: &[u8]) -> bool {
 ///
 /// - `~/.gitconfig` — read constantly by tooling; holds config, not secrets.
 ///   (`~/.git-credentials`, which holds the secrets, IS denied.)
+/// - `~/.git` as a tree is DENIED — committed history (objects, packs) can
+///   retain secrets that were added and later removed — but `~/.git/config`
+///   is carved back open through the shared `RULESET_KEEP_READABLE_TAILS`
+///   table: repo-local configuration, not credentials, the same posture as
+///   `~/.gitconfig`. A sandboxed git session against a `$HOME` workspace
+///   therefore stays restricted by design; point the workspace at the
+///   project directory instead.
 /// - `~/.cargo`, `~/.npm`, `~/.m2` as a whole — the seatbelt profile already
 ///   grants these read+write because `cargo build` and `npx` fail without
 ///   them. Only the credential *files* inside them are denied.
@@ -1200,16 +1300,7 @@ fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(),
 /// backstop is fail-closed (such a rule denies as `Unverifiable` rather than
 /// silently passing reads).
 pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<(), String> {
-    for raw in extra {
-        let Some(path) = configured_root(raw) else {
-            continue;
-        };
-        for spelling in install_spellings(&path) {
-            require_representable(&spelling, "deny root")
-                .map_err(|reason| format!("{reason} (configured entry: {})", raw.display()))?;
-        }
-    }
-    Ok(())
+    validate_configured_entries(extra, "deny root")
 }
 
 /// Validate user-configured `sandbox_read_denylist_exempt` entries before the
@@ -1223,12 +1314,18 @@ pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<
 /// ([`configured_root`], [`resolved_spelling`]), so the operator hears about
 /// an unrepresentable entry at configuration time instead.
 pub fn validate_configured_denylist_exempt(exempt: &[PathBuf]) -> std::result::Result<(), String> {
-    for raw in exempt {
+    validate_configured_entries(exempt, "exempt entry")
+}
+
+/// Shared loop behind both validators — the bodies were line-for-line
+/// identical except for the entry kind named in the error.
+fn validate_configured_entries(entries: &[PathBuf], kind: &str) -> std::result::Result<(), String> {
+    for raw in entries {
         let Some(path) = configured_root(raw) else {
             continue;
         };
         for spelling in install_spellings(&path) {
-            require_representable(&spelling, "exempt entry")
+            require_representable(&spelling, kind)
                 .map_err(|reason| format!("{reason} (configured entry: {})", raw.display()))?;
         }
     }
@@ -1288,6 +1385,7 @@ mod tests {
                 exemptible: true,
             }],
             deny_env_files: false,
+            carved_subtrees: Vec::new(),
         };
         let denial = list
             .check(Path::new("/tmp/ordinary.txt"))
@@ -1323,6 +1421,7 @@ mod tests {
         let list = ReadDenylist {
             subtrees: vec![unparseable, configured],
             deny_env_files: false,
+            carved_subtrees: Vec::new(),
         };
         let denial = list
             .check(&root.join("file.txt"))
@@ -1336,6 +1435,7 @@ mod tests {
         let list = ReadDenylist {
             subtrees: Vec::new(),
             deny_env_files: true,
+            carved_subtrees: Vec::new(),
         };
         let denial = list
             .check(Path::new(r"\\.\PhysicalDrive0"))
@@ -1687,6 +1787,7 @@ mod tests {
         let list = ReadDenylist {
             subtrees: Vec::new(),
             deny_env_files: true,
+            carved_subtrees: Vec::new(),
         };
         let unresolvable = tmp.path().join("missing1").join("..").join("x");
         let denial = list
@@ -2164,12 +2265,15 @@ mod tests {
         };
         let defaults = default_denied_subtrees_for_home(Some(home.clone()));
         // The carve-out table itself is pinned to its exact documented
-        // member: the trichotomy below trusts a carve-out entry blindly
-        // (derivation and pin would agree on any wrongful add), so the one
-        // keep-readable tail is asserted literally here.
+        // members: the trichotomy below trusts a carve-out entry blindly
+        // (derivation and pin would agree on any wrongful add), so the two
+        // keep-readable entries are asserted literally here — the git
+        // config tail (carved on both channels) and the repo-local
+        // `~/.git/config` path the check loop subtracts from the installed
+        // `~/.git` default.
         assert_eq!(
             codewhale_execpolicy::sensitive_paths::RULESET_KEEP_READABLE_TAILS,
-            &[&[".config", "git", "config"][..]][..]
+            &[&[".config", "git", "config"][..], &[".git", "config"][..]][..]
         );
         for tail in codewhale_execpolicy::sensitive_paths::SENSITIVE_PATH_TAILS {
             let rel = PathBuf::from(tail.join("/"));
@@ -2404,6 +2508,57 @@ mod tests {
                 .iter()
                 .any(|path| path.file_name().is_some_and(|name| name == ".env")),
             "the .env filename rule has no subtree path"
+        );
+    }
+
+    /// Round-12 P2 posture fix: `~/.git/config` is carved back open inside
+    /// the installed `~/.git` default (repository configuration, not
+    /// credentials — the same posture that keeps `~/.gitconfig` readable),
+    /// while the rest of `~/.git` stays denied: committed history, objects,
+    /// refs, and hooks can retain secrets that were added and later
+    /// removed. A user-configured deny is never carved.
+    #[test]
+    fn git_config_carve_reopens_config_only_inside_the_git_default() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let list = ReadDenylist::build(true, &[], &[]);
+        assert!(
+            list.check(&home.join(".git").join("config")).is_ok(),
+            "~/.git/config must be carved back open: repository configuration, not credentials"
+        );
+        for denied in [
+            home.join(".git").join("HEAD"),
+            home.join(".git").join("objects").join("ab").join("cdef"),
+            home.join(".git").join("refs").join("heads").join("main"),
+            home.join(".git").join("hooks").join("pre-commit"),
+            // The carve is the exact `~/.git/config` subtree; a sibling
+            // file that shares the prefix stays denied.
+            home.join(".git").join("config.worktree"),
+        ] {
+            assert!(
+                list.check(&denied).is_err(),
+                "{:?} must stay denied inside the ~/.git default",
+                denied.display()
+            );
+        }
+    }
+
+    /// A user-configured deny wins over the built-in carve: deny wins over
+    /// allow, without exception, for paths the user listed themselves.
+    #[test]
+    fn user_deny_rule_overrides_the_git_config_carve() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let list = ReadDenylist::build(true, &[home.join(".git")], &[]);
+        let denial = list
+            .check(&home.join(".git").join("config"))
+            .expect_err("a user-configured ~/.git deny must override the carve");
+        assert!(
+            !denial.rule.can_exempt(),
+            "the winning rule must be the user-configured one: {:?}",
+            denial.rule
         );
     }
 

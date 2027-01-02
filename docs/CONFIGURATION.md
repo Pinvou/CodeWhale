@@ -1962,14 +1962,25 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     `~/.password-store`, `~/.minikube`, `~/.git`, cloud credential directories
     (`~/.aws`, `~/.config/gcloud`, `~/gcloud`, `~/.azure`, `~/.kube`, …), `~/.netrc`,
     `~/.npmrc`, `~/.git-credentials`, `~/credentials`, `~/secrets`,
-    `~/credentials.json`, `~/.envrc`, macOS keychains, browser profiles,
+    `~/credentials.json`, `~/.envrc`, and other home credential stores
+    (`~/.pgpass`, `~/_netrc`, `~/.my.cnf`, `~/.pypirc`,
+    `~/.docker/config.json`, `~/.oci`, `~/.config/doctl`, `~/.config/fly`,
+    `~/.vercel`, `~/.wrangler/config`, `~/.config/glab-cli`, …) — macOS
+    keychains, browser profiles,
     Codewhale's own secret stores, `.env` files (but not `.env.example`
     and friends), and the credential-file tails (`~/.config/gh/hosts.yml`,
     `~/.gradle/gradle.properties`, `~/.config/sops/age/keys.txt`,
     `~/.m2/settings.xml`, `~/.config/containers/auth.json`,
     `~/.android/debug.keystore`, `~/.config/git/credentials`;
     `~/.config/git/config` stays readable —
-    configuration, not credentials). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
+    configuration, not credentials). `~/.git` is denied as a tree —
+    committed history (objects, packs) can retain secrets that were added
+    and later removed — but `~/.git/config` is carved back open: repo-local
+    configuration, not credentials, the same posture as `~/.gitconfig`.
+    The rest of `~/.git` (history, objects, refs, hooks) stays denied, so a
+    sandboxed git session against a `$HOME` workspace remains restricted by
+    design; point the workspace at the project directory, whose `.git` is
+    ordinary workspace content. On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
     `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers` and its
     `-`/`.bak`/`~` backups plus `/etc/sudoers.d/`, `/etc/ssh/`, `/root/`,
     `/var/root/`, `/etc/security/opasswd`, `/var/log/auth`, `/var/log/auth.log`)
