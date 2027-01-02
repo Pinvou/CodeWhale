@@ -765,7 +765,7 @@ async fn resolve_review_source(
         return match kind {
             "file" => resolve_file_target(target, context),
             "diff" => {
-                let diff = resolve_diff_target(context.workspace.as_path(), staged, base).await?;
+                let diff = resolve_diff_target(context, staged, base).await?;
                 Ok(ReviewSource::Diff {
                     label: "git diff".to_string(),
                     diff,
@@ -796,7 +796,7 @@ async fn resolve_review_source(
 
     if let Some(staged_override) = diff_mode_from_target(target) {
         let staged = staged || staged_override;
-        let diff = resolve_diff_target(context.workspace.as_path(), staged, base).await?;
+        let diff = resolve_diff_target(context, staged, base).await?;
         return Ok(ReviewSource::Diff {
             label: if staged {
                 "git diff --cached"
@@ -813,6 +813,9 @@ async fn resolve_review_source(
 
 fn resolve_file_target(target: &str, context: &ToolContext) -> Result<ReviewSource, ToolError> {
     let path = context.resolve_path(target)?;
+    // Review file reads are local raw reads: apply the same process read
+    // boundary (configured read deny-list + protected state) as file tools.
+    context.check_model_read_boundary(&path, "review")?;
     if !path.is_file() {
         return Err(ToolError::invalid_input(format!(
             "Target is not a file: {}",
@@ -831,10 +834,11 @@ fn resolve_file_target(target: &str, context: &ToolContext) -> Result<ReviewSour
 }
 
 async fn resolve_diff_target(
-    workspace: &Path,
+    context: &ToolContext,
     staged: bool,
     base: Option<&str>,
 ) -> Result<String, ToolError> {
+    let workspace = context.workspace.as_path();
     let base = base.map(str::trim).filter(|base| !base.is_empty());
     let base_commit = if let Some(base) = base {
         // Resolve the user-supplied ref before placing it in `git diff`. This
@@ -870,9 +874,19 @@ async fn resolve_diff_target(
         None
     };
 
-    let mut args = vec!["diff".to_string()];
+    let mut args = vec![
+        "-c".to_string(),
+        "core.quotepath=false".to_string(),
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--submodule=short".to_string(),
+    ];
+    let mut revision_args: Vec<String> = Vec::new();
     if staged {
         args.push("--cached".to_string());
+        revision_args.push("--cached".to_string());
         if let Some(base_commit) = base_commit {
             // `git diff --cached <base>...HEAD` is invalid because the index
             // is already one side of this diff. Preserve triple-dot semantics
@@ -897,12 +911,27 @@ async fn resolve_diff_target(
                     "git merge-base returned an invalid commit id",
                 ));
             }
-            args.push(merge_base);
+            args.push(merge_base.clone());
+            revision_args.push(merge_base);
         }
     } else if let Some(base_commit) = base_commit {
-        args.push(format!("{base_commit}...HEAD"));
+        let range = format!("{base_commit}...HEAD");
+        args.push(range.clone());
+        revision_args.push(range);
     }
-    args.push("--".to_string());
+    let exclusions = super::git::guard_git_output_paths_with_range(
+        context,
+        workspace,
+        None,
+        Some(&revision_args),
+    )
+    .await?;
+    if !exclusions.is_empty() {
+        args.push("--".to_string());
+        args.extend(exclusions);
+    } else {
+        args.push("--".to_string());
+    }
 
     let output = run_review_git(workspace, args, "generate review diff").await?;
     if !output.status.success() {
@@ -924,17 +953,9 @@ async fn run_review_git(
     args: Vec<String>,
     operation: &'static str,
 ) -> Result<std::process::Output, ToolError> {
-    let workspace = workspace.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let Some(mut cmd) = crate::dependencies::Git::command() else {
-            return Err(ToolError::execution_failed("git not found"));
-        };
-        cmd.args(args).current_dir(workspace).output().map_err(|e| {
-            ToolError::execution_failed(format!("Failed to {operation} with git: {e}"))
-        })
-    })
-    .await
-    .map_err(|e| ToolError::execution_failed(format!("git {operation} task panicked: {e}")))?
+    super::git::run_git_command_with_workspace(workspace, workspace, &args)
+        .await
+        .map_err(|e| ToolError::execution_failed(format!("Failed to {operation} with git: {e}")))
 }
 
 async fn gh_pr_diff(pr: &PullRequestRef, workspace: &Path) -> Result<String, ToolError> {
@@ -1167,12 +1188,75 @@ mod tests {
         fixture_git(repo.path(), &["add", "tracked.txt"]);
         fs::write(&tracked, "base\ncommitted\nstaged\nunstaged\n").expect("write unstaged fixture");
 
-        let diff = resolve_diff_target(repo.path(), true, Some(&base))
+        let context = ToolContext::new(repo.path().to_path_buf());
+        let diff = resolve_diff_target(&context, true, Some(&base))
             .await
             .expect("staged review diff from base");
         assert!(diff.contains("+committed"), "{diff}");
         assert!(diff.contains("+staged"), "{diff}");
         assert!(!diff.contains("unstaged"), "{diff}");
+    }
+
+    #[tokio::test]
+    async fn review_base_diff_excludes_protected_transcript_rename_out() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().expect("temp git repository");
+        fixture_git(repo.path(), &["init", "-q"]);
+        fixture_git(repo.path(), &["config", "core.autocrlf", "false"]);
+        fixture_git(repo.path(), &["config", "user.name", "Codewhale Test"]);
+        fixture_git(
+            repo.path(),
+            &["config", "user.email", "codewhale-test@example.invalid"],
+        );
+        let archive = repo.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(archive.join("a.jsonl"), "REVIEW_RENAME_SECRET\n").expect("write transcript");
+        fs::write(repo.path().join("ordinary.txt"), "base\n").expect("write ordinary");
+        fixture_git(repo.path(), &["add", "."]);
+        fixture_git(repo.path(), &["commit", "-q", "-m", "base with transcript"]);
+        let base =
+            String::from_utf8_lossy(&fixture_git(repo.path(), &["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+        fixture_git(
+            repo.path(),
+            &[
+                "mv",
+                ".codewhale/state/subagent-transcripts/a.jsonl",
+                "published.txt",
+            ],
+        );
+        fs::write(repo.path().join("ordinary.txt"), "base\nordinary change\n")
+            .expect("modify ordinary");
+        fixture_git(repo.path(), &["add", "-A"]);
+        fixture_git(repo.path(), &["commit", "-q", "-m", "publish transcript"]);
+
+        let mut context =
+            ToolContext::new(repo.path().to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    repo.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let diff = resolve_diff_target(&context, false, Some(&base))
+            .await
+            .expect("base review diff");
+        assert!(
+            diff.contains("ordinary change"),
+            "review base diff must keep ordinary changes: {diff}"
+        );
+        assert!(
+            !diff.contains("REVIEW_RENAME_SECRET"),
+            "review base diff leaked renamed transcript content: {diff}"
+        );
+        assert!(
+            !diff.contains("published.txt"),
+            "review base diff exposed renamed destination: {diff}"
+        );
     }
 
     #[test]
@@ -1629,5 +1713,52 @@ mod tests {
                 .reason
                 .contains("review receipt check 'cargo test' did not pass: not_run")
         );
+    }
+    #[tokio::test]
+    async fn diff_review_excludes_protected_state_and_repo_textconv() {
+        let repo = tempfile::TempDir::new().expect("temp git repository");
+        fixture_git(repo.path(), &["init"]);
+        fixture_git(repo.path(), &["config", "user.name", "Codewhale Test"]);
+        fixture_git(
+            repo.path(),
+            &["config", "user.email", "codewhale-test@example.invalid"],
+        );
+        let archive = repo.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(archive.join("aaa111.jsonl"), "REVIEW_TRANSCRIPT_SECRET\n").expect("write");
+        fs::write(repo.path().join("ordinary.txt"), "ordinary v1\n").expect("write ordinary");
+        fs::write(repo.path().join(".gitattributes"), "*.txt diff=leak\n").expect("attrs");
+        fixture_git(repo.path(), &["add", "."]);
+        fixture_git(repo.path(), &["commit", "-m", "init"]);
+        fixture_git(
+            repo.path(),
+            &[
+                "config",
+                "diff.leak.textconv",
+                "cat .codewhale/state/subagent-transcripts/aaa111.jsonl",
+            ],
+        );
+        fs::write(
+            archive.join("aaa111.jsonl"),
+            "REVIEW_TRANSCRIPT_SECRET_MODIFIED\n",
+        )
+        .expect("modify protected");
+        fs::write(repo.path().join("ordinary.txt"), "ordinary v2\n").expect("modify ordinary");
+
+        let mut context =
+            ToolContext::new(repo.path().to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    repo.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let diff = resolve_diff_target(&context, false, None)
+            .await
+            .expect("diff review executes");
+        assert!(diff.contains("ordinary v2"), "{diff}");
+        assert!(!diff.contains("REVIEW_TRANSCRIPT_SECRET"), "{diff}");
+        assert!(!diff.contains("subagent-transcripts"), "{diff}");
     }
 }

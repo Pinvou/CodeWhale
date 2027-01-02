@@ -360,7 +360,10 @@ pub struct EngineConfig {
     ///
     /// When unset, the worker ledger, complete transcript artifacts and
     /// coordination lock retain their historical location under
-    /// `workspace/.codewhale/state`. Embedders may set a session-scoped root
+    /// `workspace/.codewhale/state`. The engine installs a default protected
+    /// sub-agent state scope from this root (hiding transcripts/ledger from
+    /// tools, git, working-set prompt, and shell masks) even without a host
+    /// history projection. Embedders may set a session-scoped root
     /// to separate that control-plane state from the execution workspace.
     /// Child cwd and file authority still derive from `workspace`; hosts using
     /// distinct state roots for the same workspace must coordinate conflicting
@@ -1277,6 +1280,13 @@ pub struct Engine {
     /// state stays alive across model turns.
     repl_kernel: Option<crate::repl::PythonRuntime>,
     subagent_manager: SharedSubAgentManager,
+    /// Engine-installed protected sub-agent state scope (default-on for the
+    /// configured sub-agent state root; hosts may also supply one through the
+    /// history projection). Shared with every tool context this engine builds.
+    protected_subagent_state: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
+    /// Effective state root for the sub-agent manager, aligned with the
+    /// protected scope (including host-projection overrides).
+    effective_subagent_state_root: Option<std::path::PathBuf>,
     /// The deterministic Auto-Review policy shared with every child runtime
     /// so children are gated by the same rules as the parent turn.
     shared_auto_review_policy: Arc<crate::tui::auto_review::AutoReviewPolicy>,
@@ -2225,6 +2235,15 @@ impl Engine {
         self.config.model.clone_from(&self.session.model);
         self.config.workspace = workspace.clone();
         self.config.workspace_roots = self.session.workspace_roots.clone();
+        self.refresh_protected_state_scope();
+        {
+            let state_root = self
+                .effective_subagent_state_root
+                .clone()
+                .unwrap_or_else(|| Self::configured_subagent_state_root(&self.config));
+            let mut manager = self.subagent_manager.write().await;
+            manager.rebase_session_roots(self.config.workspace.clone(), state_root);
+        }
         if plugin_workspace_changed {
             self.plugin_registry = self.plugin_registry.rediscover_for_workspace(&workspace);
             self.config.plugin_registry = Some(Arc::clone(&self.plugin_registry));
@@ -2294,7 +2313,197 @@ impl Engine {
             .await;
     }
 
-    /// Create a new engine with the given configuration
+    /// Install the working-set discovery boundary from the effective protected
+    /// sub-agent state scope (default-on for the configured state root; the
+    /// host projection may override it). The always-on system-prompt pipeline (working-set path
+    /// list and cache-maximal resident contents) reads the same workspace
+    /// files the tool walks do; without this boundary a protected transcript
+    /// path seeded by a by-design receipt would be re-injected into the
+    /// prompt (and, in cache-maximal mode, have its raw bytes materialized)
+    /// even though every tool walk and direct read refuses it.
+    ///
+    /// Installed from the effective protected scope and re-run whenever
+    /// `Op::SyncSession` changes the workspace/session identity (the default
+    /// scope is derived from those live values).
+    fn install_working_set_discovery_boundary(
+        session: &mut crate::core::session::Session,
+        protected: Option<&std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
+        host_path_policy: Option<&crate::tools::spec::HostPathPolicy>,
+    ) {
+        let transcripts = protected.cloned();
+        let host_policy = host_path_policy.cloned();
+        if transcripts.is_none() && host_policy.is_none() {
+            return;
+        }
+        session.working_set.discovery_filter = Some(
+            crate::working_set::WorkingSetDiscoveryBoundary::new(move |path: &std::path::Path| {
+                host_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.allows_discovered_path(path))
+                    && transcripts
+                        .as_ref()
+                        .is_none_or(|transcripts| !transcripts.protects(path))
+            }),
+        );
+    }
+
+    /// The configured default sub-agent state root: an explicit host override
+    /// when supplied, otherwise the live workspace.
+    fn configured_subagent_state_root(config: &EngineConfig) -> std::path::PathBuf {
+        config
+            .subagent_state_root
+            .clone()
+            .unwrap_or_else(|| config.workspace.clone())
+    }
+
+    /// Recompute and reinstall the effective protected sub-agent state scope,
+    /// working-set discovery boundary, shell masks, and materialized state
+    /// files from the live config/session. Called after `Op::SyncSession`
+    /// changes the workspace or session id.
+    fn refresh_protected_state_scope(&mut self) {
+        let state_root = Self::configured_subagent_state_root(&self.config);
+        // Rebuilding the scope for a new workspace/session must not unprotect
+        // the previous workspace's `.codewhale/state` / `.deepseek/state`
+        // leaves — e.g. when the new workspace is an ancestor of the old one
+        // and can otherwise reach them directly. Carry every previous state
+        // directory (including carried-over rebind dirs) into the new scope.
+        let previous_state_directories = self
+            .protected_subagent_state
+            .as_ref()
+            .map(|scope| scope.state_directories())
+            .unwrap_or_default();
+        let base_scope =
+            Self::effective_protected_transcripts(&self.config, &state_root, &self.session.id);
+        let scope = if previous_state_directories.is_empty() {
+            base_scope
+        } else {
+            std::sync::Arc::new(
+                base_scope
+                    .as_ref()
+                    .clone()
+                    .extended_with_state_directories(&previous_state_directories),
+            )
+        };
+        let effective_state_root = scope.state_root().to_path_buf();
+        Self::install_working_set_discovery_boundary(
+            &mut self.session,
+            Some(&scope),
+            self.config.host.host_path_policy.as_ref(),
+        );
+        // Reinstall the process-wide read guard for the new scope so
+        // in-process readers (`@` mentions, raw reads) see the rebound state
+        // paths, including canonical targets of symlinked state directories.
+        crate::sandbox::read_guard::set_active_merged(
+            self.config.read_denylist.clone(),
+            &scope.read_guard_paths(),
+        );
+        if let Err(err) = scope.ensure_protected_state_files() {
+            tracing::warn!(
+                target: "subagent",
+                %err,
+                "failed to materialize protected sub-agent state after session sync"
+            );
+        }
+        let denied = Self::shell_denied_read_paths(&self.config, Some(&scope));
+        match self.shell_manager.lock() {
+            Ok(mut manager) => manager.set_denied_read_subpaths(denied),
+            Err(poisoned) => {
+                poisoned.into_inner().set_denied_read_subpaths(denied);
+            }
+        }
+        self.protected_subagent_state = Some(scope);
+        self.effective_subagent_state_root = Some(effective_state_root);
+    }
+
+    /// Effective protected sub-agent state scope for this engine: the host
+    /// projection's scope when supplied, otherwise a default scope derived
+    /// from the configured sub-agent state root and this session id. The
+    /// default makes protected transcripts/state hidden even in standalone
+    /// CodeWhale binaries and hosts that do not attach a history projection.
+    fn effective_protected_transcripts(
+        config: &EngineConfig,
+        subagent_state_root: &std::path::Path,
+        session_id: &str,
+    ) -> std::sync::Arc<crate::tools::subagent::ProtectedTranscripts> {
+        // An explicitly configured external state root must not leave the
+        // live workspace's own `.codewhale/state` / `.deepseek/state` trees
+        // unprotected (a previous run in this workspace may have written
+        // them). Include them as extra state directories whenever the live
+        // root differs from the workspace.
+        let mut extra_state_directories: Vec<std::path::PathBuf> = Vec::new();
+        if crate::sandbox::read_guard::canonicalize_for_check(&config.workspace)
+            != crate::sandbox::read_guard::canonicalize_for_check(subagent_state_root)
+        {
+            for namespace in [".codewhale", ".deepseek"] {
+                extra_state_directories.push(config.workspace.join(namespace).join("state"));
+            }
+        }
+        if let Some(scope) = config
+            .host
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.clone())
+        {
+            if scope.state_root_matches(subagent_state_root) {
+                if extra_state_directories.is_empty() {
+                    return scope;
+                }
+                return std::sync::Arc::new(
+                    scope.extended_with_state_directories(&extra_state_directories),
+                );
+            }
+            tracing::warn!(
+                protected_root = %scope.state_root().display(),
+                live_root = %subagent_state_root.display(),
+                "host protected sub-agent scope root does not match the live sub-agent state root; using the default scope for the live root"
+            );
+            // Never drop a host-projection scope's protected directories on a
+            // stale/mismatched root: union them into the fallback so previously
+            // protected host state stays hidden from tools.
+            extra_state_directories.extend(scope.state_directories());
+        }
+        std::sync::Arc::new(
+            crate::tools::subagent::ProtectedTranscripts::new_with_extra_state_directories(
+                subagent_state_root.to_path_buf(),
+                session_id.to_string(),
+                &extra_state_directories,
+            ),
+        )
+    }
+
+    /// Denied read paths for sandboxed shell children: the configured/host
+    /// denylist, plus the protected transcript archive subtree, state ledger,
+    /// and protected staging directory from the effective protected scope
+    /// (default-on; the host projection may override it). The archive is reserved
+    /// for the host — the readonly shell lane touches the same workspace files
+    /// the tool walks refuse, and the OS mask is its only transcript-aware
+    /// gate. Enforcement requires an active OS wrapper: macOS Seatbelt or
+    /// Linux bubblewrap with `prefer_bwrap` enabled; default Linux
+    /// (`prefer_bwrap=false`), Windows, full-access policies, and external
+    /// sandbox backends do not apply this mask to shell children.
+    fn shell_denied_read_paths(
+        config: &EngineConfig,
+        protected: Option<&std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
+    ) -> Vec<std::path::PathBuf> {
+        let mut denied = config
+            .host
+            .shell_denied_read_paths
+            .clone()
+            .unwrap_or_else(|| config.read_denylist.subtree_paths());
+        let scope = protected.cloned().or_else(|| {
+            config
+                .host
+                .model_history_projection
+                .as_ref()
+                .and_then(|projection| projection.subagent_transcripts.clone())
+        });
+        if let Some(transcripts) = scope {
+            denied.extend(transcripts.shell_deny_paths());
+        }
+        denied
+    }
+
+    /// Create a new engine with the given configuration.
     pub fn new(mut config: EngineConfig, api_config: &Config) -> (Self, EngineHandle) {
         crate::tls::ensure_rustls_crypto_provider();
 
@@ -2406,6 +2615,17 @@ impl Engine {
         config.workspace_roots =
             codewhale_core::normalize_workspace_roots(&config.workspace, &config.workspace_roots);
         session.workspace_roots = config.workspace_roots.clone();
+        let subagent_state_root = Self::configured_subagent_state_root(&config);
+        let protected_subagent_state = Some(Self::effective_protected_transcripts(
+            &config,
+            &subagent_state_root,
+            &session.id,
+        ));
+        Self::install_working_set_discovery_boundary(
+            &mut session,
+            protected_subagent_state.as_ref(),
+            config.host.host_path_policy.as_ref(),
+        );
         // Set up stable system prompt with project context (default to agent mode).
         // Per-turn working-set metadata is injected into the latest user
         // message at request time so file churn does not rewrite this prefix.
@@ -2470,13 +2690,9 @@ impl Engine {
             crate::prefix_cache::PrefixStabilityManager::new_unpinned()
         });
 
-        let subagent_state_root = config
-            .subagent_state_root
-            .clone()
-            .unwrap_or_else(|| config.workspace.clone());
         let subagent_manager = new_shared_subagent_manager_with_state_root_and_timeout(
             config.workspace.clone(),
-            subagent_state_root,
+            subagent_state_root.clone(),
             config.max_subagents,
             config.max_admitted_subagents,
             config.subagent_heartbeat_timeout,
@@ -2492,17 +2708,36 @@ impl Engine {
         // The OS wrappers below only cover child processes. Codewhale's own
         // `read_file`/`read`/`read_media` tools read in-process, so the same
         // deny-list is installed process-wide for them to consult (S1).
-        crate::sandbox::read_guard::set_active(config.read_denylist.clone());
+        let protected_read_paths = protected_subagent_state
+            .as_deref()
+            .map(|transcripts| transcripts.read_guard_paths())
+            .unwrap_or_default();
+        crate::sandbox::read_guard::set_active_merged(
+            config.read_denylist.clone(),
+            &protected_read_paths,
+        );
+        // Materialize the protected transcript archive before any shell/PTY/
+        // background child can spawn: bubblewrap only masks an existing
+        // directory, so a lazily-created archive would leave early shells
+        // unmasked and make a live PTY's cached launch command change once
+        // the archive materializes behind it. Best effort: an I/O failure
+        // must not abort engine construction.
+        if let Some(transcripts) = protected_subagent_state.as_deref()
+            && let Err(err) = transcripts.ensure_protected_state_files()
+        {
+            tracing::warn!(
+                target: "subagent",
+                %err,
+                "failed to materialize protected sub-agent state before shell startup"
+            );
+        }
         let shell_manager = config
             .runtime_services
             .shell_manager
             .clone()
             .unwrap_or_else(|| new_shared_shell_manager(config.workspace.clone()));
-        let denied_read_paths = config
-            .host
-            .shell_denied_read_paths
-            .clone()
-            .unwrap_or_else(|| config.read_denylist.subtree_paths());
+        let denied_read_paths =
+            Self::shell_denied_read_paths(&config, protected_subagent_state.as_ref());
         match shell_manager.lock() {
             Ok(mut manager) => {
                 manager.set_prefer_bwrap(config.prefer_bwrap);
@@ -2589,6 +2824,9 @@ impl Engine {
         // for hosts that inspect the engine before the first turn.
         let turn_wall_clock_budget = config.turn_wall_clock;
         let mcp_tool_policy = config.host.mcp_tool_policy.clone();
+        let effective_subagent_state_root = protected_subagent_state
+            .as_ref()
+            .map(|scope| scope.state_root().to_path_buf());
         let engine = Engine {
             config,
             active_turn_tool_security,
@@ -2604,6 +2842,8 @@ impl Engine {
             session,
             repl_kernel: None,
             subagent_manager,
+            protected_subagent_state,
+            effective_subagent_state_root,
             shared_auto_review_policy,
             shell_manager,
             file_read_tracker,
@@ -7745,6 +7985,7 @@ impl Engine {
         ctx.tool_result_read_policy = self.config.host.tool_result_read_policy;
         ctx.host_path_policy = self.config.host.host_path_policy.clone();
         ctx.model_history_projection = self.config.host.model_history_projection.clone();
+        ctx.protected_subagent_state = self.protected_subagent_state.clone();
         ctx.omit_legacy_context_updates = self.config.host.omit_legacy_context_updates;
         ctx.model_request_admission = route
             .api_config
@@ -10133,3 +10374,773 @@ use crate::tools::js_execution::execute_js_execution_tool;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod working_set_boundary_install_tests {
+    use super::*;
+
+    #[test]
+    fn install_wires_the_host_projection_boundary_into_the_working_set() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let archive = state_root
+            .join(".codewhale/state/subagent-transcripts")
+            .join("abc123.jsonl");
+        std::fs::create_dir_all(archive.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&archive, "secret marker").expect("write");
+
+        let mut config = EngineConfig::default();
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let mut session = Session::new(
+            config.model.clone(),
+            config.workspace.clone(),
+            config.allow_shell,
+            config.trust_mode,
+            config.notes_path.clone(),
+            config.mcp_config_path.clone(),
+        );
+        assert!(
+            session.working_set.discovery_filter.is_none(),
+            "Session::new must not pre-install a boundary"
+        );
+        let scope = Engine::effective_protected_transcripts(&config, &state_root, "host-session");
+        Engine::install_working_set_discovery_boundary(&mut session, Some(&scope), None);
+        let boundary = session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("the host projection boundary must be installed");
+        assert!(
+            boundary.hides(&archive),
+            "the installed boundary must hide the transcript archive"
+        );
+        let ordinary = tmp.path().join("Cargo.toml");
+        std::fs::write(&ordinary, "[package]").expect("write");
+        assert!(
+            !boundary.hides(&ordinary),
+            "the installed boundary must admit ordinary workspace files"
+        );
+
+        // Without a host projection the default engine scope still hides the
+        // configured sub-agent state root (protection is default-on).
+        let bare = EngineConfig::default();
+        let mut bare_session = Session::new(
+            bare.model.clone(),
+            bare.workspace.clone(),
+            bare.allow_shell,
+            bare.trust_mode,
+            bare.notes_path.clone(),
+            bare.mcp_config_path.clone(),
+        );
+        let bare_scope =
+            Engine::effective_protected_transcripts(&bare, &state_root, &bare_session.id);
+        Engine::install_working_set_discovery_boundary(&mut bare_session, Some(&bare_scope), None);
+        let bare_boundary = bare_session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("default protected scope installs a boundary");
+        assert!(
+            bare_boundary.hides(&archive),
+            "the default protected scope must hide the archive"
+        );
+        assert!(
+            !bare_boundary.hides(&ordinary),
+            "the default protected scope must admit ordinary workspace files"
+        );
+    }
+
+    #[test]
+    fn install_boundary_hides_host_reserved_paths_and_protected_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let reserved = workspace.join("host-secret.txt");
+        std::fs::write(&reserved, "HOST_SECRET").expect("write reserved");
+        let ordinary = workspace.join("ordinary.txt");
+        std::fs::write(&ordinary, "ordinary").expect("write ordinary");
+        let reserved_for_policy = reserved.clone();
+        let mut config = EngineConfig {
+            workspace: workspace.clone(),
+            ..Default::default()
+        };
+        config.host.host_path_policy = Some(crate::tools::spec::HostPathPolicy::new(move |path| {
+            path != reserved_for_policy.as_path()
+        }));
+        let mut session = Session::new(
+            config.model.clone(),
+            config.workspace.clone(),
+            config.allow_shell,
+            config.trust_mode,
+            config.notes_path.clone(),
+            config.mcp_config_path.clone(),
+        );
+        let scope = Engine::effective_protected_transcripts(&config, &workspace, "host-session");
+        Engine::install_working_set_discovery_boundary(
+            &mut session,
+            Some(&scope),
+            config.host.host_path_policy.as_ref(),
+        );
+        let boundary = session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("boundary installed");
+        assert!(
+            boundary.hides(&reserved),
+            "host-reserved paths must be hidden from working-set discovery"
+        );
+        assert!(
+            boundary.hides(&workspace.join(".codewhale/state/subagents.v1.json")),
+            "protected state must still be hidden alongside the host policy"
+        );
+        assert!(
+            !boundary.hides(&ordinary),
+            "ordinary workspace files stay admitted"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_unions_the_protected_archive_into_the_host_mask() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let mut config = EngineConfig::default();
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let paths = Engine::shell_denied_read_paths(&config, None);
+        let literal_archive = state_root
+            .join(".codewhale")
+            .join("state")
+            .join("subagent-transcripts");
+        let canonical_archive =
+            crate::sandbox::read_guard::canonicalize_for_check(&literal_archive);
+        assert!(
+            paths.contains(&literal_archive) || paths.contains(&canonical_archive),
+            "the protected transcript archive must join the shell denied read paths, got {paths:?}"
+        );
+        assert!(
+            paths.len() > config.read_denylist.subtree_paths().len(),
+            "the archive guard paths must extend, not replace, the denylist"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_extend_host_paths_with_the_archive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host_secret = tmp.path().join("host-secret");
+        let mut config = EngineConfig::default();
+        config.host.shell_denied_read_paths = Some(vec![host_secret.clone()]);
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    tmp.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let paths = Engine::shell_denied_read_paths(&config, None);
+        assert_eq!(
+            paths.first(),
+            Some(&host_secret),
+            "explicit host shell paths must be preserved verbatim"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with(".codewhale/state/subagent-transcripts")),
+            "the archive guard paths are appended after the host paths, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_without_a_projection_match_the_denylist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = EngineConfig {
+            read_denylist: crate::sandbox::read_guard::ReadDenylist::build(
+                false,
+                &[tmp.path().join("custom-deny")],
+                &[],
+            ),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Engine::shell_denied_read_paths(&config, None),
+            config.read_denylist.subtree_paths(),
+            "a projection-less host keeps the historical fallback byte-identical"
+        );
+    }
+
+    #[test]
+    fn engine_new_eagerly_creates_the_transcript_archive_and_masks_it_in_the_shell() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let archive = state_root.join(".codewhale/state/subagent-transcripts");
+        let state_file = state_root.join(".codewhale/state/subagents.v1.json");
+        assert!(
+            !archive.exists(),
+            "fixture must start without an archive directory"
+        );
+
+        let mut config = EngineConfig {
+            workspace: state_root.clone(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        assert!(
+            archive.is_dir(),
+            "Engine::new must eagerly create the protected transcript archive"
+        );
+        assert!(
+            state_file.is_file(),
+            "Engine::new must eagerly materialize a valid state ledger"
+        );
+        let raw_ledger = std::fs::read_to_string(&state_file).expect("read ledger");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw_ledger).expect("materialized ledger must be valid JSON");
+        assert_eq!(parsed["schema_version"], 1);
+        assert!(
+            state_root
+                .join(".codewhale/state/subagent-state-staging")
+                .is_dir(),
+            "Engine::new must eagerly create the protected staging directory"
+        );
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let archive_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive);
+        let state_file_canonical = crate::sandbox::read_guard::canonicalize_for_check(&state_file);
+        assert!(
+            mask.contains(&archive) || mask.contains(&archive_canonical),
+            "the constructor-installed shell mask must include the archive, got {mask:?}"
+        );
+        assert!(
+            mask.contains(&state_file) || mask.contains(&state_file_canonical),
+            "the constructor-installed shell mask must include the state ledger, got {mask:?}"
+        );
+    }
+
+    #[test]
+    fn engine_new_installs_default_protection_without_a_host_projection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let config = EngineConfig {
+            workspace: workspace.clone(),
+            ..Default::default()
+        };
+        assert!(config.host.model_history_projection.is_none());
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        assert!(
+            engine.protected_subagent_state.is_some(),
+            "Engine::new must install a default protected state scope"
+        );
+        let archive = workspace.join(".codewhale/state/subagent-transcripts");
+        let ledger = workspace.join(".codewhale/state/subagents.v1.json");
+        assert!(archive.is_dir());
+        assert!(ledger.is_file());
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("default protected scope must install the working-set boundary");
+        assert!(
+            boundary.hides(&archive),
+            "archive must be hidden by default"
+        );
+        assert!(boundary.hides(&ledger), "ledger must be hidden by default");
+        let ordinary = workspace.join("Cargo.toml");
+        std::fs::write(&ordinary, "[package]").expect("write");
+        assert!(!boundary.hides(&ordinary), "ordinary files stay admitted");
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let ledger_canonical = crate::sandbox::read_guard::canonicalize_for_check(&ledger);
+        assert!(
+            mask.contains(&ledger) || mask.contains(&ledger_canonical),
+            "default shell mask must include the ledger, got {mask:?}"
+        );
+    }
+
+    #[test]
+    fn shell_denied_read_paths_default_scope_extends_the_denylist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = EngineConfig {
+            workspace: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let scope = Engine::effective_protected_transcripts(&config, tmp.path(), "host-session");
+        let paths = Engine::shell_denied_read_paths(&config, Some(&scope));
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.ends_with(".codewhale/state/subagents.v1.json")),
+            "default scope must extend the shell mask with the ledger, got {paths:?}"
+        );
+        assert!(paths.len() > config.read_denylist.subtree_paths().len());
+    }
+
+    #[test]
+    fn engine_new_installs_the_working_set_discovery_boundary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let archive = state_root
+            .join(".codewhale/state/subagent-transcripts")
+            .join("abc123.jsonl");
+        std::fs::create_dir_all(archive.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&archive, "secret marker").expect("write");
+
+        let mut config = EngineConfig {
+            workspace: state_root.clone(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        // Through-constructor pin: the boundary must land via `Engine::new`
+        // itself, not only when the install helper is driven directly.
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("Engine::new must install the host projection boundary");
+        assert!(
+            boundary.hides(&archive),
+            "the constructor-installed boundary must hide the transcript archive"
+        );
+        let ordinary = state_root.join("Cargo.toml");
+        std::fs::write(&ordinary, "[package]").expect("write");
+        assert!(
+            !boundary.hides(&ordinary),
+            "the constructor-installed boundary must admit ordinary workspace files"
+        );
+    }
+}
+
+#[cfg(test)]
+mod protected_state_regression_tests {
+    use super::*;
+    use crate::dependencies::ExternalTool as _;
+    use crate::tools::shell::LowercaseBashTool;
+    use crate::tools::spec::ToolSpec;
+    use crate::worker_profile::ShellPolicy;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn init_git_repo(dir: &std::path::Path) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+    }
+
+    #[tokio::test]
+    async fn default_engine_readonly_shell_allows_ordinary_commands() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let ws = tempdir().expect("tempdir");
+        init_git_repo(ws.path());
+        fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"ro\"\n")
+            .expect("write Cargo.toml");
+        let config = EngineConfig {
+            workspace: ws.path().to_path_buf(),
+            ..Default::default()
+        };
+        assert!(!config.prefer_bwrap, "default Linux prefer_bwrap is false");
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        let mut ctx = engine.build_tool_context(AppMode::Agent, false);
+        ctx.set_shell_policy(ShellPolicy::ReadOnly);
+        assert!(ctx.protected_subagent_state.is_some());
+
+        for command in ["git status", "ls | head -1", "cat Cargo.toml"] {
+            let result = LowercaseBashTool
+                .execute(json!({"command": command}), &ctx)
+                .await
+                .expect("shell call returns a result");
+            assert!(
+                result.success,
+                "default Engine readonly scope must not refuse `{command}`: {}",
+                result.content
+            );
+        }
+        for command in [
+            "cat .codewhale/state/subagents.v1.json",
+            "cat .codewhale/state/subagent-transcripts/secret.jsonl",
+            "rg secret .codewhale/state/subagent-transcripts",
+        ] {
+            let result = LowercaseBashTool
+                .execute(json!({"command": command}), &ctx)
+                .await
+                .expect("shell call returns a result");
+            assert!(
+                !result.success,
+                "default Engine readonly scope must refuse `{command}`: {}",
+                result.content
+            );
+            assert!(
+                !result.content.contains("schema_version"),
+                "refusal leaked ledger content for `{command}`: {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_session_workspace_change_rebinds_protected_scope() {
+        let wa = tempdir().expect("workspace a");
+        let wb = tempdir().expect("workspace b");
+        let rel_a = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "a".repeat(64)
+        );
+        let rel_b = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "b".repeat(64)
+        );
+        let transcript_a = wa.path().join(&rel_a);
+        let transcript_b = wb.path().join(&rel_b);
+        fs::create_dir_all(transcript_a.parent().expect("parent a")).expect("mkdir a");
+        fs::write(&transcript_a, "SECRET_A").expect("write a");
+        fs::create_dir_all(transcript_b.parent().expect("parent b")).expect("mkdir b");
+        fs::write(&transcript_b, "SECRET_B").expect("write b");
+
+        let config = EngineConfig {
+            workspace: wa.path().to_path_buf(),
+            ..Default::default()
+        };
+        let (mut engine, _handle) = Engine::new(config, &Config::default());
+        let before = engine
+            .build_tool_context(AppMode::Agent, false)
+            .resolve_path(&rel_a);
+        assert!(
+            before.is_err(),
+            "initial workspace transcript must be refused"
+        );
+
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                wb.path().to_path_buf(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+
+        let ctx_b = engine.build_tool_context(AppMode::Agent, false);
+        assert_eq!(ctx_b.workspace, wb.path());
+        let err = ctx_b
+            .resolve_path(&rel_b)
+            .expect_err("new workspace transcript must be refused after sync");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+        assert!(
+            ctx_b
+                .protected_subagent_transcripts()
+                .expect("scope installed")
+                .protects(&transcript_b)
+        );
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("working set boundary reinstalled");
+        assert!(boundary.hides(&transcript_b));
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let archive_b = wb.path().join(".codewhale/state/subagent-transcripts");
+        let archive_b_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive_b);
+        assert!(
+            mask.contains(&archive_b) || mask.contains(&archive_b_canonical),
+            "shell mask must follow the synced workspace, got {mask:?}"
+        );
+    }
+
+    #[test]
+    fn host_projection_mismatched_root_falls_back_to_live_workspace_scope() {
+        let workspace = tempdir().expect("workspace");
+        let foreign = tempdir().expect("foreign");
+        let mut config = EngineConfig {
+            workspace: workspace.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    foreign.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        let scope = engine
+            .protected_subagent_state
+            .as_ref()
+            .expect("effective scope installed");
+        assert_eq!(
+            scope.state_root(),
+            workspace
+                .path()
+                .canonicalize()
+                .expect("canonical workspace"),
+            "mismatched host projection must not leave the live manager root unprotected"
+        );
+        let live_ledger = workspace.path().join(".codewhale/state/subagents.v1.json");
+        assert!(scope.protects(&live_ledger));
+        let foreign_ledger = foreign.path().join(".codewhale/state/subagents.v1.json");
+        assert!(
+            scope.protects(&foreign_ledger),
+            "a mismatched host projection root must stay protected via the fallback union"
+        );
+    }
+
+    #[test]
+    fn explicit_external_state_root_also_protects_the_live_workspace_state() {
+        let workspace = tempdir().expect("workspace");
+        let external = tempdir().expect("external");
+        let config = EngineConfig {
+            workspace: workspace.path().to_path_buf(),
+            subagent_state_root: Some(external.path().to_path_buf()),
+            ..Default::default()
+        };
+        let scope =
+            Engine::effective_protected_transcripts(&config, external.path(), "host-session");
+        assert!(
+            scope.protects(&workspace.path().join(".codewhale/state/subagents.v1.json")),
+            "the live workspace's own state tree must stay protected with an external root"
+        );
+        assert!(
+            scope.protects(&external.path().join(".codewhale/state/subagents.v1.json")),
+            "the configured external state tree must be protected"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_session_with_stale_host_projection_rebinds_to_new_workspace() {
+        let wa = tempdir().expect("workspace a");
+        let wb = tempdir().expect("workspace b");
+        let rel_b = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "b".repeat(64)
+        );
+        let transcript_b = wb.path().join(&rel_b);
+        fs::create_dir_all(transcript_b.parent().expect("parent b")).expect("mkdir b");
+        fs::write(&transcript_b, "SECRET_B").expect("write b");
+        let mut config = EngineConfig {
+            workspace: wa.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    wa.path().to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        let (mut engine, _handle) = Engine::new(config, &Config::default());
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                wb.path().to_path_buf(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+        let ctx_b = engine.build_tool_context(AppMode::Agent, false);
+        let err = ctx_b
+            .resolve_path(&rel_b)
+            .expect_err("new workspace transcript must be refused after stale projection sync");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+        let scope = ctx_b
+            .protected_subagent_transcripts()
+            .expect("scope installed");
+        assert!(scope.protects(&transcript_b));
+        assert_eq!(
+            scope.state_root(),
+            wb.path().canonicalize().expect("canonical workspace b")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_session_ancestor_workspace_rebind_keeps_old_protected_state_unreadable() {
+        let root = tempdir().expect("root");
+        let parent = root.path().canonicalize().expect("canonical parent");
+        let wa = parent.join("workspace-a");
+        let rel_a = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "a".repeat(64)
+        );
+        let transcript_a = wa.join(&rel_a);
+        fs::create_dir_all(transcript_a.parent().expect("parent a")).expect("mkdir a");
+        fs::write(&transcript_a, "SECRET_A").expect("write a");
+        fs::write(wa.join("ordinary.txt"), "ordinary").expect("write ordinary");
+
+        let config = EngineConfig {
+            workspace: wa.clone(),
+            ..Default::default()
+        };
+        let (mut engine, _handle) = Engine::new(config, &Config::default());
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                parent.clone(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+
+        let ctx_b = engine.build_tool_context(AppMode::Agent, false);
+        assert_eq!(ctx_b.workspace, parent);
+        let rel_from_parent = format!("workspace-a/{rel_a}");
+        let err = ctx_b
+            .resolve_path(&rel_from_parent)
+            .expect_err("old workspace transcript must stay refused from the ancestor workspace");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+        let scope = ctx_b
+            .protected_subagent_transcripts()
+            .expect("scope installed");
+        assert!(
+            scope.protects(&transcript_a),
+            "rebound scope must protect the previous workspace's state leaves"
+        );
+        assert!(
+            scope.state_directories().iter().any(|dir| {
+                crate::sandbox::read_guard::path_is_within_for_check(&transcript_a, dir)
+            }),
+            "previous workspace state directory must be carried into the new scope"
+        );
+        assert!(
+            crate::sandbox::read_guard::active()
+                .check(&transcript_a)
+                .is_err(),
+            "process read guard must include the carried-over protected state"
+        );
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("working set boundary reinstalled");
+        assert!(boundary.hides(&transcript_a));
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let archive_a = wa.join(".codewhale/state/subagent-transcripts");
+        let archive_a_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive_a);
+        assert!(
+            mask.contains(&archive_a) || mask.contains(&archive_a_canonical),
+            "shell mask must include the previous workspace archive, got {mask:?}"
+        );
+        assert!(
+            ctx_b.resolve_path("workspace-a/ordinary.txt").is_ok(),
+            "ordinary files under the ancestor workspace stay readable"
+        );
+
+        // A sibling workspace sync remains fine and keeps the old protection.
+        let sibling = parent.join("workspace-sibling");
+        fs::create_dir_all(&sibling).expect("mkdir sibling");
+        fs::write(sibling.join("sibling.txt"), "sibling").expect("write sibling");
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                sibling.clone(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+        let ctx_sibling = engine.build_tool_context(AppMode::Agent, false);
+        assert!(ctx_sibling.resolve_path("sibling.txt").is_ok());
+        let err = ctx_sibling
+            .resolve_path(transcript_a.to_string_lossy().as_ref())
+            .expect_err("old workspace transcript stays refused after a sibling sync");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_new_extends_read_guard_with_symlinked_state_canonical_target() {
+        let tmp = tempdir().expect("tempdir");
+        let ws = tmp.path().canonicalize().expect("canonical workspace");
+        let real_state = ws.join("leak/state");
+        let archive = real_state.join("subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::create_dir_all(ws.join(".codewhale")).expect("mkdir .codewhale");
+        let transcript = archive.join("aaa111.jsonl");
+        fs::write(&transcript, "SECRET").expect("write transcript");
+        std::os::unix::fs::symlink("../leak/state", ws.join(".codewhale/state"))
+            .expect("symlink state");
+        assert!(
+            !crate::utils::is_state_transcript_path(&transcript),
+            "fixture: canonical target escapes the static namespace check"
+        );
+        let config = EngineConfig {
+            workspace: ws,
+            ..Default::default()
+        };
+        let (_engine, _handle) = Engine::new(config, &Config::default());
+        assert!(
+            crate::sandbox::read_guard::active()
+                .check(&transcript)
+                .is_err(),
+            "Engine::new must install canonical targets of symlinked state dirs into the active read guard"
+        );
+    }
+}

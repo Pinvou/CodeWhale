@@ -59,7 +59,23 @@ struct ReadmePack {
 /// sorted entries, bounded README text, and sorted JSON object fields. It does
 /// not include timestamps, random ids, absolute temp paths, or live git state.
 pub fn generate_project_context_pack(workspace: &Path) -> Option<String> {
-    let pack = build_project_context_pack(workspace)?;
+    // Always-on static protected-state boundary: every pack consumer
+    // (system prompt, ephemeral overview, diagnostic report) inherits it, not
+    // only the `/init` command's explicitly filtered call.
+    generate_project_context_pack_filtered(workspace, |path| {
+        !crate::utils::is_state_transcript_path(path)
+    })
+}
+
+/// Filtered [`generate_project_context_pack`] for callers that must hide
+/// host-reserved entries from the walk. Returning `false` hides the entry and
+/// skips descending into it (directories included), so neither its path nor
+/// its contents can reach the pack.
+pub fn generate_project_context_pack_filtered<F>(workspace: &Path, filter: F) -> Option<String>
+where
+    F: Fn(&Path) -> bool + Send + Sync + 'static,
+{
+    let pack = build_project_context_pack_filtered(workspace, filter)?;
     let json = serde_json::to_string_pretty(&pack).ok()?;
     Some(format!(
         "## Project Context Pack\n\n<project_context_pack>\n{json}\n</project_context_pack>"
@@ -75,8 +91,20 @@ pub(crate) fn generate_bounded_project_overview(workspace: &Path) -> Option<Stri
 }
 
 fn build_project_context_pack(workspace: &Path) -> Option<ProjectContextPack> {
+    build_project_context_pack_filtered(workspace, |path| {
+        !crate::utils::is_state_transcript_path(path)
+    })
+}
+
+fn build_project_context_pack_filtered<F>(workspace: &Path, filter: F) -> Option<ProjectContextPack>
+where
+    F: Fn(&Path) -> bool,
+{
+    if !filter(workspace) {
+        return None;
+    }
     let mut entries = Vec::new();
-    collect_pack_entries(workspace, workspace, 0, &mut entries);
+    collect_pack_entries(workspace, workspace, 0, &mut entries, &filter);
     sort_pack_paths(&mut entries);
     entries.truncate(PACK_MAX_ENTRIES);
 
@@ -96,7 +124,7 @@ fn build_project_context_pack(workspace: &Path) -> Option<ProjectContextPack> {
         .collect::<Vec<_>>();
     sort_pack_paths(&mut key_source_files);
 
-    let readme = read_readme_excerpt(workspace, &entries);
+    let readme = read_readme_excerpt(workspace, &entries, &filter);
     let mut counts = BTreeMap::new();
     counts.insert("config_files".to_string(), config_files.len());
     counts.insert("directory_entries".to_string(), entries.len());
@@ -116,8 +144,11 @@ fn build_project_context_pack(workspace: &Path) -> Option<ProjectContextPack> {
     })
 }
 
-fn collect_pack_entries(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > PACK_MAX_DEPTH || out.len() >= PACK_MAX_ENTRIES {
+fn collect_pack_entries<F>(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>, filter: &F)
+where
+    F: Fn(&Path) -> bool,
+{
+    if depth > PACK_MAX_DEPTH || out.len() >= PACK_MAX_ENTRIES || !filter(dir) {
         return;
     }
 
@@ -140,6 +171,9 @@ fn collect_pack_entries(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Str
                 break;
             }
             let path = entry.path();
+            if !filter(&path) {
+                continue;
+            }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -238,7 +272,10 @@ fn pack_path_priority(path: &str) -> u8 {
     }
 }
 
-fn read_readme_excerpt(workspace: &Path, entries: &[String]) -> Option<ReadmePack> {
+fn read_readme_excerpt<F>(workspace: &Path, entries: &[String], filter: &F) -> Option<ReadmePack>
+where
+    F: Fn(&Path) -> bool,
+{
     let path = entries
         .iter()
         .find(|path| {
@@ -246,7 +283,11 @@ fn read_readme_excerpt(workspace: &Path, entries: &[String]) -> Option<ReadmePac
             lower == "readme.md" || lower == "readme.txt" || lower == "readme"
         })?
         .clone();
-    let raw = fs::read_to_string(workspace.join(&path)).ok()?;
+    let full_path = workspace.join(&path);
+    if !filter(&full_path) {
+        return None;
+    }
+    let raw = fs::read_to_string(full_path).ok()?;
     let excerpt = truncate_chars(raw.trim(), PACK_README_MAX_CHARS);
     if excerpt.is_empty() {
         None
@@ -405,6 +446,10 @@ mod tests {
         assert!(!pack.contains(".DS_Store"), "{pack}");
         assert!(!pack.contains("paper.pdf"), "{pack}");
         assert!(!pack.contains("trace.log"), "{pack}");
+        assert!(
+            !pack.contains(".codewhale"),
+            "the agent runtime directory must be structurally excluded from the model-visible context pack: {pack}"
+        );
     }
 
     #[test]
@@ -428,6 +473,43 @@ mod tests {
             pack.contains("\"zzz-important/\""),
             "breadth-first packing should keep later top-level directories visible:\n{pack}"
         );
+    }
+
+    #[test]
+    fn filtered_project_context_pack_hides_filtered_paths_and_preserves_ordinary_entries() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(tmp.path().join("README.md"), "Ordinary readme body").expect("write readme");
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"demo\"").expect("write");
+        fs::create_dir_all(tmp.path().join("src")).expect("mkdir src");
+        fs::write(tmp.path().join("src").join("main.rs"), "fn main() {}").expect("write main");
+        fs::write(tmp.path().join("secret.txt"), "filtered sibling").expect("write secret");
+        let protected_dir = tmp.path().join("protected");
+        fs::create_dir_all(protected_dir.join("nested")).expect("mkdir protected");
+        fs::write(protected_dir.join("nested").join("leak.rs"), "fn leak() {}")
+            .expect("write leak");
+
+        let unfiltered = generate_project_context_pack(tmp.path()).expect("unfiltered pack");
+        assert!(unfiltered.contains("protected/"), "{unfiltered}");
+        assert!(
+            unfiltered.contains("protected/nested/leak.rs"),
+            "{unfiltered}"
+        );
+        assert!(unfiltered.contains("secret.txt"), "{unfiltered}");
+
+        let filtered_dir = protected_dir.clone();
+        let filtered_file = tmp.path().join("secret.txt");
+        let pack = generate_project_context_pack_filtered(tmp.path(), move |path: &Path| {
+            path != filtered_dir.as_path() && path != filtered_file.as_path()
+        })
+        .expect("filtered pack");
+
+        assert!(pack.contains("\"README.md\""), "{pack}");
+        assert!(pack.contains("Ordinary readme body"), "{pack}");
+        assert!(pack.contains("\"Cargo.toml\""), "{pack}");
+        assert!(pack.contains("\"src/main.rs\""), "{pack}");
+        assert!(!pack.contains("protected"), "{pack}");
+        assert!(!pack.contains("leak.rs"), "{pack}");
+        assert!(!pack.contains("secret.txt"), "{pack}");
     }
 
     #[test]

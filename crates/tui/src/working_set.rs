@@ -58,6 +58,9 @@ impl SearchContext<'_> {
     }
 
     fn remember(&mut self, path: PathBuf) -> bool {
+        if crate::utils::is_state_transcript_path(&path) {
+            return false;
+        }
         self.seen.insert(path)
     }
 
@@ -513,7 +516,10 @@ impl Workspace {
             }
             visited = visited.saturating_add(1);
             let path = entry.path();
-            if path == dir || path_is_excluded_from_discovery(&self.root, path) {
+            if path == dir
+                || path_is_excluded_from_discovery(&self.root, path)
+                || crate::utils::is_state_transcript_path(path)
+            {
                 continue;
             }
             let Some(file_type) = entry.file_type() else {
@@ -842,7 +848,8 @@ fn local_reference_paths_with_cancel(
     let _ = builder.add_custom_ignore_filename(".deepseekignore");
     let root_for_filter = root.to_path_buf();
     builder.filter_entry(move |entry| {
-        !should_skip_unignored_discovery_entry(&root_for_filter, entry.path())
+        !crate::utils::is_state_transcript_path(entry.path())
+            && !should_skip_unignored_discovery_entry(&root_for_filter, entry.path())
     });
 
     for entry in builder.build().flatten() {
@@ -850,7 +857,7 @@ fn local_reference_paths_with_cancel(
             break;
         }
         let path = entry.path();
-        if path == root {
+        if path == root || crate::utils::is_state_transcript_path(path) {
             continue;
         }
         if entry
@@ -995,6 +1002,29 @@ impl WorkingSetEntry {
     }
 }
 
+/// Optional discovery boundary for working-set entries: `false` hides the
+/// path from recording, the system-prompt block, and cache-maximal contents.
+#[derive(Clone)]
+pub struct WorkingSetDiscoveryBoundary(std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl WorkingSetDiscoveryBoundary {
+    pub(crate) fn new(filter: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(filter))
+    }
+
+    /// Whether `path` is hidden by this boundary (the wrapped filter returns
+    /// "keep", so hidden is its negation).
+    pub(crate) fn hides(&self, path: &Path) -> bool {
+        !(self.0)(path)
+    }
+}
+
+impl std::fmt::Debug for WorkingSetDiscoveryBoundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkingSetDiscoveryBoundary(<discovery filter>)")
+    }
+}
+
 /// Repo-aware working-set state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkingSet {
@@ -1004,6 +1034,16 @@ pub struct WorkingSet {
     pub turn: u64,
     /// Path entries keyed by workspace-relative path.
     pub entries: HashMap<String, WorkingSetEntry>,
+    /// Discovery boundary installed by the engine from the effective protected
+    /// sub-agent state scope (default-on; the host projection may supply its
+    /// own scope). `None` only for direct/test-constructed working sets.
+    ///
+    /// Security boundary: this field is skipped by serde, so a future
+    /// deserialization path starts with `None` and must reinstall the boundary
+    /// after restore; render-time static filtering still hides fixed protected
+    /// state paths, but any host-supplied scope must be reattached.
+    #[serde(skip, default)]
+    pub discovery_filter: Option<WorkingSetDiscoveryBoundary>,
 }
 
 impl WorkingSet {
@@ -1077,13 +1117,21 @@ impl WorkingSet {
             .sorted_for_prompt()
             .into_iter()
             .filter_map(|entry| {
-                let metadata = fs::metadata(workspace.join(&entry.path)).ok()?;
+                let absolute = workspace.join(&entry.path);
+                // Discovery boundary: a protected transcript path must not be
+                // listed into the prompt (and, in cache-maximal mode, must
+                // never be materialized as resident content) even when the
+                // text that seeded the entry came from a by-design receipt.
+                if is_hidden_working_set_path(&absolute, self.discovery_filter.as_ref()) {
+                    return None;
+                }
+                let metadata = fs::metadata(absolute).ok()?;
                 Some((entry, metadata.is_dir()))
             })
             .take(self.config.max_prompt_entries)
             .collect();
 
-        let repo_summary = summarize_repo_root(workspace);
+        let repo_summary = summarize_repo_root(workspace, self.discovery_filter.as_ref());
 
         if repo_summary.is_none() && prompt_entries.is_empty() {
             return None;
@@ -1163,6 +1211,19 @@ impl WorkingSet {
             }
 
             let abs = workspace.join(&entry.path);
+            // Entries arrive here already filtered by the discovery boundary
+            // in `summary_block`; keep the static protected-state fallback
+            // here too so a deserialized/boundary-less WorkingSet cannot
+            // materialize the raw ledger or archive into the prompt.
+            if is_hidden_working_set_path(&abs, self.discovery_filter.as_ref()) {
+                continue;
+            }
+            // The sandbox read guard independently denies built-in sensitive
+            // files and subtrees (`.env`, `~/.aws/...`) at materialization,
+            // exactly as it does for tool reads.
+            if crate::sandbox::read_guard::active().check(&abs).is_err() {
+                continue;
+            }
             let body = match std::fs::read_to_string(&abs) {
                 Ok(text) => text,
                 Err(_) => {
@@ -1231,6 +1292,9 @@ impl WorkingSet {
             else {
                 continue;
             };
+            if is_hidden_working_set_path(&workspace.join(&rel), self.discovery_filter.as_ref()) {
+                continue;
+            }
             self.record_path(rel, exists, is_dir, source);
         }
 
@@ -1532,9 +1596,12 @@ fn path_regex() -> &'static Regex {
     })
 }
 
-fn summarize_repo_root(workspace: &Path) -> Option<String> {
-    let key_files = detect_key_files(workspace);
-    let top_dirs = list_top_level_dirs(workspace, 8);
+fn summarize_repo_root(
+    workspace: &Path,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> Option<String> {
+    let key_files = detect_key_files(workspace, discovery_filter);
+    let top_dirs = list_top_level_dirs(workspace, 8, discovery_filter);
 
     if key_files.is_empty() && top_dirs.is_empty() {
         return None;
@@ -1550,7 +1617,10 @@ fn summarize_repo_root(workspace: &Path) -> Option<String> {
     Some(parts.join("\n"))
 }
 
-fn detect_key_files(workspace: &Path) -> Vec<String> {
+fn detect_key_files(
+    workspace: &Path,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> Vec<String> {
     const CANDIDATES: &[&str] = &[
         "Cargo.toml",
         "README.md",
@@ -1566,6 +1636,9 @@ fn detect_key_files(workspace: &Path) -> Vec<String> {
         .iter()
         .filter_map(|name| {
             let path = workspace.join(name);
+            if is_hidden_working_set_path(&path, discovery_filter) {
+                return None;
+            }
             if path.exists() {
                 Some((*name).to_string())
             } else {
@@ -1575,7 +1648,19 @@ fn detect_key_files(workspace: &Path) -> Vec<String> {
         .collect()
 }
 
-fn list_top_level_dirs(workspace: &Path, limit: usize) -> Vec<String> {
+fn is_hidden_working_set_path(
+    path: &Path,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> bool {
+    discovery_filter.is_some_and(|filter| filter.hides(path))
+        || crate::utils::is_state_transcript_path(path)
+}
+
+fn list_top_level_dirs(
+    workspace: &Path,
+    limit: usize,
+    discovery_filter: Option<&WorkingSetDiscoveryBoundary>,
+) -> Vec<String> {
     let mut dirs = Vec::new();
     let entries = match fs::read_dir(workspace) {
         Ok(entries) => entries,
@@ -1589,6 +1674,9 @@ fn list_top_level_dirs(workspace: &Path, limit: usize) -> Vec<String> {
         };
 
         if name.starts_with('.') || IGNORED_ROOT_DIRS.contains(&name) {
+            continue;
+        }
+        if is_hidden_working_set_path(&entry.path(), discovery_filter) {
             continue;
         }
 
@@ -1674,6 +1762,122 @@ mod tests {
         ws.observe_tool_call("read_file", &input, None, tmp.path());
 
         assert!(ws.entries.contains_key("Cargo.toml"));
+    }
+
+    #[test]
+    fn discovery_boundary_hides_paths_from_recording_and_prompt() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        let archive_file = state.join("abc123.jsonl");
+        fs::write(&archive_file, "secret marker").expect("write");
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"").expect("write");
+
+        let boundary = WorkingSetDiscoveryBoundary::new(|path: &Path| {
+            !crate::utils::is_state_transcript_path(path)
+        });
+
+        // Ingestion: a receipt-echoed transcript path is not recorded.
+        let probe = tmp
+            .path()
+            .join(".codewhale/state/subagent-transcripts/abc123.jsonl");
+        assert!(
+            crate::utils::is_state_transcript_path(&probe),
+            "predicate must recognize the fixture path"
+        );
+        assert!(
+            boundary.hides(&probe),
+            "boundary must hide the fixture path"
+        );
+        let mut ws = WorkingSet {
+            discovery_filter: Some(boundary),
+            ..Default::default()
+        };
+        ws.observe_tool_call(
+            "read_file",
+            &serde_json::json!({ "path": ".codewhale/state/subagent-transcripts/abc123.jsonl" }),
+            None,
+            tmp.path(),
+        );
+        assert!(
+            !ws.entries
+                .keys()
+                .any(|key| key.contains("subagent-transcripts")),
+            "hidden paths must not be recorded: {:?}",
+            ws.entries.keys().collect::<Vec<_>>()
+        );
+
+        // Rendering stays honest even for an entry that predates the filter
+        // (e.g. recorded by a projection-less process before the boundary was
+        // installed, or deserialized from a resumed session): the path list
+        // and cache-maximal contents must still hide it.
+        ws.record_path(
+            ".codewhale/state/subagent-transcripts/abc123.jsonl".to_string(),
+            true,
+            false,
+            WorkingSetSource::ToolOutput,
+        );
+        ws.observe_tool_call(
+            "read_file",
+            &serde_json::json!({ "path": "Cargo.toml" }),
+            None,
+            tmp.path(),
+        );
+        let block = ws
+            .summary_block(tmp.path())
+            .expect("ordinary entries still render");
+        assert!(block.contains("Cargo.toml"));
+        assert!(
+            !block.contains("subagent-transcripts"),
+            "hidden path must not reach the prompt: {block}"
+        );
+        assert!(!block.contains("secret marker"));
+    }
+
+    #[test]
+    fn cache_maximal_contents_respect_the_boundary_and_the_read_guard() {
+        // The exact intersection the P1 receipt claims: cache-maximal
+        // materialization must honor BOTH gates - the discovery boundary for
+        // protected transcripts and the sandbox read guard for built-in
+        // sensitive files. `cache_maximal` is enabled here (the headline pin
+        // leaves it off, which made its materialize leg vacuous).
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"").expect("write");
+        fs::write(tmp.path().join(".env"), "SECRET_KEY=1").expect("write");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "secret marker").expect("write");
+
+        let boundary = WorkingSetDiscoveryBoundary::new(|path: &Path| {
+            !crate::utils::is_state_transcript_path(path)
+        });
+        let mut ws = WorkingSet {
+            discovery_filter: Some(boundary),
+            ..Default::default()
+        };
+        ws.config.cache_maximal = true;
+        for path in [
+            "Cargo.toml",
+            ".env",
+            ".codewhale/state/subagent-transcripts/abc123.jsonl",
+        ] {
+            ws.record_path(path.to_string(), true, false, WorkingSetSource::ToolOutput);
+        }
+        let block = ws
+            .summary_block(tmp.path())
+            .expect("ordinary entries still render");
+        assert!(
+            block.contains("[package]"),
+            "ordinary contents must materialize: {block}"
+        );
+        assert!(
+            !block.contains("SECRET_KEY"),
+            "the sandbox read guard must deny .env materialization: {block}"
+        );
+        assert!(
+            !block.contains("secret marker"),
+            "the discovery boundary must deny transcript materialization: {block}"
+        );
     }
 
     #[test]
@@ -2519,5 +2723,44 @@ mod tests {
         );
         // 2. Results stay within the requested cap.
         assert!(entries.len() <= 64);
+    }
+
+    #[test]
+    fn repo_summary_hides_static_protected_state_names() {
+        let root = TempDir::new().expect("tempdir");
+        let state = root.path().join(".codewhale/state");
+        fs::create_dir_all(state.join("subagent-transcripts")).expect("mkdir archive");
+        fs::create_dir_all(state.join("src")).expect("mkdir src");
+        fs::write(state.join("subagents.v1.json"), "{}").expect("write ledger");
+        fs::write(state.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("write cargo");
+
+        let ws = WorkingSet::default();
+        let block = ws.summary_block(&state).expect("summary block");
+        assert!(block.contains("Cargo.toml"), "{block}");
+        assert!(block.contains("src"), "{block}");
+        assert!(
+            !block.contains("subagent-transcripts"),
+            "protected archive directory must not be rendered: {block}"
+        );
+        assert!(
+            !block.contains("subagents.v1.json"),
+            "protected ledger must not be rendered: {block}"
+        );
+    }
+    #[test]
+    fn boundaryless_working_set_still_hides_static_protected_state_in_prompt_and_cache() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "STATIC_SECRET").expect("write transcript");
+        let mut ws = WorkingSet::default();
+        ws.config.cache_maximal = true;
+        ws.record_path(
+            ".codewhale/state/subagent-transcripts/abc123.jsonl".to_string(),
+            true,
+            false,
+            WorkingSetSource::ToolOutput,
+        );
+        assert!(ws.summary_block(tmp.path()).is_none());
     }
 }

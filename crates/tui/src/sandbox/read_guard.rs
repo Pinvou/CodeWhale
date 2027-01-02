@@ -276,6 +276,58 @@ impl ReadDenylist {
         }
     }
 
+    /// Deny subtrees for the host's protected sub-agent state paths. Unlike
+    /// `build`, the rule paths are matched literally and never symlink-resolved:
+    /// a workspace-controlled leaf symlink (e.g. `subagent-transcripts -> /`)
+    /// must protect only the alias path, not turn its target into a global
+    /// deny rule.
+    #[must_use]
+    pub(crate) fn build_literal_subtrees(extra: &[PathBuf]) -> Self {
+        let mut subtrees = Vec::new();
+        for raw in extra {
+            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            subtrees.push(DenyRule::Subtree {
+                path,
+                resolved: None,
+                label: "protected sub-agent state",
+                exemptible: false,
+            });
+        }
+        Self {
+            subtrees,
+            deny_env_files: false,
+        }
+    }
+
+    /// Append literal subtree rules for protected sub-agent state paths,
+    /// skipping empty entries and paths already covered by an existing
+    /// subtree rule. Literal rules are never symlink-resolved so an alias
+    /// leaf protects only itself, not an arbitrary target.
+    pub fn extend_with_literal_subtrees(&mut self, paths: &[PathBuf]) {
+        for raw in paths {
+            if raw.as_os_str().is_empty() {
+                continue;
+            }
+            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+            if path.as_os_str().is_empty()
+                || self.subtrees.iter().any(|rule| {
+                    matches!(rule, DenyRule::Subtree { path: existing, .. } if existing == &path)
+                })
+            {
+                continue;
+            }
+            self.subtrees.push(DenyRule::Subtree {
+                path,
+                resolved: None,
+                label: "protected sub-agent state",
+                exemptible: false,
+            });
+        }
+    }
+
     /// True when nothing is denied — i.e. the posture really does grant read of
     /// every file on disk.
     #[must_use]
@@ -318,19 +370,35 @@ impl ReadDenylist {
             return Ok(());
         }
 
-        let literal = absolutize(requested);
         let resolved = canonicalize_best_effort(requested);
-        let via_symlink = resolved != literal;
+        self.check_with_resolved(requested, &resolved)
+    }
+
+    /// Check a path whose canonical target was already resolved by
+    /// [`canonicalize_for_check`]. Discovery gates consult more than one
+    /// deny-list per entry; sharing one resolution avoids repeating the
+    /// realpath syscalls for the same path while keeping symlink checks exact.
+    pub(crate) fn check_with_resolved(
+        &self,
+        requested: &Path,
+        resolved: &Path,
+    ) -> Result<(), ReadDenial> {
+        if self.is_empty() {
+            return Ok(());
+        }
+
+        let literal = absolutize(requested);
+        let via_symlink = resolved != literal.as_path();
 
         let mut default_denial = None;
-        for candidate in [&literal, &resolved] {
+        for candidate in [literal.as_path(), resolved] {
             if default_denial.is_none() && self.deny_env_files && is_env_file(candidate) {
                 default_denial = Some(ReadDenial {
                     requested: requested.to_path_buf(),
                     rule: DenyRule::FileName {
                         label: "environment files (`.env`, `.env.<name>`)",
                     },
-                    via_symlink: via_symlink && candidate == &resolved,
+                    via_symlink: via_symlink && candidate == resolved,
                 });
             }
             for rule in &self.subtrees {
@@ -350,7 +418,7 @@ impl ReadDenylist {
                     let denial = ReadDenial {
                         requested: requested.to_path_buf(),
                         rule: rule.clone(),
-                        via_symlink: via_symlink && candidate == &resolved,
+                        via_symlink: via_symlink && candidate == resolved,
                     };
                     // A configured match controls the guidance even when a
                     // built-in rule also covers one spelling of the path.
@@ -384,6 +452,47 @@ static FALLBACK: OnceLock<Arc<ReadDenylist>> = OnceLock::new();
 pub fn set_active(list: ReadDenylist) {
     if let Ok(mut slot) = ACTIVE.write() {
         *slot = Some(Arc::new(list));
+    }
+}
+
+/// Install the configured deny-list while preserving previously registered
+/// protected subtree rules, then extend with `protected_paths`. Unlike
+/// `set_active`, this never shrinks the active deny-list in a multi-engine
+/// host where one engine's construction/sync must not drop another engine's
+/// extended protected scope. Deny rules only grow, which is conservative.
+pub(crate) fn set_active_merged(list: ReadDenylist, protected_paths: &[PathBuf]) {
+    let mut merged = list;
+    let previous = active();
+    let previous_paths = previous.subtree_paths();
+    if !previous_paths.is_empty() {
+        merged.extend_with_literal_subtrees(&previous_paths);
+    }
+    if !protected_paths.is_empty() {
+        merged.extend_with_literal_subtrees(protected_paths);
+    }
+    set_active(merged);
+}
+
+/// Extend the process-wide active deny-list with literal subtree rules for
+/// protected sub-agent state paths (canonical spellings of symlinked state
+/// dirs, custom external state roots, carried-over rebind scopes). In-process
+/// consumers such as `@`-mention expansion consult this list in addition to
+/// the static namespace classifier.
+pub(crate) fn extend_active_subtrees(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let current = match ACTIVE.read() {
+        Ok(slot) => slot.as_ref().map(Arc::clone),
+        Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+    };
+    let base = current.unwrap_or_else(active);
+    let mut extended = (*base).clone();
+    extended.extend_with_literal_subtrees(paths);
+    let extended = Arc::new(extended);
+    match ACTIVE.write() {
+        Ok(mut slot) => *slot = Some(extended),
+        Err(poisoned) => *poisoned.into_inner() = Some(extended),
     }
 }
 
@@ -598,7 +707,7 @@ fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
 // ---------------------------------------------------------------------------
 
 /// Expand a leading `~` to the user's home directory.
-fn expand_home_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn expand_home_prefix(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };
@@ -671,6 +780,17 @@ fn absolutize_raw(path: &Path) -> PathBuf {
     }
 }
 
+/// Lexically normalize a path for callers that need the literal spelling
+/// (folding `.`/`..` without touching the disk) for their own path checks.
+pub(crate) fn normalize_lexically_for_check(path: &Path) -> PathBuf {
+    normalize_lexically(path)
+}
+
+/// Resolve a path once for sharing across multiple deny-list checks.
+pub(crate) fn canonicalize_for_check(path: &Path) -> PathBuf {
+    canonicalize_best_effort(path)
+}
+
 /// Resolve symlinks as far as the filesystem allows.
 ///
 /// `canonicalize` fails on a path that does not exist, which is exactly the
@@ -724,6 +844,45 @@ fn fold_component(component: &std::ffi::OsStr) -> OsString {
         Some(text) => OsString::from(fold_case_str(text)),
         None => component.to_os_string(),
     }
+}
+
+/// Case-fold a path fragment using the same platform rule as path matching.
+pub(crate) fn fold_case_for_check(text: &str) -> String {
+    fold_case_str(text)
+}
+
+/// Same component-wise, platform-case-folded containment rule as the
+/// deny-list, exposed for callers that mirror the protection boundary.
+pub(crate) fn path_is_within_for_check(candidate: &Path, root: &Path) -> bool {
+    path_is_within(candidate, root)
+}
+
+/// Strip `root` from `child` component-wise under the same case folding as
+/// [`path_is_within`], returning the raw trailing components (original case,
+/// including non-UTF8 ones) or `None` when `child` is not within `root`.
+pub(crate) fn path_strip_prefix_folded(child: &Path, root: &Path) -> Option<Vec<OsString>> {
+    let root_components: Vec<OsString> = root
+        .components()
+        .map(|component| fold_component(component.as_os_str()))
+        .collect();
+    let child_raw: Vec<&std::ffi::OsStr> = child
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    if root_components.len() > child_raw.len() {
+        return None;
+    }
+    for (root_component, child_component) in root_components.iter().zip(child_raw.iter().copied()) {
+        if root_component != &fold_component(child_component) {
+            return None;
+        }
+    }
+    Some(
+        child_raw[root_components.len()..]
+            .iter()
+            .map(|component| component.to_os_string())
+            .collect(),
+    )
 }
 
 /// True when `candidate` is `root` itself or lives beneath it.
@@ -1280,6 +1439,44 @@ mod tests {
         assert!(
             list.check(Path::new("/private/etc/hosts")).is_ok(),
             "/etc/hosts is not a credential store"
+        );
+    }
+
+    #[test]
+    fn extend_with_literal_subtrees_skips_empty_and_duplicates() {
+        let mut list = ReadDenylist::empty();
+        let protected = PathBuf::from("/tmp/does-not-exist/protected-state");
+        let child = protected.join("archive");
+        list.extend_with_literal_subtrees(&[
+            PathBuf::new(),
+            protected.clone(),
+            protected.clone(),
+            child.clone(),
+        ]);
+        assert_eq!(list.subtree_paths(), vec![protected.clone(), child]);
+        let denial = list
+            .check(&protected.join("ledger.json"))
+            .expect_err("protected subtree must deny");
+        assert_eq!(denial.rule.describe(), "protected sub-agent state");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extend_with_literal_subtrees_does_not_escalate_leaf_symlink_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&state).expect("mkdir state");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let leaf = state.join("subagent-transcripts");
+        std::os::unix::fs::symlink(&data, &leaf).expect("symlink leaf");
+        let mut list = ReadDenylist::empty();
+        list.extend_with_literal_subtrees(std::slice::from_ref(&leaf));
+        list.check(&leaf.join("alias.jsonl"))
+            .expect_err("literal alias path must be denied");
+        assert!(
+            list.check(&data.join("ordinary.txt")).is_ok(),
+            "leaf symlink target must not become a deny rule"
         );
     }
 

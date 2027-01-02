@@ -564,6 +564,14 @@ impl SandboxManager {
         self.bwrap_extensions = extensions;
     }
 
+    /// Extend the opt-in read deny-list (S1, #5568) with additional paths,
+    /// preserving any previously installed masks.
+    pub fn extend_denied_read_subpaths(&mut self, paths: Vec<PathBuf>) {
+        let mut merged = self.denied_read_subpaths.clone();
+        merged.extend(paths);
+        self.set_denied_read_subpaths(merged);
+    }
+
     /// Set the opt-in read deny-list (S1, #5568). A leading `~` in a path
     /// expands to the user's home directory here, and each existing path is
     /// ALSO recorded in canonicalized form when that differs: macOS Seatbelt
@@ -649,10 +657,20 @@ impl SandboxManager {
     /// Check the prepared launch, since a policy can fall back to an unwrapped
     /// process and bubblewrap can skip a directory that does not yet exist.
     pub(crate) fn protects_read_directories(&self, env: &ExecEnv, directories: &[PathBuf]) -> bool {
-        if directories.is_empty()
-            || !directories
+        let canonical =
+            |path: &std::path::Path| crate::sandbox::read_guard::canonicalize_for_check(path);
+        let denied_matches = |path: &std::path::Path| {
+            let resolved = canonical(path);
+            self.denied_read_subpaths
                 .iter()
-                .all(|path| self.denied_read_subpaths.contains(path))
+                .any(|denied| denied == path || canonical(denied) == resolved)
+        };
+        if directories.is_empty()
+            // Non-UTF-8 paths cannot be expressed losslessly in the OS
+            // wrapper's string command line; never claim the wrapper masks
+            // them so the shell's parsed operand gate still applies.
+            || directories.iter().any(|path| path.to_str().is_none())
+            || !directories.iter().all(|path| denied_matches(path))
         {
             return false;
         }
@@ -661,10 +679,33 @@ impl SandboxManager {
             SandboxType::MacosSeatbelt => true,
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             SandboxType::LinuxBubblewrap => directories.iter().all(|path| {
-                env.command
-                    .windows(2)
-                    .take_while(|args| args[0] != "--")
-                    .any(|args| args[0] == "--tmpfs" && std::path::Path::new(&args[1]) == path)
+                let resolved = canonical(path);
+                let Ok(metadata) = std::fs::metadata(&resolved) else {
+                    // Bubblewrap emits no mask for a path that does not exist
+                    // yet, so this launch has not actually protected it; leave
+                    // the predicate false so the caller's operand gate still
+                    // applies and a path materialized before spawn stays
+                    // enforced.
+                    return false;
+                };
+                if metadata.is_dir() {
+                    env.command
+                        .windows(2)
+                        .take_while(|args| args[0] != "--")
+                        .any(|args| {
+                            args[0] == "--tmpfs"
+                                && canonical(std::path::Path::new(&args[1])) == resolved
+                        })
+                } else {
+                    env.command
+                        .windows(3)
+                        .take_while(|args| args[0] != "--")
+                        .any(|args| {
+                            args[0] == "--ro-bind"
+                                && args[1] == "/dev/null"
+                                && canonical(std::path::Path::new(&args[2])) == resolved
+                        })
+                }
             }),
             _ => false,
         }
@@ -1432,5 +1473,36 @@ mod tests {
             let env = manager.prepare(&spec);
             assert_eq!(env.policy, *policy);
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn protects_read_directories_accepts_bwrap_file_and_dir_masks_canonically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join(".codewhale/state/subagent-transcripts");
+        let ledger = dir.path().join(".codewhale/state/subagents.v1.json");
+        let absent = dir.path().join(".deepseek/state/subagents.v1.json");
+        std::fs::create_dir_all(&archive).expect("mkdir archive");
+        std::fs::write(&ledger, "{}").expect("write ledger");
+
+        let mut manager = SandboxManager::with_bwrap_preference(true);
+        manager.forced_sandbox = Some(SandboxType::LinuxBubblewrap);
+        manager.set_denied_read_subpaths(vec![archive.clone(), ledger.clone(), absent.clone()]);
+        let spec = CommandSpec::shell(
+            "true",
+            dir.path().to_path_buf(),
+            std::time::Duration::from_secs(5),
+        )
+        .with_policy(SandboxPolicy::ReadOnly);
+        let env = manager.prepare(&spec);
+        assert_eq!(env.sandbox_type, SandboxType::LinuxBubblewrap);
+        assert!(
+            manager.protects_read_directories(&env, &[archive.clone(), ledger.clone()]),
+            "directory tmpfs + file /dev/null masks must both satisfy the predicate"
+        );
+        assert!(
+            !manager.protects_read_directories(&env, &[archive, ledger, absent]),
+            "bwrap emits no mask for an absent path, so the wrapper must not be treated as protecting it"
+        );
     }
 }

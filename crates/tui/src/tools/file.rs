@@ -3056,6 +3056,7 @@ impl ToolSpec for ListDirTool {
             context.cancel_token.clone(),
             LIST_DIR_TIMEOUT,
             context.host_path_policy.clone(),
+            context.protected_subagent_transcripts(),
         )
         .await?;
 
@@ -3068,6 +3069,7 @@ async fn list_dir_entries_async(
     cancel_token: Option<CancellationToken>,
     timeout: Duration,
     host_path_policy: Option<HostPathPolicy>,
+    protected_transcripts: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 ) -> Result<Value, ToolError> {
     let worker_cancel_token = cancel_token.clone();
     run_blocking_list_dir(timeout, cancel_token, move || {
@@ -3075,6 +3077,7 @@ async fn list_dir_entries_async(
             &dir_path,
             worker_cancel_token.as_ref(),
             host_path_policy.as_ref(),
+            protected_transcripts.as_deref(),
         )
     })
     .await
@@ -3117,6 +3120,7 @@ fn list_dir_entries(
     dir_path: &Path,
     cancel_token: Option<&CancellationToken>,
     host_path_policy: Option<&HostPathPolicy>,
+    protected_transcripts: Option<&crate::tools::subagent::ProtectedTranscripts>,
 ) -> Result<Value, ToolError> {
     check_list_dir_cancelled(cancel_token)?;
 
@@ -3133,7 +3137,7 @@ fn list_dir_entries(
         check_list_dir_cancelled(cancel_token)?;
 
         let entry = entry.map_err(|e| ToolError::execution_failed(e.to_string()))?;
-        if !can_discover_path(&entry.path(), host_path_policy) {
+        if !can_discover_path(&entry.path(), host_path_policy, protected_transcripts) {
             continue;
         }
         total_entries += 1;

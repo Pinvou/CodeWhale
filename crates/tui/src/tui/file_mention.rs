@@ -267,6 +267,10 @@ fn mention_menu_entries(app: &mut App, partial: &str, limit: usize) -> (Vec<Stri
         }
     };
 
+    let entries: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| !mention_completion_entry_is_blocked(entry, &workspace, cwd.as_deref()))
+        .collect();
     let entries = with_git_mention_entries(entries, partial, limit);
 
     app.composer.mention_completion_cache = Some(MentionCompletionCache {
@@ -1368,12 +1372,38 @@ fn trim_unquoted_mention(raw: &str) -> &str {
     trimmed
 }
 
+fn mention_path_is_blocked(path: &Path) -> bool {
+    crate::utils::is_state_transcript_path(path)
+        || crate::sandbox::read_guard::active().check(path).is_err()
+}
+
+/// Completion entries arrive as display strings; resolve them back to a path
+/// and apply the same protection gate as rendered mentions so symlinked state
+/// directories and external state roots do not surface in `@` completion.
+fn mention_completion_entry_is_blocked(entry: &str, workspace: &Path, cwd: Option<&Path>) -> bool {
+    let trimmed = entry.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return mention_path_is_blocked(path);
+    }
+    if mention_path_is_blocked(&workspace.join(path)) {
+        return true;
+    }
+    cwd.is_some_and(|cwd| cwd != workspace && mention_path_is_blocked(&cwd.join(path)))
+}
+
 fn render_file_mention_context(
     raw: &str,
     path: &Path,
     display_path: &str,
     range: Option<FileRange>,
 ) -> String {
+    if mention_path_is_blocked(path) {
+        return format!("<protected-file mention=\"@{raw}\" path=\"{display_path}\" />");
+    }
     if !path.exists() {
         return format!("<missing-file mention=\"@{raw}\" path=\"{display_path}\" />");
     }
@@ -1425,6 +1455,7 @@ fn render_directory_mention_context(raw: &str, path: &Path, display_path: &str) 
 
     let mut names = entries
         .filter_map(|entry| entry.ok())
+        .filter(|entry| !mention_path_is_blocked(&entry.path()))
         .map(|entry| {
             let marker = entry
                 .file_type()
@@ -1453,6 +1484,12 @@ fn read_file_content(
     path: &Path,
     range: Option<FileRange>,
 ) -> std::io::Result<(String, bool, bool)> {
+    if mention_path_is_blocked(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "protected sub-agent state is not readable from a file mention",
+        ));
+    }
     let (text, truncated) = read_text_prefix(path)?;
     let Some(FileRange { start, end }) = range else {
         return Ok((text, truncated, false));
@@ -1999,6 +2036,125 @@ mod tests {
             read_file_content(&path, Some(FileRange { start: 9, end: 12 })).expect("beyond range");
         assert!(beyond_eof);
         assert!(text.is_empty());
+    }
+
+    #[test]
+    fn protected_state_mentions_are_refused_and_hidden_from_directory_listing() {
+        let tmp = TempDir::new().expect("tempdir");
+        let archive = tmp.path().join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir");
+        let transcript = archive.join("aaa111.jsonl");
+        std::fs::write(&transcript, "MENTION_TRANSCRIPT_SECRET").expect("write");
+        let ledger = tmp.path().join(".codewhale/state/subagents.v1.json");
+        std::fs::write(&ledger, "MENTION_LEDGER_SECRET").expect("write");
+
+        for (path, display) in [
+            (transcript.as_path(), "transcript"),
+            (ledger.as_path(), "ledger"),
+        ] {
+            let rendered = render_file_mention_context(display, path, display, None);
+            assert!(rendered.contains("<protected-file"), "{rendered}");
+            assert!(!rendered.contains("MENTION_"), "{rendered}");
+        }
+        let state = tmp.path().join(".codewhale/state");
+        let listing = render_directory_mention_context("state", &state, "state");
+        assert!(!listing.contains("subagent-transcripts"), "{listing}");
+        assert!(!listing.contains("subagents.v1.json"), "{listing}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_state_dir_canonical_target_is_blocked_for_mentions_and_completions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = tmp.path().canonicalize().expect("canonical workspace");
+        let real_state = ws.join("leak/state");
+        let archive = real_state.join("subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir archive");
+        std::fs::create_dir_all(ws.join(".codewhale")).expect("mkdir .codewhale");
+        let transcript = archive.join("aaa111.jsonl");
+        std::fs::write(&transcript, "SYMLINK_MENTION_SECRET").expect("write transcript");
+        std::os::unix::fs::symlink("../leak/state", ws.join(".codewhale/state"))
+            .expect("symlink state");
+        let scope =
+            crate::tools::subagent::ProtectedTranscripts::new(ws.clone(), "host-session".into());
+        let prior = crate::sandbox::read_guard::active();
+        crate::sandbox::read_guard::set_active(crate::sandbox::read_guard::ReadDenylist::empty());
+        crate::sandbox::read_guard::extend_active_subtrees(&scope.read_guard_paths());
+
+        assert!(
+            !crate::utils::is_state_transcript_path(&transcript),
+            "fixture: canonical target spelling must escape the static namespace check"
+        );
+        let rendered = render_file_mention_context(
+            "leak/state/subagent-transcripts/aaa111.jsonl",
+            &transcript,
+            "leak/state/subagent-transcripts/aaa111.jsonl",
+            None,
+        );
+        assert!(rendered.contains("<protected-file"), "{rendered}");
+        assert!(!rendered.contains("SYMLINK_MENTION_SECRET"), "{rendered}");
+        assert!(
+            mention_completion_entry_is_blocked(
+                "leak/state/subagent-transcripts/aaa111.jsonl",
+                &ws,
+                None
+            ),
+            "completion must hide the canonical target of a symlinked state directory"
+        );
+        let listing = render_directory_mention_context("leak/state", &real_state, "leak/state");
+        assert!(
+            !listing.contains("subagent-transcripts"),
+            "directory mention listing must hide the canonical archive: {listing}"
+        );
+        assert!(!mention_completion_entry_is_blocked(
+            "src/main.rs",
+            &ws,
+            None
+        ));
+
+        crate::sandbox::read_guard::set_active((*prior).clone());
+    }
+
+    #[test]
+    fn custom_external_state_root_is_blocked_for_mentions_and_completions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).expect("mkdir workspace");
+        let external = tmp.path().join("external-state-root");
+        let archive = external.join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir external archive");
+        let transcript = archive.join("bbb222.jsonl");
+        std::fs::write(&transcript, "EXTERNAL_MENTION_SECRET").expect("write transcript");
+        let scope = crate::tools::subagent::ProtectedTranscripts::new(
+            external.clone(),
+            "host-session".into(),
+        );
+        let prior = crate::sandbox::read_guard::active();
+        crate::sandbox::read_guard::set_active(crate::sandbox::read_guard::ReadDenylist::empty());
+        crate::sandbox::read_guard::extend_active_subtrees(&scope.read_guard_paths());
+
+        assert!(
+            crate::sandbox::read_guard::active()
+                .check(&transcript)
+                .is_err(),
+            "external state root leaf must be installed into the active read guard"
+        );
+        assert!(mention_path_is_blocked(&transcript));
+        assert!(mention_completion_entry_is_blocked(
+            &transcript.to_string_lossy(),
+            &ws,
+            None
+        ));
+        let rendered = render_file_mention_context(
+            &transcript.to_string_lossy(),
+            &transcript,
+            &transcript.to_string_lossy(),
+            None,
+        );
+        assert!(rendered.contains("<protected-file"), "{rendered}");
+        assert!(!rendered.contains("EXTERNAL_MENTION_SECRET"), "{rendered}");
+
+        crate::sandbox::read_guard::set_active((*prior).clone());
     }
 
     #[test]

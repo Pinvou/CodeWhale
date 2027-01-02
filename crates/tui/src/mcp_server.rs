@@ -81,7 +81,7 @@ fn mcp_request_model(arguments: &Value, default_model: &str) -> String {
         .to_string()
 }
 
-pub fn run_mcp_server(workspace: PathBuf) -> Result<()> {
+pub fn run_mcp_server(workspace: PathBuf, config: Config) -> Result<()> {
     // The tool registry treats an empty workspace as the vacuous containment
     // root (`starts_with("")` accepts every path); fail fast instead of
     // serving an uncontained session.
@@ -89,7 +89,7 @@ pub fn run_mcp_server(workspace: PathBuf) -> Result<()> {
         anyhow::bail!("workspace must not be empty");
     }
     let settings = McpServerSettings::load()?;
-    let mut server = McpServer::new(workspace, settings)?;
+    let mut server = McpServer::new_with_config(workspace, settings, &config)?;
     server.run()
 }
 
@@ -106,7 +106,16 @@ struct McpServer {
 }
 
 impl McpServer {
+    #[cfg(test)]
     fn new(workspace: PathBuf, settings: McpServerSettings) -> Result<Self> {
+        Self::new_with_config(workspace, settings, &Config::default())
+    }
+
+    fn new_with_config(
+        workspace: PathBuf,
+        settings: McpServerSettings,
+        config: &Config,
+    ) -> Result<Self> {
         let exposed_tools = build_exposed_tools(&settings.expose_tools);
         let mut internal_names: HashSet<String> = HashSet::new();
         for tool in &exposed_tools {
@@ -124,7 +133,22 @@ impl McpServer {
             builder = builder.with_shell_tools();
         }
 
-        let context = ToolContext::new(workspace.clone());
+        let configured_read_denylist = config.read_denylist();
+        crate::sandbox::read_guard::set_active(configured_read_denylist.clone());
+        let context = ToolContext::new(workspace.clone())
+            .with_default_protected_state()
+            .with_configured_read_denylist(&configured_read_denylist);
+        // Linux shell read masks are only enforced when bwrap is enabled;
+        // forward the operator preference like the Engine and ACP server do.
+        match context.shell_manager.lock() {
+            Ok(mut manager) => {
+                manager.set_prefer_bwrap(config.prefer_bwrap.unwrap_or(false));
+            }
+            Err(poisoned) => {
+                let mut manager = poisoned.into_inner();
+                manager.set_prefer_bwrap(config.prefer_bwrap.unwrap_or(false));
+            }
+        }
         let registry = builder.build(context);
 
         Ok(Self {
@@ -706,6 +730,39 @@ mod tests {
             resources.get("nextCursor").is_none(),
             "resources/list must omit nextCursor when there are no more pages"
         );
+    }
+
+    #[test]
+    fn mcp_server_installs_configured_read_denylist() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let secret = dir.path().join("configured-secret");
+        std::fs::write(&secret, "CONFIGURED_SECRET").expect("write secret");
+        let config = Config {
+            sandbox_denied_read_paths: vec![secret.clone()],
+            ..Config::default()
+        };
+        let settings = McpServerSettings {
+            expose_tools: default_expose_tools(),
+            require_approval: false,
+        };
+        let server = McpServer::new_with_config(dir.path().to_path_buf(), settings, &config)
+            .expect("build MCP server");
+        let canonical = crate::sandbox::read_guard::canonicalize_for_check(&secret);
+        let mask = server
+            .registry
+            .context()
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        assert!(
+            mask.contains(&secret) || mask.contains(&canonical),
+            "configured denied path must be present in the MCP shell manager mask: {mask:?}"
+        );
+        crate::sandbox::read_guard::active()
+            .check(&secret)
+            .expect_err("configured denied path must be refused in-process");
     }
 
     #[test]

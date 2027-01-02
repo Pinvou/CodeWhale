@@ -266,20 +266,45 @@ impl AutomationTool {
             .as_ref()
             .ok_or_else(|| ToolError::not_available("AutomationManager is not attached"))?;
         let manager = manager.lock().await;
+        let cwds: Vec<PathBuf> = string_array(input, "cwds")?
+            .into_iter()
+            .map(PathBuf::from)
+            .map(|cwd| crate::utils::absolute_workspace_path(&cwd, &context.workspace))
+            .collect();
+        let trust_mode = optional_bool_value(input, "trust_mode");
+        if context.protected_subagent_transcripts().is_some()
+            && cwds.iter().any(|cwd| {
+                crate::utils::workspace_conflicts_with_protected_state(cwd, &context.workspace)
+            })
+        {
+            return Err(ToolError::permission_denied(
+                "automation cwd cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
+            ));
+        }
+        if context.protected_subagent_transcripts().is_some() && trust_mode == Some(true) {
+            let session_workspace =
+                crate::sandbox::read_guard::canonicalize_for_check(&context.workspace);
+            let trusted_cwds_match = !cwds.is_empty()
+                && cwds.iter().all(|cwd| {
+                    crate::sandbox::read_guard::canonicalize_for_check(cwd) == session_workspace
+                });
+            if !trusted_cwds_match {
+                return Err(ToolError::permission_denied(
+                    "a trusted automation cwd must match the current workspace while protected sub-agent state is active",
+                ));
+            }
+        }
         let req = CreateAutomationRequest {
             name: required_str(input, "name")?.to_string(),
             prompt: required_str(input, "prompt")?.to_string(),
             rrule: required_str(input, "rrule")?.to_string(),
-            cwds: string_array(input, "cwds")?
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
+            cwds,
             model: optional_str(input, "model")?.map(ToString::to_string),
             model_provider: optional_str(input, "model_provider")?.map(ToString::to_string),
             model_provider_id: optional_str(input, "model_provider_id")?.map(ToString::to_string),
             mode: optional_str(input, "mode")?.map(ToString::to_string),
             allow_shell: optional_bool_value(input, "allow_shell"),
-            trust_mode: optional_bool_value(input, "trust_mode"),
+            trust_mode,
             auto_approve: optional_bool_value(input, "auto_approve"),
             delivery_mode: optional_delivery_mode(input)?,
             status: Some(
@@ -354,26 +379,71 @@ impl AutomationTool {
         let status = optional_str(input, "status")?
             .map(parse_automation_status)
             .transpose()?;
+        let trust_mode = optional_bool_value(input, "trust_mode");
+        let cwds_update: Option<Vec<PathBuf>> = if input.get("cwds").is_some() {
+            let cwds: Vec<PathBuf> = string_array(input, "cwds")?
+                .into_iter()
+                .map(PathBuf::from)
+                .map(|cwd| crate::utils::absolute_workspace_path(&cwd, &context.workspace))
+                .collect();
+            if context.protected_subagent_transcripts().is_some()
+                && cwds.iter().any(|cwd| {
+                    crate::utils::workspace_conflicts_with_protected_state(cwd, &context.workspace)
+                })
+            {
+                return Err(ToolError::permission_denied(
+                    "automation cwd cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
+                ));
+            }
+            Some(cwds)
+        } else {
+            None
+        };
+        if context.protected_subagent_transcripts().is_some() {
+            let automation_id = required_str(input, "automation_id")?;
+            let existing = manager
+                .get_automation(automation_id)
+                .map_err(|e| ToolError::execution_failed(e.to_string()))?;
+            // Effective trust after this update: a request that omits
+            // `trust_mode` on an already-trusted automation stays trusted, so
+            // its (possibly newly supplied) cwds must still be re-validated.
+            let effective_trust = trust_mode.or(existing.trust_mode).unwrap_or(false);
+            if effective_trust {
+                let session_workspace =
+                    crate::sandbox::read_guard::canonicalize_for_check(&context.workspace);
+                let matches_session = |cwds: &[PathBuf]| {
+                    !cwds.is_empty()
+                        && cwds.iter().all(|cwd| {
+                            crate::sandbox::read_guard::canonicalize_for_check(cwd)
+                                == session_workspace
+                        })
+                };
+                let effective_cwds = cwds_update.clone().unwrap_or_else(|| existing.cwds.clone());
+                // Re-affirming trust_mode in this request still requires the
+                // request itself to name session cwds; an update that omits
+                // trust_mode must not be able to move an already-trusted
+                // record to a foreign cwd unchecked.
+                let toggled_trust = trust_mode == Some(true);
+                let request_reaffirmed =
+                    !toggled_trust || cwds_update.as_deref().is_some_and(matches_session);
+                if !matches_session(&effective_cwds) || !request_reaffirmed {
+                    return Err(ToolError::permission_denied(
+                        "a trusted automation cwd must match the current workspace while protected sub-agent state is active",
+                    ));
+                }
+            }
+        }
         let req = UpdateAutomationRequest {
             name: optional_str(input, "name")?.map(ToString::to_string),
             prompt: optional_str(input, "prompt")?.map(ToString::to_string),
             rrule: optional_str(input, "rrule")?.map(ToString::to_string),
-            cwds: if input.get("cwds").is_some() {
-                Some(
-                    string_array(input, "cwds")?
-                        .into_iter()
-                        .map(PathBuf::from)
-                        .collect(),
-                )
-            } else {
-                None
-            },
+            cwds: cwds_update,
             model: optional_str(input, "model")?.map(ToString::to_string),
             model_provider: optional_str(input, "model_provider")?.map(ToString::to_string),
             model_provider_id: optional_str(input, "model_provider_id")?.map(ToString::to_string),
             mode: optional_str(input, "mode")?.map(ToString::to_string),
             allow_shell: optional_bool_value(input, "allow_shell"),
-            trust_mode: optional_bool_value(input, "trust_mode"),
+            trust_mode,
             auto_approve: optional_bool_value(input, "auto_approve"),
             delivery_mode: optional_delivery_mode(input)?,
             status,
@@ -574,5 +644,187 @@ mod tests {
             .resolve_action(&json!({"action": "delete"}))
             .expect_err("read-only surface must reject write actions");
         assert!(err.to_string().contains("invalid action"));
+    }
+
+    #[tokio::test]
+    async fn create_and_update_reject_protected_state_namespace_cwds() {
+        use crate::automation_manager::AutomationManager;
+        use crate::tools::spec::RuntimeToolServices;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+        let manager = AutomationManager::open(tmp.path().join("automations")).expect("manager");
+        let shared = Arc::new(Mutex::new(manager));
+        let ctx = ToolContext::new(workspace.clone())
+            .with_state_namespace("session-automation-guard")
+            .with_default_protected_state()
+            .with_runtime_services(RuntimeToolServices {
+                automations: Some(shared),
+                ..Default::default()
+            });
+        let tool = AutomationTool::new("automation");
+        for cwd in [
+            ".codewhale",
+            ".deepseek",
+            ".codewhale/state",
+            ".deepseek/state",
+            ".codewhale/state/subagent-transcripts",
+        ] {
+            let result = tool
+                .execute(
+                    json!({
+                        "action": "create",
+                        "name": "guard",
+                        "prompt": "work",
+                        "rrule": "FREQ=HOURLY;INTERVAL=1",
+                        "cwds": [cwd]
+                    }),
+                    &ctx,
+                )
+                .await;
+            assert!(
+                result.is_err(),
+                "automation create must reject protected namespace cwd `{cwd}`: {result:?}"
+            );
+        }
+
+        let created = tool
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "guard-ok",
+                    "prompt": "work",
+                    "rrule": "FREQ=HOURLY;INTERVAL=1",
+                    "cwds": ["."]
+                }),
+                &ctx,
+            )
+            .await
+            .expect("ordinary cwd creates an automation");
+        let payload: Value = serde_json::from_str(&created.content).expect("automation JSON");
+        let automation_id = payload["id"].as_str().expect("automation id");
+        let rejected = tool
+            .execute(
+                json!({
+                    "action": "update",
+                    "automation_id": automation_id,
+                    "cwds": [".codewhale/state"]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            rejected.is_err(),
+            "automation update must reject protected namespace cwds: {rejected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_automation_cwd_must_match_the_session_workspace() {
+        use crate::automation_manager::AutomationManager;
+        use crate::tools::spec::RuntimeToolServices;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().join("repo");
+        let foreign = tmp.path().join("foreign");
+        std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+        std::fs::create_dir_all(&foreign).expect("mkdir foreign");
+        let manager = AutomationManager::open(tmp.path().join("automations")).expect("manager");
+        let shared = Arc::new(Mutex::new(manager));
+        let ctx = ToolContext::new(workspace.clone())
+            .with_state_namespace("session-automation-trust")
+            .with_default_protected_state()
+            .with_runtime_services(RuntimeToolServices {
+                automations: Some(shared),
+                ..Default::default()
+            });
+        let tool = AutomationTool::new("automation");
+
+        let foreign_create = tool
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "trusted-foreign",
+                    "prompt": "work",
+                    "rrule": "FREQ=HOURLY;INTERVAL=1",
+                    "cwds": [foreign.to_string_lossy()],
+                    "trust_mode": true
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            foreign_create.is_err(),
+            "trusted automation must reject a foreign workspace: {foreign_create:?}"
+        );
+
+        let created = tool
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "trusted-ok",
+                    "prompt": "work",
+                    "rrule": "FREQ=HOURLY;INTERVAL=1",
+                    "cwds": ["."],
+                    "trust_mode": true
+                }),
+                &ctx,
+            )
+            .await
+            .expect("trusted automation in the session workspace is admitted");
+        let payload: Value = serde_json::from_str(&created.content).expect("automation JSON");
+        let automation_id = payload["id"].as_str().expect("automation id");
+        let toggled = tool
+            .execute(
+                json!({
+                    "action": "update",
+                    "automation_id": automation_id,
+                    "trust_mode": true
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            toggled.is_err(),
+            "enabling trust_mode without re-affirming session cwds must fail closed: {toggled:?}"
+        );
+
+        let empty_cwds = tool
+            .execute(
+                json!({
+                    "action": "create",
+                    "name": "trusted-no-cwds",
+                    "prompt": "work",
+                    "rrule": "FREQ=HOURLY;INTERVAL=1",
+                    "cwds": [],
+                    "trust_mode": true
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            empty_cwds.is_err(),
+            "a trusted automation with empty cwds must be refused: {empty_cwds:?}"
+        );
+
+        let foreign_update = tool
+            .execute(
+                json!({
+                    "action": "update",
+                    "automation_id": automation_id,
+                    "cwds": [foreign.to_string_lossy()]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            foreign_update.is_err(),
+            "moving an already-trusted automation to a foreign cwd must be refused: {foreign_update:?}"
+        );
     }
 }

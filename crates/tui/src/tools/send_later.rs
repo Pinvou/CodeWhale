@@ -299,16 +299,32 @@ async fn execute_schedule(input: &Value, context: &ToolContext) -> Result<ToolRe
         })?,
     };
 
-    let workspace: Option<PathBuf> = optional_str(input, "workspace")?
-        .map(PathBuf::from)
-        .or_else(|| {
+    let workspace: Option<PathBuf> = match optional_str(input, "workspace")?.map(PathBuf::from) {
+        Some(workspace) => Some(crate::utils::absolute_workspace_path(
+            &workspace,
+            &context.workspace,
+        )),
+        None => {
             let ws = &context.workspace;
             if ws == std::path::Path::new(".") {
                 None
             } else {
-                Some(ws.clone())
+                Some(crate::utils::absolute_workspace_path(
+                    std::path::Path::new("."),
+                    ws,
+                ))
             }
-        });
+        }
+    };
+    if context.protected_subagent_transcripts().is_some()
+        && workspace.as_deref().is_some_and(|ws| {
+            crate::utils::workspace_conflicts_with_protected_state(ws, &context.workspace)
+        })
+    {
+        return Err(ToolError::permission_denied(
+            "send_later workspace cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
+        ));
+    }
 
     let parent_trigger_id = optional_str(input, "parent_trigger_id")?.map(String::from);
 
@@ -997,5 +1013,88 @@ mod tests {
 
         let due = manager.collect_due_triggers(chrono::Utc::now()).unwrap();
         assert_eq!(due.len(), 1, "should fire a past-due trigger");
+    }
+
+    #[tokio::test]
+    async fn schedule_normalizes_relative_workspace_and_rejects_ancestor() {
+        let tmp = TempDir::new().unwrap();
+        let session_ws = tmp.path().join("repo/sub");
+        std::fs::create_dir_all(&session_ws).unwrap();
+        let session_ws = session_ws.canonicalize().unwrap();
+        let manager = AutomationManager::open(tmp.path().to_path_buf()).unwrap();
+        let shared = Arc::new(Mutex::new(manager));
+        let ctx = ToolContext::new(session_ws.clone())
+            .with_state_namespace("session-ws")
+            .with_default_protected_state()
+            .with_runtime_services(RuntimeToolServices {
+                automations: Some(shared),
+                ..Default::default()
+            });
+        let tool = SendLaterTool::new("send_later");
+
+        let scheduled = tool
+            .execute(
+                json!({
+                    "action": "schedule",
+                    "delay_minutes": 60,
+                    "message": "normalize relative workspace",
+                    "workspace": "."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("relative workspace schedule succeeds");
+        let payload: serde_json::Value =
+            serde_json::from_str(&scheduled.content).expect("schedule JSON");
+        let trigger_id = payload["trigger_id"].as_str().expect("trigger id");
+        let read = tool
+            .execute(json!({"action": "read", "trigger_id": trigger_id}), &ctx)
+            .await
+            .expect("read trigger");
+        let record: serde_json::Value = serde_json::from_str(&read.content).expect("trigger JSON");
+        assert_eq!(
+            record["workspace"].as_str(),
+            Some(session_ws.to_string_lossy().as_ref()),
+            "`.` must be persisted as the absolute session workspace, not process cwd"
+        );
+
+        let ancestor = tool
+            .execute(
+                json!({
+                    "action": "schedule",
+                    "delay_minutes": 60,
+                    "message": "escape to ancestor",
+                    "workspace": ".."
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            ancestor.is_err(),
+            "an ancestor workspace must be refused: {ancestor:?}"
+        );
+
+        for protected_state in [
+            ".codewhale",
+            ".deepseek",
+            ".codewhale/state",
+            ".deepseek/state",
+        ] {
+            let rejected = tool
+                .execute(
+                    json!({
+                        "action": "schedule",
+                        "delay_minutes": 60,
+                        "message": "escape into protected state",
+                        "workspace": protected_state
+                    }),
+                    &ctx,
+                )
+                .await;
+            assert!(
+                rejected.is_err(),
+                "workspace inside protected state namespace `{protected_state}` must be refused: {rejected:?}"
+            );
+        }
     }
 }

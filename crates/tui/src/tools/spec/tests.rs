@@ -860,3 +860,131 @@ fn forkguard_read_refusal_uses_the_requested_spelling() {
     assert!(refusal.contains("project-settings"));
     assert!(!refusal.contains(workspace.to_string_lossy().as_ref()));
 }
+
+#[test]
+fn with_default_protected_state_refuses_standalone_context_reads() {
+    let fixture = tempdir().expect("tempdir");
+    let workspace = fixture.path().to_path_buf();
+    let archive = workspace.join(".codewhale/state/subagent-transcripts");
+    std::fs::create_dir_all(&archive).expect("mkdir archive");
+    std::fs::write(archive.join("aaa111.jsonl"), "STANDALONE_SECRET").expect("write transcript");
+    std::fs::write(workspace.join(".codewhale/state/subagents.v1.json"), "{}").expect("ledger");
+    let nested_archive = workspace.join("sub/.codewhale/state/subagent-transcripts");
+    std::fs::create_dir_all(&nested_archive).expect("mkdir nested archive");
+    std::fs::write(nested_archive.join("nested.jsonl"), "NESTED_SECRET").expect("write nested");
+    std::fs::write(
+        workspace.join("sub/.codewhale/state/subagents.v1.json"),
+        "{}",
+    )
+    .expect("nested ledger");
+    let context = ToolContext::new(workspace.clone()).with_default_protected_state();
+    assert!(context.protected_subagent_transcripts().is_some());
+    for path in [
+        ".codewhale/state/subagents.v1.json",
+        ".codewhale/state/subagent-transcripts/aaa111.jsonl",
+        "sub/.codewhale/state/subagents.v1.json",
+        "sub/.codewhale/state/subagent-transcripts/nested.jsonl",
+    ] {
+        let err = context
+            .resolve_path(path)
+            .expect_err("standalone default scope must refuse protected state");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+    }
+    assert!(
+        !super::can_discover_path(
+            &workspace.join("sub/.codewhale/state/subagents.v1.json"),
+            None,
+            context.protected_subagent_transcripts().as_deref(),
+        ),
+        "nested protected state must not be discovered"
+    );
+    let mask = context
+        .shell_manager
+        .lock()
+        .expect("shell manager lock")
+        .denied_read_subpaths_for_test()
+        .to_vec();
+    let archive_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive);
+    assert!(
+        mask.contains(&archive) || mask.contains(&archive_canonical),
+        "standalone shell manager must receive the protected paths: {mask:?}"
+    );
+}
+
+#[test]
+fn with_default_protected_state_extends_existing_shell_masks() {
+    let fixture = tempdir().expect("tempdir");
+    let workspace = fixture.path().to_path_buf();
+    let manager = crate::tools::shell::new_shared_shell_manager(workspace.clone());
+    let preexisting = fixture.path().join("host-secret");
+    std::fs::write(&preexisting, "secret").expect("write host secret");
+    manager
+        .lock()
+        .expect("shell manager lock")
+        .set_denied_read_subpaths(vec![preexisting.clone()]);
+    let context = ToolContext::new(workspace.clone())
+        .with_shell_manager(manager)
+        .with_default_protected_state();
+    let mask = context
+        .shell_manager
+        .lock()
+        .expect("shell manager lock")
+        .denied_read_subpaths_for_test()
+        .to_vec();
+    assert!(
+        mask.contains(&preexisting),
+        "pre-existing host shell masks must be preserved: {mask:?}"
+    );
+    let ledger = workspace.join(".codewhale/state/subagents.v1.json");
+    let ledger_canonical = crate::sandbox::read_guard::canonicalize_for_check(&ledger);
+    assert!(
+        mask.contains(&ledger) || mask.contains(&ledger_canonical),
+        "protected state paths must be appended: {mask:?}"
+    );
+}
+
+#[test]
+fn with_configured_read_denylist_extends_shell_masks_and_process_guard() {
+    let fixture = tempdir().expect("tempdir");
+    let workspace = fixture.path().to_path_buf();
+    let secret = fixture.path().join("configured-secret");
+    std::fs::write(&secret, "CONFIGURED_SECRET").expect("write configured secret");
+    let manager = crate::tools::shell::new_shared_shell_manager(workspace.clone());
+    let preexisting = fixture.path().join("host-mask");
+    manager
+        .lock()
+        .expect("shell manager lock")
+        .set_denied_read_subpaths(vec![preexisting.clone()]);
+    let denylist =
+        crate::sandbox::read_guard::ReadDenylist::build(true, std::slice::from_ref(&secret), &[]);
+    let context = ToolContext::new(workspace.clone())
+        .with_shell_manager(manager)
+        .with_default_protected_state()
+        .with_configured_read_denylist(&denylist);
+    let mask = context
+        .shell_manager
+        .lock()
+        .expect("shell manager lock")
+        .denied_read_subpaths_for_test()
+        .to_vec();
+    assert!(
+        mask.contains(&preexisting),
+        "pre-existing shell masks must be preserved: {mask:?}"
+    );
+    let secret_canonical = crate::sandbox::read_guard::canonicalize_for_check(&secret);
+    assert!(
+        mask.contains(&secret) || mask.contains(&secret_canonical),
+        "configured denied path must be added to shell masks: {mask:?}"
+    );
+    let ledger = workspace.join(".codewhale/state/subagents.v1.json");
+    let ledger_canonical = crate::sandbox::read_guard::canonicalize_for_check(&ledger);
+    assert!(
+        mask.contains(&ledger) || mask.contains(&ledger_canonical),
+        "default protected state masks must still be present: {mask:?}"
+    );
+    crate::sandbox::read_guard::set_active(denylist);
+    let denial = crate::sandbox::read_guard::active()
+        .check(&secret)
+        .expect_err("configured denied path must be refused in-process");
+    assert!(!denial.message("read_file").is_empty());
+}

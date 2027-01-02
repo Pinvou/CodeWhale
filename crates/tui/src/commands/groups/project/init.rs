@@ -71,6 +71,27 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
     };
 
     let gitignore = git_root.join(".gitignore");
+    let symlinked_gitignore = match std::fs::symlink_metadata(&gitignore) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if symlinked_gitignore {
+        // Never follow a symlinked `.gitignore`: a workspace can point it at
+        // protected host state (the ledger) and turn this append into
+        // protected-state corruption. Metadata errors also fail closed.
+        return;
+    }
+    if crate::utils::is_state_transcript_path(&gitignore)
+        || gitignore
+            .canonicalize()
+            .ok()
+            .is_some_and(|canonical| crate::utils::is_state_transcript_path(&canonical))
+    {
+        // A repository rooted inside protected sub-agent state must not have
+        // its `.gitignore` rewritten by `/init`.
+        return;
+    }
     let entries = [
         "**/.codewhale/*",
         "!**/.codewhale/constitution.json",
@@ -129,8 +150,14 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
 fn gather_project_context(workspace: &Path) -> String {
     let mut ctx = String::new();
 
+    // The composed context ships to the model, so the tree walk must honor
+    // the discovery boundary. This command layer holds no host projection,
+    // but the transcript state subtree is at a fixed location; the tool
+    // walks enforce the full denylist via the projection.
+    let transcript_free = |path: &Path| !crate::utils::is_state_transcript_path(path);
+
     // Project type summary (from existing utility).
-    let summary = crate::utils::summarize_project(workspace);
+    let summary = crate::utils::summarize_project_filtered(workspace, transcript_free);
     ctx.push_str("## Project Summary\n\n");
     ctx.push_str(&summary);
     ctx.push_str("\n\n");
@@ -187,13 +214,16 @@ fn gather_project_context(workspace: &Path) -> String {
     }
 
     // Directory tree (from existing utility).
-    let tree = crate::utils::project_tree(workspace, 3, false);
+    let tree = crate::utils::project_tree_filtered(workspace, 3, false, transcript_free);
     ctx.push_str("## Directory Structure (depth 3)\n\n```\n");
     ctx.push_str(&tree);
     ctx.push_str("\n```\n\n");
 
-    // Structured project context pack (from existing utility).
-    if let Some(pack) = project_context::generate_project_context_pack(workspace) {
+    // Structured project context pack, filtered through the same transcript
+    // boundary as the summary and tree walks.
+    if let Some(pack) =
+        project_context::generate_project_context_pack_filtered(workspace, transcript_free)
+    {
         ctx.push_str("## Detailed Project Context\n\n```json\n");
         ctx.push_str(&pack);
         ctx.push_str("\n```\n\n");
@@ -202,10 +232,31 @@ fn gather_project_context(workspace: &Path) -> String {
     ctx
 }
 
+/// Read a workspace-root project manifest without following a symlink (or
+/// reading through an escaped/protected-state path). Mirrors
+/// [`read_existing_agents_md`]'s symlink and transcript-boundary checks.
+fn read_workspace_project_file(workspace: &Path, file_name: &str) -> Option<String> {
+    let path = workspace.join(file_name);
+    let link_meta = std::fs::symlink_metadata(&path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
+    if crate::utils::is_state_transcript_path(&path) {
+        return None;
+    }
+    if path
+        .canonicalize()
+        .ok()
+        .is_some_and(|canonical| crate::utils::is_state_transcript_path(&canonical))
+    {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()
+}
+
 /// Parse `Cargo.toml` and return a human-readable summary of the Rust project structure.
 fn parse_cargo_toml(workspace: &Path) -> Option<String> {
-    let cargo_path = workspace.join("Cargo.toml");
-    let raw = std::fs::read_to_string(&cargo_path).ok()?;
+    let raw = read_workspace_project_file(workspace, "Cargo.toml")?;
     let doc: toml::Value = toml::from_str(&raw).ok()?;
 
     let mut lines: Vec<String> = Vec::new();
@@ -287,8 +338,7 @@ fn parse_cargo_toml(workspace: &Path) -> Option<String> {
 
 /// Parse `package.json` and return a human-readable summary of the Node.js project.
 fn parse_package_json(workspace: &Path) -> Option<String> {
-    let pkg_path = workspace.join("package.json");
-    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let raw = read_workspace_project_file(workspace, "package.json")?;
     let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
 
     let mut lines: Vec<String> = Vec::new();
@@ -617,7 +667,7 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
 
     // Rust: check Cargo.toml dev-dependencies (both crate and workspace level).
-    if let Ok(raw) = std::fs::read_to_string(workspace.join("Cargo.toml"))
+    if let Some(raw) = read_workspace_project_file(workspace, "Cargo.toml")
         && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
     {
         let mut dep_keys: Vec<&str> = Vec::new();
@@ -649,7 +699,7 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
     }
 
     // Node.js: check package.json devDependencies.
-    if let Ok(raw) = std::fs::read_to_string(workspace.join("package.json"))
+    if let Some(raw) = read_workspace_project_file(workspace, "package.json")
         && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
         && let Some(dev_deps) = doc.get("devDependencies").and_then(|v| v.as_object())
     {
@@ -676,10 +726,9 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
     if workspace.join("pytest.ini").exists()
         || workspace.join("tox.ini").exists()
         || workspace.join("conftest.py").exists()
-        || (workspace.join("pyproject.toml").exists()
-            && std::fs::read_to_string(workspace.join("pyproject.toml"))
-                .ok()
-                .is_some_and(|raw| raw.contains("[tool.pytest")))
+        || workspace.join("pyproject.toml").exists()
+            && read_workspace_project_file(workspace, "pyproject.toml")
+                .is_some_and(|raw| raw.contains("[tool.pytest"))
     {
         found.push("pytest".to_string());
     }
@@ -690,6 +739,19 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
 /// Read existing AGENTS.md content (up to 100KB) for in-place update.
 fn read_existing_agents_md(workspace: &Path) -> Option<String> {
     let path = workspace.join("AGENTS.md");
+    // Match the project-context loader: never follow a symlinked AGENTS.md
+    // into host-reserved state, and refuse the protected paths themselves.
+    let link_meta = std::fs::symlink_metadata(&path).ok()?;
+    if link_meta.file_type().is_symlink() || crate::utils::is_state_transcript_path(&path) {
+        return None;
+    }
+    if path
+        .canonicalize()
+        .ok()
+        .is_some_and(|canonical| crate::utils::is_state_transcript_path(&canonical))
+    {
+        return None;
+    }
     let meta = std::fs::metadata(&path).ok()?;
     let limit = 100 * 1024;
     let len = meta.len() as usize;
@@ -911,6 +973,135 @@ mod tests {
         assert!(
             prompt.contains("AGENTS.md"),
             "should mention AGENTS.md filename"
+        );
+    }
+
+    #[test]
+    fn init_prompt_excludes_the_protected_transcript_subtree() {
+        // The /init walks run through the static transcript boundary: a
+        // protected archive in the workspace must not surface its directory
+        // name (or entries) in the model prompt, while ordinary context
+        // still ships. At the pre-fix heads the project tree printed
+        // `DIR: subagent-transcripts` here.
+        let tmpdir = TempDir::new().unwrap();
+        std::fs::write(
+            tmpdir.path().join("Cargo.toml"),
+            "[package]\nname = \"test-crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmpdir.path().join("README.md"), "Ordinary readme body").unwrap();
+        std::fs::create_dir_all(tmpdir.path().join(".codewhale/state")).unwrap();
+        std::fs::write(
+            tmpdir.path().join(".codewhale/state/subagents.v1.json"),
+            "state-file-secret",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmpdir.path().join(".codewhale/state/subagent-transcripts"))
+            .unwrap();
+        std::fs::write(
+            tmpdir
+                .path()
+                .join(".codewhale/state/subagent-transcripts")
+                .join("abc123.jsonl"),
+            "transcript-secret",
+        )
+        .unwrap();
+        let result = init(tmpdir.path());
+        let Some(AppAction::SendMessage(prompt)) = result.action else {
+            panic!("expected SendMessage action");
+        };
+        assert!(
+            prompt.contains("test-crate"),
+            "ordinary project context must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("FILE: Cargo.toml"),
+            "ordinary tree entries must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Ordinary readme body"),
+            "ordinary pack content must survive: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains("subagent-transcripts"),
+            "the protected transcript subtree must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("abc123"),
+            "the protected transcript hash must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("transcript-secret"),
+            "protected transcript contents must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("subagents.v1.json"),
+            "the persisted subagent state file must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("state-file-secret"),
+            "persisted subagent state contents must not reach the /init prompt"
+        );
+    }
+
+    #[test]
+    fn init_prompt_excludes_protected_transcripts_when_workspace_is_below_state_root() {
+        let tmpdir = TempDir::new().unwrap();
+        let workspace = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let hash = "a".repeat(64);
+        let archive = workspace.join("subagent-transcripts");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join(format!("{hash}.jsonl")), "transcript-secret").unwrap();
+        std::fs::write(workspace.join("subagents.v1.json"), "state-file-secret").unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"below-state\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("README.md"), "Readme below state root").unwrap();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+
+        let result = init(&workspace);
+        let Some(AppAction::SendMessage(prompt)) = result.action else {
+            panic!("expected SendMessage action");
+        };
+        assert!(
+            prompt.contains("below-state"),
+            "ordinary project summary must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("FILE: Cargo.toml"),
+            "ordinary tree entries must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Readme below state root"),
+            "ordinary pack content must survive: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("src/lib.rs"),
+            "ordinary source files must survive: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains("subagent-transcripts"),
+            "the protected archive directory must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains(&hash),
+            "the protected transcript hash must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("transcript-secret"),
+            "protected transcript contents must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("subagents.v1.json"),
+            "the persisted subagent state file must not reach the /init prompt"
+        );
+        assert!(
+            !prompt.contains("state-file-secret"),
+            "persisted subagent state contents must not reach the /init prompt"
         );
     }
 
@@ -1428,5 +1619,132 @@ mod tests {
         let content = std::fs::read_to_string(tmpdir.path().join(".gitignore")).unwrap();
         assert!(content.contains(".deepseek/"));
         assert!(!nested.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn default_context_pack_hides_protected_state_below_state_root() {
+        let tmpdir = TempDir::new().unwrap();
+        let workspace = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(workspace.join("subagent-transcripts")).unwrap();
+        let hash = "b".repeat(64);
+        std::fs::write(
+            workspace
+                .join("subagent-transcripts")
+                .join(format!("{hash}.jsonl")),
+            "transcript-secret",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("subagents.v1.json"), "state-secret").unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "[package]\nname = \"pack\"\n").unwrap();
+
+        let pack = crate::project_context::generate_project_context_pack(&workspace)
+            .expect("default pack");
+        assert!(pack.contains("Cargo.toml"), "{pack}");
+        assert!(
+            !pack.contains("subagent-transcripts"),
+            "the default pack must hide the archive tree: {pack}"
+        );
+        assert!(
+            !pack.contains("subagents.v1.json"),
+            "the default pack must hide the ledger name: {pack}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_refuses_symlinked_agents_md_into_protected_state() {
+        use std::os::unix::fs::symlink;
+        let tmpdir = TempDir::new().unwrap();
+        let state = tmpdir.path().join(".codewhale/state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("subagents.v1.json"),
+            "SYMLINK_LEDGER_SECRET_VALUE",
+        )
+        .unwrap();
+        symlink(
+            state.join("subagents.v1.json"),
+            tmpdir.path().join("AGENTS.md"),
+        )
+        .unwrap();
+        assert!(
+            read_existing_agents_md(tmpdir.path()).is_none(),
+            "a symlinked AGENTS.md must not be read"
+        );
+        let result = init(tmpdir.path());
+        let Some(AppAction::SendMessage(prompt)) = result.action else {
+            panic!("expected SendMessage action");
+        };
+        assert!(
+            !prompt.contains("SYMLINK_LEDGER_SECRET_VALUE"),
+            "protected ledger content must not leak through AGENTS.md: {prompt:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_project_manifest_reads_skip_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmpdir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(
+            outside.path().join("Cargo.toml"),
+            "[package]
+name = \"outside-crate\"
+[dev-dependencies]
+criterion = \"0.5\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("package.json"),
+            r#"{"name":"outside-pkg","devDependencies":{"jest":"29"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        for name in ["Cargo.toml", "package.json", "pyproject.toml"] {
+            symlink(outside.path().join(name), tmpdir.path().join(name)).unwrap();
+        }
+        assert!(
+            parse_cargo_toml(tmpdir.path()).is_none(),
+            "a symlinked Cargo.toml must not be read"
+        );
+        assert!(
+            parse_package_json(tmpdir.path()).is_none(),
+            "a symlinked package.json must not be read"
+        );
+        let frameworks = detect_test_frameworks(tmpdir.path());
+        assert!(
+            !frameworks.iter().any(|name| name.contains("criterion")),
+            "a symlinked Cargo.toml must not surface dev-dependencies: {frameworks:?}"
+        );
+        assert!(
+            !frameworks.iter().any(|name| name == "Jest"),
+            "a symlinked package.json must not surface devDependencies: {frameworks:?}"
+        );
+        assert!(
+            !frameworks.iter().any(|name| name == "pytest"),
+            "a symlinked pyproject.toml must not be read: {frameworks:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_deepseek_gitignored_skips_protected_state_target() {
+        let tmpdir = TempDir::new().unwrap();
+        let workspace = tmpdir
+            .path()
+            .join(".codewhale/state/subagent-transcripts/repo");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".gitignore"), "keep-me\n").unwrap();
+        ensure_deepseek_gitignored(&workspace);
+        let content = std::fs::read_to_string(workspace.join(".gitignore")).unwrap();
+        assert_eq!(
+            content, "keep-me\n",
+            "a .gitignore inside protected transcript state must not be appended"
+        );
     }
 }

@@ -119,6 +119,7 @@ impl ToolSpec for FileSearchTool {
             FILE_SEARCH_TIMEOUT,
             context.follow_symlinks,
             context.host_path_policy.clone(),
+            context.protected_subagent_transcripts(),
         )
         .await?;
         ToolResult::json(&matches).map_err(|e| ToolError::execution_failed(e.to_string()))
@@ -136,6 +137,7 @@ async fn search_files_async(
     timeout: Duration,
     follow_symlinks: bool,
     host_path_policy: Option<HostPathPolicy>,
+    protected_transcripts: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 ) -> Result<Vec<FileSearchMatch>, ToolError> {
     run_blocking_file_search(timeout, cancel_token, move |walk_cancel| {
         search_files(
@@ -147,6 +149,7 @@ async fn search_files_async(
             walk_cancel,
             follow_symlinks,
             host_path_policy,
+            protected_transcripts,
         )
     })
     .await
@@ -279,6 +282,7 @@ fn search_files(
     cancel_token: Option<&CancellationToken>,
     follow_symlinks: bool,
     host_path_policy: Option<HostPathPolicy>,
+    protected_transcripts: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 ) -> Result<Vec<FileSearchMatch>, ToolError> {
     check_cancelled(cancel_token)?;
 
@@ -297,7 +301,13 @@ fn search_files(
         .hidden(false)
         .follow_links(follow_symlinks)
         .require_git(false)
-        .filter_entry(move |entry| can_discover_path(entry.path(), host_path_policy.as_ref()));
+        .filter_entry(move |entry| {
+            can_discover_path(
+                entry.path(),
+                host_path_policy.as_ref(),
+                protected_transcripts.as_deref(),
+            )
+        });
     let walker = builder.build();
 
     for entry in walker {

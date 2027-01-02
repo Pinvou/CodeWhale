@@ -104,13 +104,12 @@ pub fn inspect_compaction_keep(messages: &[Message]) -> CompactionKeep {
 pub fn pinned_anchors_text(workspace: Option<&std::path::Path>) -> Option<String> {
     let workspace = workspace?;
     let primary = workspace.join(".codewhale").join("anchors.md");
-    let path = if primary.exists() {
-        primary
+    let relative = if std::fs::symlink_metadata(&primary).is_ok() {
+        ".codewhale/anchors.md"
     } else {
-        workspace.join(".deepseek").join("anchors.md")
+        ".deepseek/anchors.md"
     };
-    std::fs::read_to_string(path)
-        .ok()
+    crate::utils::read_workspace_prompt_file(workspace, relative)
         .map(|contents| contents.trim().to_string())
         .filter(|contents| !contents.is_empty())
 }
@@ -1156,5 +1155,19 @@ mod tests {
             })
         }));
         require_text_survives(&replaced, "ship 0.9.12", "pinned /anchor text").unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pinned_anchors_symlink_into_protected_state_is_ignored() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let state = workspace.path().join(".codewhale/state");
+        std::fs::create_dir_all(&state).expect("mkdir");
+        std::fs::write(state.join("subagents.v1.json"), "ANCHOR_LEDGER_SECRET").expect("write");
+        std::os::unix::fs::symlink(
+            "state/subagents.v1.json",
+            workspace.path().join(".codewhale/anchors.md"),
+        )
+        .expect("symlink");
+        assert!(pinned_anchors_text(Some(workspace.path())).is_none());
     }
 }

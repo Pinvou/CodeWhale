@@ -99,13 +99,14 @@ impl ToolSpec for LspTool {
             return execute_read_lints(json!({"paths": paths}), context).await;
         }
 
+        let path = resolve_workspace_path(&context.workspace, path_raw);
+        context.check_model_read_boundary(&path, "lsp")?;
         let manager = context.lsp_manager.as_ref().ok_or_else(|| {
             ToolError::execution_failed(
                 "LSP manager is not attached to this tool context (LSP unavailable for this session)",
             )
         })?;
 
-        let path = resolve_workspace_path(&context.workspace, path_raw);
         let payload = manager
             .intelligence(operation, &path, line, character, query)
             .await
@@ -208,7 +209,9 @@ async fn execute_read_lints(input: Value, context: &ToolContext) -> Result<ToolR
             let raw = value
                 .as_str()
                 .ok_or_else(|| ToolError::invalid_input("each paths entry must be a string"))?;
-            resolve_lint_path(&context.workspace, raw)
+            let path = resolve_lint_path(&context.workspace, raw)?;
+            context.check_model_read_boundary(&path, "lsp")?;
+            Ok::<PathBuf, ToolError>(path)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -1064,5 +1067,34 @@ mod tests {
             .await
             .expect_err("path traversal must fail closed");
         assert!(path_error.to_string().contains("cannot contain"));
+    }
+
+    #[tokio::test]
+    async fn protected_state_paths_are_refused_before_lsp_lookup() {
+        let tmp = tempdir().expect("workspace");
+        let workspace = tmp.path().to_path_buf();
+        std::fs::create_dir_all(workspace.join(".codewhale/state")).expect("mkdir");
+        std::fs::write(workspace.join(".codewhale/state/subagents.v1.json"), "{}")
+            .expect("write ledger");
+        let mut context = ToolContext::new(workspace.clone());
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(workspace, "host-session".to_string()),
+        );
+        let tool = LspTool;
+        for operation in ["diagnostics", "read_lints"] {
+            let err = tool
+                .execute(
+                    json!({"operation": operation, "path": ".codewhale/state/subagents.v1.json"}),
+                    &context,
+                )
+                .await
+                .expect_err("protected state must be refused");
+            assert!(
+                matches!(err, ToolError::PermissionDenied { .. }),
+                "expected permission denial for {operation}, got {err:?}"
+            );
+            assert!(err.to_string().contains("reserved for the host"), "{err}");
+        }
     }
 }

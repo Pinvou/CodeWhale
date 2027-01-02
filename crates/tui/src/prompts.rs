@@ -318,12 +318,17 @@ fn render_instructions_block(sources: &[InstructionSource]) -> Option<String> {
 /// callers can keep the default-uncluttered prompt for fresh workspaces.
 fn load_handoff_block(workspace: &Path) -> Option<String> {
     let primary = workspace.join(HANDOFF_RELATIVE_PATH);
-    let path = if primary.exists() {
+    let path = if std::fs::symlink_metadata(&primary).is_ok() {
         primary
     } else {
         workspace.join(LEGACY_HANDOFF_RELATIVE_PATH)
     };
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let relative = path
+        .strip_prefix(workspace)
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    let raw = crate::utils::read_workspace_prompt_file(workspace, &relative)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -4288,4 +4293,23 @@ fn core_execution_profile_is_runtime_only() {
     ] {
         assert!(!CORE_EXECUTION_PROFILE_PROMPT.contains(forbidden));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn handoff_symlink_into_protected_state_is_not_injected() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let state = workspace.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(state.join("subagents.v1.json"), "HANDOFF_LEDGER_SECRET").expect("write");
+    std::os::unix::fs::symlink(
+        "state/subagents.v1.json",
+        workspace.path().join(".codewhale/handoff.md"),
+    )
+    .expect("symlink");
+    let block = load_handoff_block(workspace.path());
+    assert!(
+        block.is_none(),
+        "symlinked handoff must not be read: {block:?}"
+    );
 }

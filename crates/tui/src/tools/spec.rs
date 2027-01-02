@@ -593,9 +593,34 @@ impl HostPathPolicy {
     }
 }
 
-pub(super) fn can_discover_path(path: &Path, policy: Option<&HostPathPolicy>) -> bool {
-    policy.is_none_or(|policy| policy.allows_discovered_path(path))
-        && crate::sandbox::read_guard::active().check(path).is_ok()
+pub(super) fn can_discover_path(
+    path: &Path,
+    policy: Option<&HostPathPolicy>,
+    protected_transcripts: Option<&crate::tools::subagent::ProtectedTranscripts>,
+) -> bool {
+    if !policy.is_none_or(|policy| policy.allows_discovered_path(path)) {
+        return false;
+    }
+    let guard = crate::sandbox::read_guard::active();
+    // Both deny-lists check the literal and canonical spellings. Resolve once
+    // per entry so a walk with transcript protection attached does not repeat
+    // realpath syscalls for the same path.
+    let resolved = crate::sandbox::read_guard::canonicalize_for_check(path);
+    // Static namespace predicate: any `<ns>/state/<protected leaf>` anywhere
+    // in the walk is host-reserved, not only the configured state root's tree
+    // (nested projects/previous external roots would otherwise stay readable).
+    if crate::tools::subagent::is_protected_subagent_state_path_with_resolved(path, &resolved) {
+        return false;
+    }
+    if protected_transcripts.is_none() && guard.is_empty() {
+        return true;
+    }
+    if protected_transcripts
+        .is_some_and(|transcripts| transcripts.protects_with_resolved(path, &resolved))
+    {
+        return false;
+    }
+    guard.check_with_resolved(path, &resolved).is_ok()
 }
 
 #[derive(Clone)]
@@ -756,6 +781,11 @@ pub struct ToolExecutionState {
     pub(crate) host_path_policy: Option<HostPathPolicy>,
     /// Host history rules inherited by workers and used on model-facing copies.
     pub(crate) model_history_projection: Option<crate::compaction::ModelHistoryProjection>,
+    /// Engine-installed protected sub-agent state scope, independent of any
+    /// host history projection. `ToolContext::protected_subagent_transcripts`
+    /// prefers this over the projection copy.
+    pub(crate) protected_subagent_state:
+        Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
     pub(crate) omit_legacy_context_updates: bool,
     /// When true, this tool context belongs to a standalone/background runtime
     /// that must not participate in attached-run inference ownership or trigger
@@ -796,6 +826,21 @@ impl std::ops::DerefMut for ToolContext {
 }
 
 impl ToolContext {
+    /// Raw sub-agent transcript protection attached by the host projection,
+    /// shared cheaply (one `Arc` clone, no path-list copy) by directory/file-search/
+    /// project-map walkers and git path gates.
+    pub(crate) fn protected_subagent_transcripts(
+        &self,
+    ) -> Option<Arc<crate::tools::subagent::ProtectedTranscripts>> {
+        if let Some(scope) = self.protected_subagent_state.clone() {
+            return Some(scope);
+        }
+        self.model_history_projection
+            .as_ref()?
+            .subagent_transcripts
+            .clone()
+    }
+
     /// Limit explicit search to the configured provider. Native-provider search,
     /// fallback providers and HTTP redirects are disabled for this context.
     #[must_use]
@@ -892,6 +937,7 @@ impl ToolContext {
                 tool_result_read_policy: None,
                 host_path_policy: None,
                 model_history_projection: None,
+                protected_subagent_state: None,
                 omit_legacy_context_updates: false,
                 runtime_thread_inference_unrelated: false,
                 search_configured_only: false,
@@ -1238,12 +1284,53 @@ impl ToolContext {
         ))
     }
 
+    /// Shared in-process read boundary for model-facing raw reads that do not
+    /// pass through `resolve_path`/`resolve_read_path` (sub-agent
+    /// `resident_file`, LSP diagnostics/definitions). Preserves the historical
+    /// host-policy semantics while refusing protected state and read-guarded
+    /// files.
+    pub(crate) fn check_model_read_boundary(
+        &self,
+        path: &Path,
+        tool: &str,
+    ) -> Result<(), ToolError> {
+        if let Some(policy) = self.host_path_policy.as_ref()
+            && !policy.allows_discovered_path(path)
+        {
+            return Err(ToolError::permission_denied(
+                "This path is reserved for the host.",
+            ));
+        }
+        if crate::tools::subagent::is_protected_subagent_state_path(path)
+            || self
+                .protected_subagent_transcripts()
+                .is_some_and(|transcripts| transcripts.protects(path))
+        {
+            return Err(ToolError::permission_denied(
+                "The raw sub-agent transcript is reserved for the host.",
+            ));
+        }
+        if let Err(mut denial) = crate::sandbox::read_guard::active().check(path) {
+            denial.requested = path.to_path_buf();
+            let message = denial.message(tool);
+            tracing::warn!(
+                target: "codewhale::sandbox::read_guard",
+                requested = %denial.requested.display(),
+                via_symlink = denial.via_symlink,
+                tool,
+                "sandbox read deny-list refused a read"
+            );
+            return Err(ToolError::permission_denied(message));
+        }
+        Ok(())
+    }
+
     fn resolve_candidate_path(&self, candidate: PathBuf) -> Result<PathBuf, ToolError> {
-        if self
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_ref())
-            .is_some_and(|transcripts| transcripts.protects(&candidate))
+        if crate::tools::subagent::is_protected_subagent_state_path(&candidate)
+            || self
+                .protected_subagent_transcripts()
+                .as_deref()
+                .is_some_and(|transcripts| transcripts.protects(&candidate))
         {
             return Err(ToolError::permission_denied(
                 "The raw sub-agent transcript is reserved for the host.",
@@ -1449,6 +1536,66 @@ impl ToolContext {
     /// Set the namespace used for session-scoped tool state.
     pub fn with_state_namespace(mut self, namespace: impl Into<String>) -> Self {
         self.state_namespace = namespace.into();
+        self
+    }
+
+    /// Install the engine-equivalent default protected sub-agent state scope
+    /// for standalone contexts that do not pass through `Engine::new`
+    /// (ACP/MCP servers). Materializes protected state, installs the effective
+    /// scope, and extends the context's shell manager deny paths.
+    #[must_use]
+    pub fn with_default_protected_state(mut self) -> Self {
+        if self.protected_subagent_state.is_none() {
+            let scope = std::sync::Arc::new(crate::tools::subagent::ProtectedTranscripts::new(
+                self.workspace.clone(),
+                self.state_namespace.clone(),
+            ));
+            if let Err(err) = scope.ensure_protected_state_files() {
+                tracing::warn!(
+                    target: "subagent",
+                    %err,
+                    "failed to materialize protected sub-agent state for standalone tool context"
+                );
+            }
+            let active_paths = scope.read_guard_paths();
+            // Match Engine::new: standalone ACP/MCP/workflow contexts must
+            // also extend the process-wide guard for active-guard-only
+            // consumers (mentions, cache-maximal working-set reads).
+            crate::sandbox::read_guard::extend_active_subtrees(&active_paths);
+            let shell_denied = scope.shell_deny_paths();
+            match self.shell_manager.lock() {
+                Ok(mut manager) => manager.extend_denied_read_subpaths(shell_denied),
+                Err(poisoned) => {
+                    poisoned
+                        .into_inner()
+                        .extend_denied_read_subpaths(shell_denied);
+                }
+            }
+            self.protected_subagent_state = Some(scope);
+        }
+        self
+    }
+
+    /// Extend the context's shell denied-read masks with the configured
+    /// process read deny-list subtree paths (`Config::read_denylist`), without
+    /// replacing any masks already installed (such as the protected
+    /// sub-agent state paths from [`Self::with_default_protected_state`]).
+    /// Process-wide in-process tools still consult
+    /// `crate::sandbox::read_guard::set_active`.
+    #[must_use]
+    pub fn with_configured_read_denylist(
+        self,
+        denylist: &crate::sandbox::read_guard::ReadDenylist,
+    ) -> Self {
+        let denied = denylist.subtree_paths();
+        if !denied.is_empty() {
+            match self.shell_manager.lock() {
+                Ok(mut manager) => manager.extend_denied_read_subpaths(denied),
+                Err(poisoned) => {
+                    poisoned.into_inner().extend_denied_read_subpaths(denied);
+                }
+            }
+        }
         self
     }
 

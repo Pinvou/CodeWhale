@@ -2114,6 +2114,20 @@ async fn enqueue_run_task(
     task_manager: &SharedTaskManager,
 ) {
     let workspace = automation.cwds.first().cloned();
+    if let Some(path) = workspace.as_ref().filter(|path| !path.is_absolute()) {
+        tracing::warn!(
+            automation = %automation.id,
+            workspace = %path.display(),
+            "refusing persisted relative automation workspace"
+        );
+        run.status = AutomationRunStatus::Failed;
+        run.ended_at = Some(Utc::now());
+        run.error = Some(format!(
+            "Invalid persisted automation workspace `{}`: workspace must be an absolute path",
+            path.display()
+        ));
+        return;
+    }
 
     let new_task = NewTaskRequest {
         prompt: automation.prompt.clone(),
@@ -2281,8 +2295,26 @@ async fn fire_due_triggers_shared(
     };
 
     for mut trigger in due_triggers {
-        // Phase 2: enqueue without holding the lock.
+        // Phase 2: enqueue without holding the lock. A pre-upgrade record
+        // carrying a relative workspace is refused instead of re-resolved
+        // against the process cwd.
         let workspace = trigger.workspace.clone();
+        if let Some(path) = workspace.as_ref().filter(|path| !path.is_absolute()) {
+            tracing::warn!(
+                trigger = %trigger.trigger_id,
+                workspace = %path.display(),
+                "refusing persisted relative delayed-trigger workspace"
+            );
+            trigger.status = DelayedTriggerStatus::Failed;
+            trigger.fired_at = Some(Utc::now());
+            trigger.error = Some(format!(
+                "Invalid persisted workspace `{}`: workspace must be an absolute path",
+                path.display()
+            ));
+            let manager = automations.lock().await;
+            manager.save_trigger(&trigger)?;
+            continue;
+        }
         let new_task = NewTaskRequest {
             prompt: trigger.message.clone(),
             model: None,
@@ -2788,10 +2820,12 @@ mod tests {
     }
 
     fn automation_task_config(root: PathBuf) -> TaskManagerConfig {
+        let default_workspace = root.join("workspace");
+        let _ = fs::create_dir_all(&default_workspace);
         TaskManagerConfig {
             data_dir: root,
             worker_count: 1,
-            default_workspace: PathBuf::from("."),
+            default_workspace,
             default_model: "deepseek-v4-flash".to_string(),
             default_mode: "plan".to_string(),
             allow_shell: true,
@@ -4336,6 +4370,70 @@ model = "private-model"
         assert!(legacy_after.task_id.is_none());
         drop(manager);
         task_manager.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enqueue_run_task_refuses_persisted_relative_workspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tasks = TaskManager::start_with_executor(
+            automation_task_config(dir.path().join("tasks")),
+            Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let mut record = automation_record_with_settings(None, None, None, None);
+        record.cwds = vec![PathBuf::from("relative/ws")];
+        let mut run = queued_run_for(&record);
+        enqueue_run_task(&record, &mut run, &tasks).await;
+        assert_eq!(run.status, AutomationRunStatus::Failed);
+        assert!(run.ended_at.is_some());
+        let error = run.error.as_deref().unwrap_or("");
+        assert!(
+            error.contains("absolute path"),
+            "relative persisted workspace must fail closed: {error}"
+        );
+        assert!(
+            tasks.list_tasks(None).await.is_empty(),
+            "no task may be enqueued from a relative persisted workspace"
+        );
+        tasks.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_trigger_refuses_persisted_relative_workspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tasks = TaskManager::start_with_executor(
+            automation_task_config(dir.path().join("tasks")),
+            Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let manager = AutomationManager::open(dir.path().join("automations"))?;
+        let mut trigger = manager.create_trigger(CreateDelayedTriggerRequest {
+            fire_at: Utc::now() + Duration::hours(1),
+            message: "relative workspace continuation".to_string(),
+            workspace: Some(PathBuf::from("relative/ws")),
+            owner_session_id: Some("session-a".to_string()),
+            parent_trigger_id: None,
+        })?;
+        trigger.fire_at = Utc::now() - Duration::minutes(1);
+        manager.save_trigger(&trigger)?;
+        let shared = Arc::new(Mutex::new(manager));
+
+        fire_due_triggers_shared(&shared, &tasks).await?;
+
+        let manager = shared.lock().await;
+        let fired = manager.get_trigger(&trigger.trigger_id)?;
+        assert_eq!(fired.status, DelayedTriggerStatus::Failed);
+        assert!(fired.task_id.is_none());
+        let error = fired.error.as_deref().unwrap_or("");
+        assert!(
+            error.contains("absolute path"),
+            "relative persisted workspace must fail closed: {error}"
+        );
+        drop(manager);
+        assert!(tasks.list_tasks(None).await.is_empty());
+        tasks.shutdown();
         Ok(())
     }
 

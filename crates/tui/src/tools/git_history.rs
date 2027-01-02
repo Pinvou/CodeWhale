@@ -94,8 +94,15 @@ impl ToolSpec for GitLogTool {
         let until = optional_str(&input, "until")?.map(ToOwned::to_owned);
 
         let mut args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "log".to_string(),
             "--no-color".to_string(),
+            // Match diff/show: repo-configured external diff, textconv, and
+            // submodule log helpers must not run from a nominal history read.
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
             format!("--max-count={max_count}"),
             "--date=iso-strict".to_string(),
             "--pretty=format:%H%nAuthor: %an <%ae>%nDate: %ad%nSubject: %s%n".to_string(),
@@ -115,7 +122,12 @@ impl ToolSpec for GitLogTool {
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
-        let output = super::git::run_git_command(&git_ctx.working_dir, &args).await?;
+        let output = super::git::run_git_command_with_workspace(
+            &context.workspace,
+            &git_ctx.working_dir,
+            &args,
+        )
+        .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Ok(
@@ -213,17 +225,25 @@ impl ToolSpec for GitShowTool {
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
-        let rev = required_str(&input, "rev")?;
-        validate_git_rev(rev)?;
+        let rev = validate_git_rev(required_str(&input, "rev")?)?;
         let git_ctx = resolve_git_context(context, optional_str(&input, "path")?)?;
         let patch = optional_bool(&input, "patch", true)?;
         let stat = optional_bool(&input, "stat", true)?;
         let unified = optional_u64(&input, "unified", DEFAULT_UNIFIED)?.min(MAX_UNIFIED);
 
         let mut args = vec![
+            // Pin readable unicode paths, matching the status/diff pins: a repo config `core.quotepath=true` would otherwise C-quote non-ASCII filenames.
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "show".to_string(),
+            // Explicit format: repository config `format.pretty` must not be
+            // able to select `%G?`-style placeholders that invoke gpg helpers
+            // during a nominally read-only show.
+            "--format=medium".to_string(),
             "--no-color".to_string(),
             "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
         ];
         if patch {
             args.push(format!("--unified={unified}"));
@@ -234,13 +254,23 @@ impl ToolSpec for GitShowTool {
             args.push("--stat".to_string());
         }
         args.push(rev.to_string());
-        if let Some(pathspec) = &git_ctx.pathspec {
+        let exclusions =
+            super::git::guard_git_output_paths(context, &git_ctx.working_dir, Some(rev)).await?;
+        if git_ctx.pathspec.is_some() || !exclusions.is_empty() {
             args.push("--".to_string());
-            args.push(pathspec.display().to_string());
+            if let Some(pathspec) = &git_ctx.pathspec {
+                args.push(pathspec.display().to_string());
+            }
+            args.extend(exclusions);
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
-        let output = super::git::run_git_command(&git_ctx.working_dir, &args).await?;
+        let output = super::git::run_git_command_with_workspace(
+            &context.workspace,
+            &git_ctx.working_dir,
+            &args,
+        )
+        .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Ok(ToolResult::error(format!(
@@ -354,8 +384,7 @@ impl ToolSpec for GitBlameTool {
             ToolError::invalid_input(format!("Path has no parent directory: {path_str}"))
         })?;
         let pathspec = pathspec_from(working_dir, &resolved_path);
-        let rev = optional_str(&input, "rev")?.unwrap_or("HEAD");
-        validate_git_rev(rev)?;
+        let rev = validate_git_rev(optional_str(&input, "rev")?.unwrap_or("HEAD"))?;
         let start_line = optional_u64(&input, "start_line", DEFAULT_BLAME_START_LINE)?.max(1);
         let max_lines = optional_u64(&input, "max_lines", DEFAULT_BLAME_MAX_LINES)?
             .clamp(1, MAX_BLAME_MAX_LINES);
@@ -363,8 +392,16 @@ impl ToolSpec for GitBlameTool {
         let porcelain = optional_bool(&input, "porcelain", false)?;
 
         let mut args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
             "blame".to_string(),
             "--date=iso".to_string(),
+            // Repo-configured textconv must not inject protected transcript
+            // bytes through an ordinary blamed file, matching diff/show.
+            "--no-textconv".to_string(),
+            // Do not print historical filenames from before a rename out of
+            // the protected archive (e.g. `^abc .codewhale/state/... (…)`).
+            "--no-follow".to_string(),
             format!("-L{start_line},{end_line}"),
         ];
         if porcelain {
@@ -375,7 +412,9 @@ impl ToolSpec for GitBlameTool {
         args.push(pathspec.display().to_string());
 
         let command_str = format_command(working_dir, &args);
-        let output = super::git::run_git_command(working_dir, &args).await?;
+        let output =
+            super::git::run_git_command_with_workspace(&context.workspace, working_dir, &args)
+                .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Ok(ToolResult::error(format!(
@@ -415,6 +454,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
     let workspace = canonical_or_workspace(&context.workspace);
     let mut working_dir = workspace.clone();
     let mut pathspec = None;
+    let mut single_file_scope = false;
 
     if let Some(raw) = path {
         let resolved = context.resolve_path(raw)?;
@@ -428,12 +468,34 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
             working_dir = resolved;
             pathspec = Some(PathBuf::from("."));
         } else {
+            single_file_scope = metadata.is_file();
             let parent = resolved.parent().ok_or_else(|| {
                 ToolError::invalid_input(format!("Path has no parent directory: {raw}"))
             })?;
             working_dir = parent.to_path_buf();
             pathspec = Some(pathspec_from(&working_dir, &resolved));
         }
+    }
+
+    // Directory-scoped `log`/`show` runs rooted at or below the protected
+    // transcript subtree are refused for parity with the status resolver: the
+    // gating belongs at the resolver so a future pathspec cannot walk the
+    // archive. As with the status resolver, the reach predicate canonicalizes
+    // (and lexically normalizes) both sides so a symlinked/non-normalized
+    // state root still fires. A single ordinary file inside the state
+    // directory (for example a tracked `.codewhale/state/constitution.json`)
+    // stays admitted: its narrow pathspec names only that file, and protected
+    // files are already refused by `context.resolve_path` before this line.
+    // `git blame` does not go through this resolver at all — it resolves the
+    // file path directly through `context.resolve_path`, which likewise
+    // refuses protected archive and state-file paths.
+    if !single_file_scope
+        && let Some(transcripts) = context.protected_subagent_transcripts()
+        && transcripts.scoped_status_reveals_transcripts(&working_dir)
+    {
+        return Err(ToolError::permission_denied(
+            "The raw sub-agent transcript is reserved for the host.",
+        ));
     }
 
     if !working_dir.exists() {
@@ -449,7 +511,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
     })
 }
 
-fn validate_git_rev(rev: &str) -> Result<(), ToolError> {
+fn validate_git_rev(rev: &str) -> Result<&str, ToolError> {
     let trimmed = rev.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(
@@ -474,7 +536,9 @@ fn validate_git_rev(rev: &str) -> Result<(), ToolError> {
             "git revision must not contain control characters".to_string(),
         ));
     }
-    Ok(())
+    // Return the normalized spelling so callers pass exactly the revision
+    // that was validated (leading/trailing whitespace never reaches git).
+    Ok(trimmed)
 }
 
 fn canonical_or_workspace(workspace: &Path) -> PathBuf {
@@ -698,6 +762,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_history_scoped_into_the_state_directory_refuses() {
+        use crate::compaction::ModelHistoryProjection;
+
+        let workspace = tempdir().expect("tempdir");
+        let root = workspace.path();
+        let state = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "{}").expect("write");
+        fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write");
+        if git_available() {
+            init_git_repo(root);
+        }
+
+        let state_root = root.to_path_buf();
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                state_root.clone(),
+                context.state_namespace.clone(),
+            ),
+        );
+
+        let err = resolve_git_context(&context, Some(".codewhale/state"))
+            .err()
+            .expect("scoped history at the state directory must refuse");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "expected a permission refusal, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "scoped history at the state directory must refuse: {err:?}"
+        );
+
+        let err = resolve_git_context(
+            &context,
+            Some(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+        )
+        .err()
+        .expect("a file inside the archive must refuse");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "a file inside the archive must refuse: {err:?}"
+        );
+
+        resolve_git_context(&context, None).expect("workspace-root history stays admitted");
+        resolve_git_context(&context, Some(".codewhale"))
+            .expect("`.codewhale`-scoped history stays admitted");
+
+        // A single ordinary tracked state file narrows the pathspec to that
+        // file, so it stays admitted even though its parent is the state
+        // directory.
+        resolve_git_context(&context, Some(".codewhale/state/constitution.json"))
+            .expect("a scoped ordinary state file stays admitted for history");
+
+        let bare = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        resolve_git_context(&bare, Some(".codewhale/state"))
+            .expect("a projection-less context keeps the historical behavior");
+    }
+
+    #[tokio::test]
+    async fn git_blame_refuses_protected_transcript_archive_and_state_file() {
+        use crate::compaction::ModelHistoryProjection;
+
+        let workspace = tempdir().expect("tempdir");
+        let root = workspace.path();
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir");
+        fs::write(archive.join("abc123.jsonl"), "{}").expect("write transcript");
+        fs::write(root.join(".codewhale/state/subagents.v1.json"), "{}").expect("write state");
+
+        let state_root = root.to_path_buf();
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(state_root, context.state_namespace.clone()),
+        );
+
+        for path in [
+            ".codewhale/state/subagent-transcripts/abc123.jsonl",
+            ".codewhale/state/subagents.v1.json",
+        ] {
+            let err = GitBlameTool
+                .execute(json!({ "path": path }), &context)
+                .await
+                .expect_err("blame on a protected file must refuse");
+            assert!(
+                err.to_string().contains("reserved for the host"),
+                "blame on {path} must refuse: {err:?}"
+            );
+        }
+
+        if !git_available() {
+            return;
+        }
+        // A sibling ordinary state file stays blamed normally.
+        let ordinary = root.join(".codewhale/state/constitution.json");
+        fs::write(&ordinary, "line one\n").expect("write ordinary");
+        init_git_repo(root);
+        commit_all(root, "init");
+        let result = GitBlameTool
+            .execute(
+                json!({ "path": ".codewhale/state/constitution.json" }),
+                &context,
+            )
+            .await
+            .expect("ordinary state file blame executes");
+        assert!(result.success, "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn git_log_pins_diff_helper_defenses_and_normalizes_revision() {
+        assert_eq!(validate_git_rev("  HEAD \n").expect("trimmed rev"), "HEAD");
+        assert!(validate_git_rev(" \t ").is_err());
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
+        commit_all(tmp.path(), "first");
+        let ctx = ToolContext::new(tmp.path());
+        let result = GitLogTool.execute(json!({}), &ctx).await.expect("execute");
+        assert!(result.success, "{}", result.content);
+        let command = result
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("command"))
+            .and_then(Value::as_str)
+            .expect("command metadata");
+        for flag in ["--no-ext-diff", "--no-textconv", "--submodule=short"] {
+            assert!(
+                command.contains(flag),
+                "git log argv must pin {flag}: {command}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn git_blame_errors_for_non_file_path() {
         if !git_available() {
             return;
@@ -712,5 +915,106 @@ mod tests {
             .await
             .expect_err("directory path should fail");
         assert!(matches!(result, ToolError::InvalidInput { .. }));
+    }
+
+    #[tokio::test]
+    async fn git_show_overrides_repository_format_pretty() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
+        commit_all(tmp.path(), "first");
+        run_git(
+            tmp.path(),
+            &["config", "format.pretty", "format:REPO_FORMAT_INJECTED%n"],
+        );
+
+        let ctx = ToolContext::new(tmp.path());
+        let result = GitShowTool
+            .execute(json!({ "rev": "HEAD", "stat": false }), &ctx)
+            .await
+            .expect("execute");
+        assert!(result.success, "{}", result.content);
+        assert!(
+            !result.content.contains("REPO_FORMAT_INJECTED"),
+            "repository format.pretty must not control git show output: {}",
+            result.content
+        );
+        assert!(result.content.contains("first"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn git_blame_refuses_repo_ignore_revs_file_pointing_at_protected_state() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(
+            state.join("abc.jsonl"),
+            "{\"agent_id\":\"SECRET_AGENT_ID_XYZ\"}\n",
+        )
+        .expect("write transcript");
+        fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
+        commit_all(tmp.path(), "first");
+        run_git(
+            tmp.path(),
+            &[
+                "config",
+                "blame.ignoreRevsFile",
+                ".codewhale/state/subagent-transcripts/abc.jsonl",
+            ],
+        );
+
+        let ctx = ToolContext::new(tmp.path());
+        let err = GitBlameTool
+            .execute(
+                json!({ "path": "file.txt", "start_line": 1, "max_lines": 10 }),
+                &ctx,
+            )
+            .await
+            .expect_err("repo config reading protected state must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("protected sub-agent state"), "{msg}");
+        assert!(
+            !msg.contains("SECRET_AGENT_ID_XYZ"),
+            "protected content must not echo through blame: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_show_excludes_dynamic_temp_ledger_paths() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        let state = tmp.path().join(".codewhale/state");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("subagents.v1.999.1.tmp"), "TEMP_LEDGER_SECRET").expect("write temp");
+        commit_all(tmp.path(), "add temp ledger");
+        fs::remove_file(state.join("subagents.v1.999.1.tmp")).expect("remove temp");
+        commit_all(tmp.path(), "remove temp");
+
+        let ctx = ToolContext::new(tmp.path().to_path_buf()).with_default_protected_state();
+        let result = GitShowTool
+            .execute(json!({ "rev": "HEAD", "stat": false }), &ctx)
+            .await
+            .expect("execute");
+        assert!(result.success, "{}", result.content);
+        assert!(
+            !result.content.contains("TEMP_LEDGER_SECRET"),
+            "temp ledger content leaked: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("subagents.v1.999.1.tmp"),
+            "temp ledger path leaked: {}",
+            result.content
+        );
     }
 }

@@ -2761,6 +2761,31 @@ fn read_workflow_source_path(
             "Failed to resolve workflow source_path '{path}': {err}"
         ))
     })?;
+    // Protected transcripts and the sandbox read deny-list apply even in
+    // trust mode, matching file tools' `resolve_candidate_path`: reading a
+    // workflow source must not become a side door into host-reserved
+    // transcripts or credential files.
+    if crate::tools::subagent::is_protected_subagent_state_path(&canonical)
+        || context
+            .protected_subagent_transcripts()
+            .is_some_and(|transcripts| transcripts.protects(&canonical))
+    {
+        return Err(ToolError::permission_denied(
+            "The raw sub-agent transcript is reserved for the host.",
+        ));
+    }
+    if let Err(mut denial) = crate::sandbox::read_guard::active().check(&canonical) {
+        denial.requested = PathBuf::from(path);
+        let message = denial.message("workflow");
+        tracing::warn!(
+            target: "codewhale::sandbox::read_guard",
+            requested = %denial.requested.display(),
+            via_symlink = denial.via_symlink,
+            tool = "workflow",
+            "sandbox read deny-list refused a read"
+        );
+        return Err(ToolError::permission_denied(message));
+    }
     if !context.trust_mode {
         let workspace = context
             .workspace
@@ -5660,6 +5685,37 @@ mod tests {
             !tmp.path().join(".codewhale").join("reports").exists(),
             "running runs must not leave report files"
         );
+    }
+
+    #[test]
+    fn source_path_refuses_protected_transcript_paths_even_in_trust_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let archive = workspace.join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("archive directory");
+        let transcript = archive.join("abc123.jsonl");
+        std::fs::write(&transcript, "{}").expect("write transcript");
+        let state_file = workspace.join(".codewhale/state/subagents.v1.json");
+        std::fs::write(&state_file, "{}").expect("write state ledger");
+
+        let mut context = ToolContext::new(workspace.clone()).with_trust_mode(true);
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(workspace.clone(), "host-session".to_string()),
+        );
+
+        for protected in [&transcript, &state_file] {
+            let err = read_workflow_source_path(protected.to_str().expect("utf8 path"), &context)
+                .expect_err("protected transcript paths must be refused");
+            assert!(
+                matches!(err, ToolError::PermissionDenied { .. }),
+                "expected a permission refusal, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("reserved for the host"),
+                "protected transcript paths must refuse: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -11310,5 +11366,31 @@ FINAL RECEIPT
         crate::retry_status::clear();
         crate::retry_status::clear_rate_limit();
         guard
+    }
+
+    #[test]
+    fn source_path_admits_ordinary_state_siblings_and_refuses_read_guarded_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let state_dir = workspace.join(".codewhale/state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let ordinary = state_dir.join("ordinary.workflow.js");
+        std::fs::write(&ordinary, "phase('scan');\n").expect("write ordinary workflow");
+        let env_file = workspace.join(".env");
+        std::fs::write(&env_file, "SECRET=1\n").expect("write .env");
+
+        let mut context = ToolContext::new(workspace.clone()).with_trust_mode(true);
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(workspace.clone(), "host-session".to_string()),
+        );
+        let source = read_workflow_source_path(ordinary.to_str().expect("utf8 path"), &context)
+            .expect("ordinary state siblings must remain readable as workflow sources");
+        assert!(source.source.contains("phase('scan')"));
+
+        let err = read_workflow_source_path(".env", &context)
+            .expect_err("read-guarded credential files must be refused");
+        assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
+        assert!(err.to_string().contains("deny-list"), "{err}");
     }
 }

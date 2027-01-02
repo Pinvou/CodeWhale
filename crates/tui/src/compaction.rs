@@ -86,7 +86,8 @@ pub struct ModelHistoryProjection {
     request: Option<std::sync::Arc<RequestHistoryProjection>>,
     legacy_resume_prompt: Option<std::sync::Arc<ResumePromptProjection>>,
     receipt_version: Option<u64>,
-    pub(crate) subagent_transcripts: Option<crate::tools::subagent::ProtectedTranscripts>,
+    pub(crate) subagent_transcripts:
+        Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 }
 
 type MessageProjection = dyn Fn(&mut [Message]) + Send + Sync;
@@ -156,17 +157,35 @@ impl ModelHistoryProjection {
         self.receipt_version
     }
 
-    /// Protect a host-owned sub-agent archive. Its primary session may read
-    /// the projected transcript. Delegates and other sessions still apply
-    /// the host projection to their own model-facing history.
+    /// Protect a host-owned sub-agent archive and state ledger.
+    ///
+    /// Scope: hides the archive subtree (`subagent-transcripts/`), the
+    /// persisted ledger (`subagents.v1.json`), the protected ledger staging
+    /// directory, and legacy `.deepseek/state` copies from tool walks, direct
+    /// reads, git/github output, working-set recording/prompt rendering, and
+    /// the `/init` static boundary. Its primary session may still read the
+    /// projected transcript; delegates and other sessions keep the host
+    /// projection.
+    ///
+    /// Side effects: `Engine::new` materializes the archive, staging
+    /// directory, and a valid empty ledger (or copies an existing legacy
+    /// ledger) before shell startup with private permissions on Unix, and
+    /// unions the protected spellings into the shell denied-read paths.
+    /// Shell-mask enforcement requires an active OS wrapper (macOS Seatbelt,
+    /// or Linux with `prefer_bwrap = true`); `DangerFullAccess`, default Linux,
+    /// Windows, and external sandbox backends do not apply the mask.
+    ///
+    /// `Engine::new` also installs an equivalent default scope from the
+    /// configured `subagent_state_root` when no host projection scope is
+    /// attached, so standalone CodeWhale sessions are protected by default;
+    /// an explicitly attached projection scope takes precedence.
     pub fn with_protected_subagent_transcripts(
         mut self,
         state_root: PathBuf,
         owner_session_id: String,
     ) -> Self {
-        self.subagent_transcripts = Some(crate::tools::subagent::ProtectedTranscripts::new(
-            state_root,
-            owner_session_id,
+        self.subagent_transcripts = Some(std::sync::Arc::new(
+            crate::tools::subagent::ProtectedTranscripts::new(state_root, owner_session_id),
         ));
         self
     }

@@ -337,9 +337,34 @@ impl TasksTool {
             .task_manager
             .as_ref()
             .ok_or_else(|| ToolError::not_available("TaskManager is not attached"))?;
-        let workspace = optional_str(input, "workspace")?
-            .map(PathBuf::from)
-            .unwrap_or_else(|| context.workspace.clone());
+        let workspace = match optional_str(input, "workspace")?.map(PathBuf::from) {
+            Some(workspace) => {
+                crate::utils::absolute_workspace_path(&workspace, &context.workspace)
+            }
+            None => {
+                crate::utils::absolute_workspace_path(std::path::Path::new("."), &context.workspace)
+            }
+        };
+        let trust_mode = optional_bool_opt(input, "trust_mode")?;
+        if context.protected_subagent_transcripts().is_some()
+            && crate::utils::workspace_conflicts_with_protected_state(
+                &workspace,
+                &context.workspace,
+            )
+        {
+            return Err(ToolError::permission_denied(
+                "task workspace cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
+            ));
+        }
+        if context.protected_subagent_transcripts().is_some()
+            && trust_mode == Some(true)
+            && crate::sandbox::read_guard::canonicalize_for_check(&workspace)
+                != crate::sandbox::read_guard::canonicalize_for_check(&context.workspace)
+        {
+            return Err(ToolError::permission_denied(
+                "a trusted task workspace must match the current workspace while protected sub-agent state is active",
+            ));
+        }
         let prompt = required_str(input, "prompt")?.to_string();
         let req = NewTaskRequest {
             prompt: prompt.clone(),
@@ -351,7 +376,7 @@ impl TasksTool {
             // Authority declarations: read strictly. A malformed value that
             // silently reads as "unset" is a restriction that evaporates.
             allow_shell: optional_bool_opt(input, "allow_shell")?,
-            trust_mode: optional_bool_opt(input, "trust_mode")?,
+            trust_mode,
             auto_approve: optional_bool_opt(input, "auto_approve")?,
             owner_session_id: Some(context.state_namespace.clone()),
         };
@@ -623,13 +648,13 @@ impl TasksTool {
         let branch = git_output(&context.workspace, &["rev-parse", "--abbrev-ref", "HEAD"])
             .await
             .ok();
-        let diff = git_output(&context.workspace, &["diff", "--binary", "--no-color"]).await?;
+        let diff = guarded_diff_output(context, &["--binary"]).await?;
         if diff.trim().is_empty() {
             return Ok(ToolResult::error(
                 "No working-tree diff to record as an attempt.",
             ));
         }
-        let changed_files = git_output(&context.workspace, &["diff", "--name-only"])
+        let changed_files = guarded_diff_output(context, &["--name-only"])
             .await?
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -1117,6 +1142,37 @@ fn task_id_from_input_or_context(
         .ok_or_else(|| {
             ToolError::invalid_input("task_id is required when no durable task is active")
         })
+}
+
+/// Run a read-only `git diff` variant under the shared protected-state guard:
+/// pathspec exclusions, repo-config helper pins, and the scrubbed runner env.
+async fn guarded_diff_output(
+    context: &ToolContext,
+    extra_args: &[&str],
+) -> Result<String, ToolError> {
+    let exclusions = super::git::guard_git_output_paths(context, &context.workspace, None).await?;
+    let mut args = vec![
+        "-c".to_string(),
+        "core.quotepath=false".to_string(),
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--submodule=short".to_string(),
+    ];
+    args.extend(extra_args.iter().map(|arg| (*arg).to_string()));
+    if !exclusions.is_empty() {
+        args.push("--".to_string());
+        args.extend(exclusions);
+    }
+    let out = super::git::run_git_command(&context.workspace, &args).await?;
+    if !out.status.success() {
+        return Err(ToolError::execution_failed(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
 async fn git_output(workspace: &Path, args: &[&str]) -> Result<String, ToolError> {

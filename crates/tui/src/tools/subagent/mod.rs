@@ -187,6 +187,7 @@ fn read_bounded_resident_context(
     raw_path: &str,
 ) -> Result<ResidentContext, ToolError> {
     let path = crate::tools::spec::resolve_strict_authority_path(context, raw_path)?;
+    context.check_model_read_boundary(&path, "agent resident_file")?;
     let metadata = std::fs::metadata(&path).map_err(|error| {
         ToolError::invalid_input(format!(
             "resident_file '{}' is not a readable workspace file: {error}",
@@ -354,10 +355,15 @@ const SUBAGENT_CHECKPOINT_MESSAGE_BUDGET_BYTES: usize = 256 * 1024;
 /// useful without pinning a whole unbounded transcript in RAM.
 const SUBAGENT_TRANSCRIPT_MESSAGE_BUDGET_BYTES: usize = 1024 * 1024;
 const SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION: u32 = 1;
-const SUBAGENT_TRANSCRIPT_ARTIFACT_DIR: &str = "subagent-transcripts";
+pub(crate) const SUBAGENT_TRANSCRIPT_ARTIFACT_DIR: &str = "subagent-transcripts";
 const SUBAGENT_STATE_SCHEMA_VERSION: u32 = 1;
-const SUBAGENT_STATE_FILE: &str = "subagents.v1.json";
+pub(crate) const SUBAGENT_STATE_FILE: &str = "subagents.v1.json";
+pub(crate) const SUBAGENT_STATE_STAGING_DIR: &str = "subagent-state-staging";
 const SUBAGENT_STATE_LOCK_FILE: &str = "subagents.v1.lock";
+/// Upper bound on a legacy `.deepseek/state/subagents.v1.json` payload copied
+/// forward by `ensure_state_ledger_file`; an oversized legacy file is refused
+/// instead of being read unboundedly into memory.
+const MAX_LEGACY_SUBAGENT_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 const SUBAGENT_RESTART_REASON: &str = "Interrupted by process restart";
 const SUBAGENT_SESSION_CLOSED_REASON: &str = "Interrupted: parent session closed";
 #[cfg(test)]
@@ -3360,8 +3366,15 @@ pub const COORDINATION_LOCK_TIMEOUT_MARKER: &str =
 impl CoordinationProcessLock {
     fn acquire(state_root: &Path) -> Result<Self> {
         let requested_root = normalize_subagent_workspace(state_root);
+        let requested_lock_path =
+            subagent_state_directory(&requested_root).join(SUBAGENT_STATE_LOCK_FILE);
+        // Check for an existing symlinked `.codewhale`/`state` parent BEFORE
+        // creating directories: creating first would follow a workspace
+        // symlink and create state outside the workspace, defeating the
+        // guard below.
+        reject_root_relative_symlinks(&requested_root, &requested_lock_path)?;
         let lock_dir = subagent_state_directory(&requested_root);
-        fs::create_dir_all(&lock_dir)?;
+        create_private_dir_all(&requested_root, &lock_dir)?;
         // Creating a missing root can change its canonical spelling on
         // Windows (for example by adding a `\\?\` prefix). Re-resolve both
         // sides before checking containment.
@@ -4701,11 +4714,17 @@ impl SubAgentManager {
 
     fn require_coordination_process_lock(mut self) -> Self {
         self.coordination_process_lock_required = true;
-        *self
-            .coordination_process_lock
-            .get_mut()
-            .expect("coordination lock slot poisoned") =
-            CoordinationProcessLock::acquire(&self.state_root).ok();
+        // Never materialize a missing state root (or a typo'd workspace path)
+        // just to probe the coordination lock; acquisition creates the state
+        // directory chain, and Engine construction separately refuses to
+        // create a missing root.
+        if normalize_subagent_workspace(&self.state_root).is_dir() {
+            *self
+                .coordination_process_lock
+                .get_mut()
+                .expect("coordination lock slot poisoned") =
+                CoordinationProcessLock::acquire(&self.state_root).ok();
+        }
         self
     }
 
@@ -4790,6 +4809,74 @@ impl SubAgentManager {
         // Routed through the governor so a rate-limit pause (gate capacity 0)
         // is not silently lifted by a runtime limit change.
         self.governor.set_max_capacity(launch_concurrency);
+    }
+
+    /// Re-anchor the manager after an engine-level workspace/session switch.
+    /// The previous workspace's in-memory fleet belongs to the old session
+    /// boundary; load the new root's persisted state (if any) and re-arm the
+    /// coordination lock against the new state root.
+    pub(crate) fn rebase_session_roots(&mut self, workspace: PathBuf, state_root: PathBuf) {
+        let workspace = normalize_subagent_workspace(&workspace);
+        let state_root = normalize_subagent_workspace(&state_root);
+        // `new_with_state_root` may have stored a caller-supplied non-canonical
+        // spelling (macOS `/var`, Windows `\\?\`, symlinked workspace). Compare
+        // normalized forms before taking the clear-and-reload branch so a
+        // no-op logical sync does not drop the live fleet and coordination lock.
+        if normalize_subagent_workspace(&self.workspace) == workspace
+            && normalize_subagent_workspace(&self.state_root) == state_root
+        {
+            return;
+        }
+        self.workspace = workspace;
+        self.state_root = state_root;
+        self.state_path = match default_state_path(&self.state_root) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::warn!(target: "subagent", ?err, "failed to resolve sub-agent state path after session sync");
+                None
+            }
+        };
+        // The old workspace's live fleet belongs to the previous session
+        // boundary: abort every running task before dropping its handle so a
+        // cleared agent cannot keep executing (and writing) behind the new
+        // session's back. Drop the session-scoped side maps in lockstep so no
+        // queued mail, approval, wake, resume, or occupancy state from the
+        // previous workspace survives the rebase.
+        for agent in self.agents.values_mut() {
+            if let Some(handle) = agent.task_handle.take() {
+                handle.abort();
+            }
+            release_resident_leases_for(&agent.id);
+        }
+        self.agents.clear();
+        self.worker_records.clear();
+        self.queued_mail.clear();
+        self.pending_follow_ups.clear();
+        self.resume_targets.clear();
+        self.child_approvals.clear();
+        self.woken_agents.clear();
+        self.in_flight_unbounded.clear();
+        self.persist_pending = false;
+        self.coordination = CoordinationLedger::default();
+        self.persist_sequence
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.coordination_process_lock = std::sync::Mutex::new(None);
+        if self.coordination_process_lock_required {
+            match CoordinationProcessLock::acquire(&self.state_root) {
+                Ok(lock) => {
+                    *self
+                        .coordination_process_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lock);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "subagent", %error, "this session cannot append to the shared coordination ledger after session sync");
+                }
+            }
+        }
+        if let Err(err) = self.load_state() {
+            tracing::warn!(target: "subagent", ?err, "failed to load sub-agent state after session sync");
+        }
     }
 
     /// Build the [`PersistedSubAgentState`] snapshot from the current fleet.
@@ -9295,6 +9382,73 @@ fn subagent_transcript_directory(state_root: &Path) -> PathBuf {
     subagent_state_directory(state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
 }
 
+/// Whether `path` names a protected sub-agent state path (the transcript
+/// archive directory, the persisted state ledger, or the protected staging
+/// directory used for atomic ledger writes), matched as a
+/// `<namespace>/state/<leaf>` component window anywhere in the path for both
+/// the canonical `.codewhale` layout and the legacy `.deepseek` layout.
+/// Case-insensitive on macOS/Windows (case-insensitive default filesystems),
+/// exact elsewhere. The lexical check is followed by a canonical-target check
+/// so a workspace opened through a symlink or `..` alias into the state tree
+/// cannot bypass the static `/init` filter.
+pub(crate) fn is_protected_subagent_state_path(path: &Path) -> bool {
+    let lexical = crate::sandbox::read_guard::normalize_lexically_for_check(path);
+    if is_protected_state_components(&lexical) {
+        return true;
+    }
+    let canonical = crate::sandbox::read_guard::canonicalize_for_check(path);
+    canonical != path && is_protected_state_components(&canonical)
+}
+
+/// Static protected-state predicate using a canonical target already resolved
+/// by the caller, so a discovery walk does not repeat realpath syscalls.
+pub(crate) fn is_protected_subagent_state_path_with_resolved(path: &Path, resolved: &Path) -> bool {
+    let lexical = crate::sandbox::read_guard::normalize_lexically_for_check(path);
+    is_protected_state_components(&lexical)
+        || (resolved != path && is_protected_state_components(resolved))
+}
+
+fn is_legacy_ledger_temp_name(component: &std::ffi::OsStr) -> bool {
+    component.to_str().is_some_and(|name| {
+        let folded = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_string()
+        };
+        folded.starts_with("subagents.v1.") && folded.ends_with(".tmp")
+    })
+}
+
+fn is_protected_state_leaf(component: &std::ffi::OsStr) -> bool {
+    subagent_state_component_matches(component, SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
+        || subagent_state_component_matches(component, SUBAGENT_STATE_FILE)
+        || subagent_state_component_matches(component, SUBAGENT_STATE_STAGING_DIR)
+        || is_legacy_ledger_temp_name(component)
+}
+
+fn is_protected_state_components(path: &Path) -> bool {
+    let components: Vec<&std::ffi::OsStr> = path
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    components.windows(3).any(|window| {
+        (subagent_state_component_matches(window[0], ".codewhale")
+            || subagent_state_component_matches(window[0], ".deepseek"))
+            && subagent_state_component_matches(window[1], "state")
+            && is_protected_state_leaf(window[2])
+    })
+}
+
+fn subagent_state_component_matches(component: &std::ffi::OsStr, expected: &str) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        component
+            .to_str()
+            .is_some_and(|text| text.eq_ignore_ascii_case(expected))
+    } else {
+        component == std::ffi::OsStr::new(expected)
+    }
+}
+
 /// Match the native archive path format without treating nearby workspace
 /// files as transcript receipts. The live reader additionally checks ownership.
 pub fn is_subagent_transcript_archive_path(path: &Path) -> bool {
@@ -9315,10 +9469,84 @@ fn subagent_transcript_artifact_relative_path(agent_id: &str) -> PathBuf {
     subagent_transcript_directory(Path::new("")).join(format!("{digest}.jsonl"))
 }
 
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn legacy_ledger_temp_files(state_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let folded = if cfg!(any(target_os = "macos", target_os = "windows")) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_string()
+            };
+            (folded.starts_with("subagents.v1.") && folded.ends_with(".tmp")).then(|| entry.path())
+        })
+        .collect()
+}
+
+/// `.codewhale/state` / `.deepseek/state` prefixes appearing in `path` itself
+/// (for workspaces opened at or below a protected state directory).
+fn enclosing_protected_state_directories(path: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let mut current = PathBuf::new();
+    let components: Vec<_> = path.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        let is_namespace = subagent_state_component_matches(component.as_os_str(), ".codewhale")
+            || subagent_state_component_matches(component.as_os_str(), ".deepseek");
+        if is_namespace
+            && let Some(next) = components.get(index + 1)
+            && subagent_state_component_matches(next.as_os_str(), "state")
+        {
+            let mut dir = current.clone();
+            dir.push(next.as_os_str());
+            push_unique(&mut directories, dir);
+        }
+    }
+    directories
+}
+
 #[derive(Clone)]
 pub(crate) struct ProtectedTranscripts {
     state_root: PathBuf,
+    /// `<state_root>/.codewhale/state` after lexical normalization (`.`,
+    /// `..`, and relative resolution), frozen at construction.
+    state_directory_literal: PathBuf,
+    /// `<state_root>/.codewhale/state` with symlinks resolved (best effort),
+    /// matching the canonical spelling the git resolvers pass as working dirs.
+    /// The canonical spelling is resolved best-effort once at construction and
+    /// frozen: a state root that materializes behind a symlink only after
+    /// construction is not matched, the same frozen posture `ReadDenylist`
+    /// documents for its rules.
+    state_directory: PathBuf,
+    /// Legacy `<state_root>/.deepseek/state` spellings, still read by the
+    /// migration loader and therefore protected alongside the canonical state.
+    legacy_state_directory_literal: PathBuf,
+    legacy_state_directory: PathBuf,
+    /// Additional enclosing `.codewhale/state` / `.deepseek/state` directories
+    /// when the workspace itself is rooted inside a protected state tree.
+    extra_state_directories: Vec<PathBuf>,
+    /// Literal and canonical spellings of every protected state path (archive
+    /// directory, persisted state ledger, protected staging directory, and
+    /// legacy archive/ledger), deduplicated in archive-then-ledger order and
+    /// frozen at construction.
+    protected_spellings: Vec<PathBuf>,
     owner_session_id: String,
+    /// Raw deny-list covering the archive directory, the persisted state file,
+    /// the protected staging directory, and the legacy archive/ledger as
+    /// subtree rules. Subtree matching is component-wise and matches the rule
+    /// root itself, so the state file's exact path is protected while ordinary
+    /// state siblings remain readable.
     raw_paths: crate::sandbox::read_guard::ReadDenylist,
 }
 
@@ -9330,20 +9558,546 @@ impl PartialEq for ProtectedTranscripts {
 
 impl ProtectedTranscripts {
     pub(crate) fn new(state_root: PathBuf, owner_session_id: String) -> Self {
-        let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(
-            false,
-            &[subagent_transcript_directory(&state_root)],
-            &[],
+        Self::new_with_extra_state_directories(state_root, owner_session_id, &[])
+    }
+
+    /// Construct a scope that additionally protects the leaves of
+    /// `extra_state_directories` (literal and canonical spellings). Used when
+    /// an engine rebinds its workspace/session: the previous workspace's
+    /// `.codewhale/state` / `.deepseek/state` tree stays protected even when
+    /// the new workspace is an ancestor containing it.
+    pub(crate) fn new_with_extra_state_directories(
+        state_root: PathBuf,
+        owner_session_id: String,
+        extra_state_directories: &[PathBuf],
+    ) -> Self {
+        let state_root = normalize_subagent_workspace(&state_root);
+        let state_root_literal =
+            crate::sandbox::read_guard::normalize_lexically_for_check(&state_root);
+        // A workspace-controlled symlink for `.codewhale/state` (or a leaf) can
+        // resolve to an ancestor of the workspace/state root (even `/`). Such
+        // a canonical spelling must never become a denied target: masking it
+        // would disable the entire shell sandbox, and it is not a location the
+        // host reserved. Only accept a canonical state directory when it is
+        // not the filesystem root and does not contain the state root.
+        let trusted_state_dir_canonical = |literal: &Path, canonical: &Path| -> PathBuf {
+            if canonical == literal {
+                return literal.to_path_buf();
+            }
+            if canonical == Path::new("/")
+                || crate::sandbox::read_guard::path_is_within_for_check(
+                    &state_root_literal,
+                    canonical,
+                )
+            {
+                return literal.to_path_buf();
+            }
+            canonical.to_path_buf()
+        };
+        let state_directory_literal = crate::sandbox::read_guard::normalize_lexically_for_check(
+            &subagent_state_directory(&state_root),
         );
+        let state_directory = trusted_state_dir_canonical(
+            &state_directory_literal,
+            &crate::sandbox::read_guard::canonicalize_for_check(&state_directory_literal),
+        );
+        let legacy_state_directory_literal =
+            crate::sandbox::read_guard::normalize_lexically_for_check(
+                &legacy_subagent_state_directory(&state_root),
+            );
+        let legacy_state_directory = trusted_state_dir_canonical(
+            &legacy_state_directory_literal,
+            &crate::sandbox::read_guard::canonicalize_for_check(&legacy_state_directory_literal),
+        );
+
+        // Primary state directories plus any enclosing `.codewhale/state` /
+        // `.deepseek/state` when the workspace itself is rooted at/below one,
+        // plus state directories carried over from a previous rebind.
+        let mut state_dir_pairs: Vec<(PathBuf, PathBuf)> = vec![
+            (state_directory_literal.clone(), state_directory.clone()),
+            (
+                legacy_state_directory_literal.clone(),
+                legacy_state_directory.clone(),
+            ),
+        ];
+        let mut extra_state_dirs = Vec::new();
+        let mut candidate_state_directories = enclosing_protected_state_directories(&state_root);
+        candidate_state_directories.extend(extra_state_directories.iter().cloned());
+        for enclosing in candidate_state_directories {
+            let literal = crate::sandbox::read_guard::normalize_lexically_for_check(&enclosing);
+            if state_dir_pairs
+                .iter()
+                .any(|(existing, _)| existing == &literal)
+            {
+                continue;
+            }
+            let canonical = trusted_state_dir_canonical(
+                &literal,
+                &crate::sandbox::read_guard::canonicalize_for_check(&literal),
+            );
+            push_unique(&mut extra_state_dirs, literal.clone());
+            if canonical != literal {
+                push_unique(&mut extra_state_dirs, canonical.clone());
+            }
+            state_dir_pairs.push((literal, canonical));
+        }
+
+        let mut protected_literals: Vec<PathBuf> = Vec::new();
+        for (state_dir, _) in &state_dir_pairs {
+            for leaf in [
+                SUBAGENT_TRANSCRIPT_ARTIFACT_DIR,
+                SUBAGENT_STATE_FILE,
+                SUBAGENT_STATE_STAGING_DIR,
+            ] {
+                push_unique(&mut protected_literals, state_dir.join(leaf));
+            }
+            for temp in legacy_ledger_temp_files(state_dir) {
+                push_unique(&mut protected_literals, temp);
+            }
+        }
+
+        let safe_canonical = |literal: &PathBuf| -> Option<PathBuf> {
+            let canonical = crate::sandbox::read_guard::canonicalize_for_check(literal);
+            if canonical == *literal {
+                return None;
+            }
+            let safe = state_dir_pairs.iter().any(|(dir_literal, dir_canonical)| {
+                crate::sandbox::read_guard::path_is_within_for_check(&canonical, dir_literal)
+                    || crate::sandbox::read_guard::path_is_within_for_check(
+                        &canonical,
+                        dir_canonical,
+                    )
+            });
+            safe.then_some(canonical)
+        };
+
+        let mut protected_spellings = Vec::new();
+        for literal in &protected_literals {
+            push_unique(&mut protected_spellings, literal.clone());
+            if let Some(canonical) = safe_canonical(literal) {
+                push_unique(&mut protected_spellings, canonical);
+            }
+        }
+        // All protected leaves are added unconditionally (including absent
+        // legacy paths); the OS sandbox wrappers skip nonexistent mounts, and
+        // an in-process rule must not miss a legacy path created after
+        // construction. `protected_spellings` contains only literal spellings
+        // plus canonical targets that stayed inside the frozen state directory
+        // (`safe_canonical`), so a workspace-controlled leaf symlink pointing
+        // outside the state directory cannot widen the deny set to its
+        // arbitrary target, while a symlinked state directory's safe canonical
+        // target still protects in-process reads just as base `ReadDenylist::build`
+        // did.
+        let raw_paths =
+            crate::sandbox::read_guard::ReadDenylist::build_literal_subtrees(&protected_spellings);
         Self {
             state_root,
+            state_directory_literal,
+            state_directory,
+            legacy_state_directory_literal,
+            legacy_state_directory,
+            extra_state_directories: extra_state_dirs,
+            protected_spellings,
             owner_session_id,
             raw_paths,
         }
     }
 
+    /// Literal and canonical spellings of every protected state directory
+    /// (primary, legacy, and carried-over extras), for preserving the old
+    /// workspace's protection across a session rebind.
+    pub(crate) fn state_directories(&self) -> Vec<PathBuf> {
+        let mut directories = Vec::new();
+        for directory in [
+            &self.state_directory_literal,
+            &self.state_directory,
+            &self.legacy_state_directory_literal,
+            &self.legacy_state_directory,
+        ] {
+            push_unique(&mut directories, directory.clone());
+        }
+        for directory in &self.extra_state_directories {
+            push_unique(&mut directories, directory.clone());
+        }
+        directories
+    }
+
+    /// Clone this scope's identity while protecting the leaves of any
+    /// additional state directories from a previous workspace/session rebind.
+    pub(crate) fn extended_with_state_directories(&self, extra: &[PathBuf]) -> Self {
+        let mut directories = self.state_directories();
+        directories.extend(extra.iter().cloned());
+        Self::new_with_extra_state_directories(
+            self.state_root.clone(),
+            self.owner_session_id.clone(),
+            &directories,
+        )
+    }
+
+    pub(crate) fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    pub(crate) fn state_root_matches(&self, root: &Path) -> bool {
+        normalize_subagent_workspace(root) == self.state_root
+    }
+
+    fn archive_literal(&self) -> PathBuf {
+        subagent_transcript_directory(&self.state_root)
+    }
+
+    fn state_file_literal(&self) -> PathBuf {
+        subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_FILE)
+    }
+
+    fn staging_literal(&self) -> PathBuf {
+        subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_STAGING_DIR)
+    }
+
+    fn legacy_state_file_literal(&self) -> PathBuf {
+        legacy_subagent_state_directory(&self.state_root).join(SUBAGENT_STATE_FILE)
+    }
+
+    /// Literal and canonical spellings of every protected path, deduplicated
+    /// and frozen at construction.
+    fn protected_path_spellings(&self) -> Vec<PathBuf> {
+        self.protected_spellings.clone()
+    }
+
+    /// Materialize every protected state path that an OS sandbox wrapper can
+    /// only mask when it exists, before any shell/PTY/background child can
+    /// spawn. Creates the transcript archive, the protected ledger staging
+    /// directory, and a valid empty state ledger (or copies the legacy ledger
+    /// to the canonical path so load_state reads the identical content).
+    /// Best effort at the caller; individual errors are returned for logging.
+    pub(crate) fn ensure_protected_state_files(&self) -> std::io::Result<()> {
+        // The state root itself (normally the workspace) must already exist:
+        // a missing/typo path is never materialized as a side effect of
+        // constructor-time protected-state setup. Runtime writers (transcript
+        // /ledger/coordination paths) still create a configured missing
+        // external state root through `create_private_dir_all`.
+        match fs::symlink_metadata(&self.state_root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!(
+                        "protected state root is not a directory: {}",
+                        self.state_root.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "protected state root does not exist: {}",
+                        self.state_root.display()
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        self.ensure_archive_directory()?;
+        self.ensure_private_directory(&self.staging_literal())?;
+        self.ensure_state_ledger_file()
+    }
+
+    /// Create the transcript archive directory eagerly so OS-level sandbox
+    /// wrappers can resolve a deny path for it before the first transcript is
+    /// written. Intermediate symlink components are refused so a symlinked
+    /// `.codewhale`/`state` cannot redirect creation/chmod outside the state
+    /// root; an existing symlink leaf is refused, an existing directory is
+    /// left in place and pre-existing directories are never re-permissioned.
+    /// Newly created directories are private (`0700`) on Unix.
+    pub(crate) fn ensure_archive_directory(&self) -> std::io::Result<()> {
+        // Refuse a pre-existing symlink leaf just like the writer does: the
+        // transcript writer must never follow a workspace-planted archive
+        // symlink into an unprotected directory.
+        self.ensure_private_directory(&self.archive_literal())
+    }
+
+    fn ensure_private_directory(&self, path: &Path) -> std::io::Result<()> {
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("protected state path has no parent: {}", path.display()),
+            )
+        })?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "protected state directory must not be a symlink: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "protected state path is not a directory: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        create_private_dir_all(&self.state_root, parent)?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        match builder.create(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(path)?;
+                if metadata.is_dir() { Ok(()) } else { Err(err) }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ensure_state_ledger_file(&self) -> std::io::Result<()> {
+        let state_file = self.state_file_literal();
+        let parent = state_file.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("state ledger has no parent: {}", state_file.display()),
+            )
+        })?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        match fs::symlink_metadata(&state_file) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "state ledger must not be a symlink: {}",
+                        state_file.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if metadata.is_file() => {
+                tighten_private_file_permissions(&state_file, &metadata)?;
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "state ledger path is not a regular file: {}",
+                        state_file.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        create_private_dir_all(&self.state_root, parent)?;
+        ensure_no_symlink_components(&self.state_root, parent)?;
+        let legacy = self.legacy_state_file_literal();
+        let legacy_payload = ensure_no_symlink_components(&self.state_root, &legacy)
+            .ok()
+            .and_then(|()| fs::symlink_metadata(&legacy).ok())
+            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            .map(|_| read_bounded_legacy_ledger(&legacy))
+            .transpose()?;
+        let payload = match legacy_payload {
+            Some(bytes) => bytes,
+            None => serde_json::to_vec_pretty(&PersistedSubAgentState::default())
+                .map_err(|err| std::io::Error::other(err.to_string()))?,
+        };
+        let staged = stage_state_payload(&self.state_root, &state_file, &payload)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        match fs::hard_link(&staged, &state_file) {
+            Ok(()) => {
+                let _ = fs::remove_file(&staged);
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&staged);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn protects(&self, path: &Path) -> bool {
-        self.raw_paths.check(path).is_err()
+        let resolved = crate::sandbox::read_guard::canonicalize_for_check(path);
+        self.protects_with_resolved(path, &resolved)
+    }
+
+    /// Whether a git-style scoped walk rooted at `dir` would surface the
+    /// protected transcript subtree by name: true when `dir` sits at or below
+    /// the state directory that contains the archive (a collapsed untracked
+    /// entry prints `subagent-transcripts/`, and a scoped status inside the
+    /// archive prints its entries). Scoped walks above that level stay
+    /// admitted; their porcelain output still filters out archive entries
+    /// (`filter_git_status_output`) because a tracked sibling under
+    /// `.codewhale/state/` can make a root-scoped status print the archive
+    /// directory name. Both the lexical spelling (so `./nope/../.codewhale/
+    /// state` reaches the state directory even when nothing exists on disk)
+    /// and the canonicalized spelling (so a symlinked state root matches the
+    /// resolved working directory a resolver passes) are checked against both
+    /// the literal and canonical state directory spellings, case-folded on
+    /// macOS/Windows.
+    pub(crate) fn scoped_status_reveals_transcripts(&self, dir: &Path) -> bool {
+        let lexical = crate::sandbox::read_guard::normalize_lexically_for_check(dir);
+        let canonical = crate::sandbox::read_guard::canonicalize_for_check(dir);
+        [lexical, canonical].into_iter().any(|candidate| {
+            crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.state_directory_literal,
+            ) || crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.state_directory,
+            ) || crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.legacy_state_directory_literal,
+            ) || crate::sandbox::read_guard::path_is_within_for_check(
+                &candidate,
+                &self.legacy_state_directory,
+            ) || self
+                .extra_state_directories
+                .iter()
+                .any(|dir| crate::sandbox::read_guard::path_is_within_for_check(&candidate, dir))
+        })
+    }
+
+    /// Filter `git status --porcelain` lines whose path field is at or within
+    /// the protected transcript archive or names the persisted state file.
+    /// `repo_root` is the repository top level that porcelain paths are
+    /// relative to. Handles the `XY path` format (including collapsed
+    /// untracked directory entries such as
+    /// `?? .codewhale/state/subagent-transcripts/`) and rename/copy lines
+    /// (`R  old -> new`), dropping the line when either side names a protected
+    /// path. Quoted paths are decoded before matching.
+    /// Returns `None` (fail closed) when the archive overlaps `repo_root` but
+    /// no repo-relative prefix could be computed (including a non-UTF8
+    /// relative path component); `Some(output)` unchanged is only returned
+    /// when every protected path lies entirely outside the repository.
+    pub(crate) fn filter_git_status_output(
+        &self,
+        output: &str,
+        repo_root: &Path,
+    ) -> Option<String> {
+        let prefixes = self.archive_prefixes_relative_to(repo_root)?;
+        if prefixes.is_empty() {
+            return self
+                .archive_is_outside_repo(repo_root)
+                .then(|| output.to_string());
+        }
+        let mut filtered = String::with_capacity(output.len());
+        for line in output.split_inclusive('\n') {
+            if !status_line_touches_protected_archive(line, &prefixes)
+                && !status_line_names_dynamic_temp_ledger(line)
+            {
+                filtered.push_str(line);
+            }
+        }
+        Some(filtered)
+    }
+
+    /// True only when every protected spelling (archive directory and state
+    /// file, literal and canonical) is disjoint from the repository's literal
+    /// and canonical spellings in both directions, and `repo_root` itself is
+    /// not protected. Case-folded on macOS/Windows so a case-only mismatch
+    /// fails closed.
+    pub(crate) fn archive_is_outside_repo(&self, repo_root: &Path) -> bool {
+        let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
+        let repo_literal = crate::sandbox::read_guard::normalize_lexically_for_check(repo_root);
+        let repo_spellings = [repo_literal.as_path(), repo_canonical.as_path()];
+        let overlaps = self.protected_path_spellings().iter().any(|protected| {
+            repo_spellings.iter().copied().any(|repo| {
+                crate::sandbox::read_guard::path_is_within_for_check(protected, repo)
+                    || crate::sandbox::read_guard::path_is_within_for_check(repo, protected)
+            })
+        });
+        !overlaps && !self.protects(repo_root)
+    }
+
+    /// Repo-relative slash-separated prefixes for every protected spelling
+    /// (archive directory and state file, literal and canonical) that lies
+    /// within `repo_root`, deduplicated. Stripping is component-wise and
+    /// case-folded on macOS/Windows. Returns `Some(vec![])` when no protected
+    /// path lies under the repository, a single empty string when a protected
+    /// path equals the repository root (callers refuse that degenerate prefix),
+    /// and `None` (fail closed) when an overlapping pair's relative path
+    /// contains a non-UTF8 component.
+    pub(crate) fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Option<Vec<String>> {
+        let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
+        let repo_literal = crate::sandbox::read_guard::normalize_lexically_for_check(repo_root);
+        let repo_spellings = [repo_literal.as_path(), repo_canonical.as_path()];
+        let mut prefixes = Vec::new();
+        for protected in self.protected_path_spellings() {
+            for &repo in &repo_spellings {
+                let Some(components) =
+                    crate::sandbox::read_guard::path_strip_prefix_folded(&protected, repo)
+                else {
+                    continue;
+                };
+                let mut relative = String::new();
+                for (index, component) in components.iter().enumerate() {
+                    let Some(part) = component.to_str() else {
+                        // An overlapping protected path with a non-UTF8
+                        // component cannot be expressed as a porcelain prefix.
+                        return None;
+                    };
+                    if index > 0 {
+                        relative.push('/');
+                    }
+                    relative.push_str(part);
+                }
+                if !prefixes.contains(&relative) {
+                    prefixes.push(relative);
+                }
+            }
+        }
+        Some(prefixes)
+    }
+
+    /// Protection check using a canonical target already resolved for this
+    /// path, so callers checking several deny-lists resolve it only once.
+    pub(crate) fn protects_with_resolved(&self, path: &Path, resolved: &Path) -> bool {
+        if self.raw_paths.check_with_resolved(path, resolved).is_err() {
+            return true;
+        }
+        // Pre-upgrade ledger temp files created after construction were not
+        // enumerated into `protected_spellings`; match their leaf shape
+        // dynamically under any frozen state directory (literal or canonical).
+        let literal = crate::sandbox::read_guard::normalize_lexically_for_check(path);
+        [literal.as_path(), resolved]
+            .into_iter()
+            .any(|candidate| self.is_unenumerated_ledger_temp(candidate))
+    }
+
+    fn is_unenumerated_ledger_temp(&self, candidate: &Path) -> bool {
+        [
+            &self.state_directory_literal,
+            &self.state_directory,
+            &self.legacy_state_directory_literal,
+            &self.legacy_state_directory,
+        ]
+        .into_iter()
+        .chain(self.extra_state_directories.iter())
+        .any(|state_dir| {
+            crate::sandbox::read_guard::path_strip_prefix_folded(candidate, state_dir)
+                .is_some_and(|rest| rest.len() == 1 && is_legacy_ledger_temp_name(&rest[0]))
+        })
     }
 
     pub(super) fn belongs_to_session(&self, session_id: &str) -> bool {
@@ -9352,6 +10106,282 @@ impl ProtectedTranscripts {
 
     pub(super) fn read_denylist(&self) -> &crate::sandbox::read_guard::ReadDenylist {
         &self.raw_paths
+    }
+
+    /// Filesystem spellings of the protected archive subtree and persisted
+    /// state file for process-level read denial (the engine unions these into
+    /// the shell sandbox's denied read paths): literal and canonical spellings
+    /// of both, deduplicated in archive-then-state-file order.
+    pub(crate) fn read_guard_paths(&self) -> Vec<PathBuf> {
+        // `protected_path_spellings` already holds every literal spelling
+        // unconditionally plus only safe canonical targets (canonical targets
+        // that stayed within a frozen state directory). Keeping the literal
+        // leaf alias even when its canonical target escapes the state root
+        // lets the literal alias stay protected without widening the in-process
+        // deny set to the workspace-controlled symlink target.
+        self.protected_path_spellings()
+    }
+
+    /// Protected paths safe to hand to the OS sandbox wrappers. Shell masks
+    /// re-canonicalize their inputs (`SandboxManager::set_denied_read_subpaths`,
+    /// bwrap, the ReadOnly archive gate), so a literal leaf that is itself a
+    /// workspace-controlled symlink escaping the state directory (for example
+    /// a committed `.deepseek/state/subagent-transcripts -> /`) must not enter
+    /// the shell deny set: its re-canonicalized target would widen the mask to
+    /// `/` or another host directory. Keep only spellings that resolve at or
+    /// below one of the frozen state directories.
+    pub(crate) fn shell_deny_paths(&self) -> Vec<PathBuf> {
+        self.protected_path_spellings()
+            .into_iter()
+            .filter(|path| {
+                let canonical = crate::sandbox::read_guard::canonicalize_for_check(path);
+                if canonical == *path {
+                    return true;
+                }
+                [
+                    &self.state_directory_literal,
+                    &self.state_directory,
+                    &self.legacy_state_directory_literal,
+                    &self.legacy_state_directory,
+                ]
+                .into_iter()
+                .chain(self.extra_state_directories.iter())
+                .any(|state_dir| {
+                    crate::sandbox::read_guard::path_is_within_for_check(&canonical, state_dir)
+                })
+            })
+            .collect()
+    }
+}
+
+fn status_line_touches_protected_archive(line: &str, prefixes: &[String]) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.starts_with("##") {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || bytes[2] != b' ' {
+        return false;
+    }
+    let Some(field) = line.get(3..) else {
+        return false;
+    };
+    let is_rename_copy =
+        bytes[0] == b'R' || bytes[0] == b'C' || bytes[1] == b'R' || bytes[1] == b'C';
+    let paths = if is_rename_copy {
+        status_field_paths(field)
+            .into_iter()
+            .map(decode_git_status_path)
+            .collect::<Vec<_>>()
+    } else {
+        // Only rename/copy rows carry an old -> new separator. Splitting an
+        // ordinary row would corrupt a path whose ancestor directory name
+        // contains a literal ` -> `.
+        vec![decode_git_status_path(field)]
+    };
+    paths
+        .iter()
+        .any(|path| {
+            prefixes
+                .iter()
+                .any(|prefix| status_path_is_protected(path, prefix))
+        })
+        // git C-quotes paths containing spaces, so an unquoted rename field
+        // with a literal ` -> ` in a name should not normally occur; this raw
+        // substring fallback is defensive for such arrow-like rename fields
+        // and fails closed (over-dropping a contrived rename status line is
+        // acceptable; ordinary non-rename lines are unaffected).
+        || (is_rename_copy
+            && prefixes
+                .iter()
+                .any(|prefix| status_field_contains_protected(field, prefix)))
+}
+
+fn status_field_contains_protected(field: &str, prefix: &str) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        field
+            .to_lowercase()
+            .contains(&crate::sandbox::read_guard::fold_case_for_check(prefix))
+    } else {
+        field.contains(prefix)
+    }
+}
+
+/// Split the path field of a rename/copy porcelain v1 status line into its
+/// `old` and `new` paths separated by an unquoted ` -> `.
+fn status_field_paths(field: &str) -> Vec<&str> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in field.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && field[index..].starts_with(" -> ") {
+            return vec![&field[..index], &field[index + 4..]];
+        }
+    }
+    vec![field]
+}
+
+/// Decode the C-style path quoting git applies to paths with special bytes
+/// (contrary to `core.quotepath`, which only controls non-ASCII octets).
+/// Quoting is always applied by git when needed, independent of the repo
+/// config, so a path under the archive can arrive wrapped in quotes and with
+/// octal escapes for later components; the archive prefix itself is ASCII.
+fn decode_git_status_path(raw: &str) -> String {
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return raw.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&escaped) = bytes.get(index) else {
+            decoded.push(b'\\');
+            break;
+        };
+        match escaped {
+            b'\\' => {
+                decoded.push(b'\\');
+                index += 1;
+            }
+            b'"' => {
+                decoded.push(b'"');
+                index += 1;
+            }
+            b'n' => {
+                decoded.push(b'\n');
+                index += 1;
+            }
+            b't' => {
+                decoded.push(b'\t');
+                index += 1;
+            }
+            b'r' => {
+                decoded.push(b'\r');
+                index += 1;
+            }
+            b'b' => {
+                decoded.push(0x08);
+                index += 1;
+            }
+            b'f' => {
+                decoded.push(0x0c);
+                index += 1;
+            }
+            b'v' => {
+                decoded.push(0x0b);
+                index += 1;
+            }
+            b'a' => {
+                decoded.push(0x07);
+                index += 1;
+            }
+            b'0'..=b'7' => {
+                let mut value = 0u8;
+                let mut digits = 0;
+                while digits < 3 {
+                    let Some(&digit @ b'0'..=b'7') = bytes.get(index) else {
+                        break;
+                    };
+                    value = value.wrapping_mul(8).wrapping_add(digit - b'0');
+                    index += 1;
+                    digits += 1;
+                }
+                decoded.push(value);
+            }
+            other => {
+                decoded.push(other);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Match a porcelain row whose path is a dynamically created pre-upgrade
+/// ledger temp leaf (`<ns>/state/subagents.v1.<pid>.<seq>.tmp`), which is not
+/// enumerated in the frozen protected spellings at construction time.
+fn status_line_names_dynamic_temp_ledger(line: &str) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.starts_with("##") {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || bytes[2] != b' ' {
+        return false;
+    }
+    let Some(field) = line.get(3..) else {
+        return false;
+    };
+    let is_rename_copy =
+        bytes[0] == b'R' || bytes[0] == b'C' || bytes[1] == b'R' || bytes[1] == b'C';
+    let paths = if is_rename_copy {
+        status_field_paths(field)
+            .into_iter()
+            .map(decode_git_status_path)
+            .collect::<Vec<_>>()
+    } else {
+        vec![decode_git_status_path(field)]
+    };
+    paths.iter().any(|path| {
+        let components: Vec<&str> = path.split('/').collect();
+        components.len() >= 3
+            && is_legacy_ledger_temp_name(std::ffi::OsStr::new(components[components.len() - 1]))
+            && subagent_state_component_matches(
+                std::ffi::OsStr::new(components[components.len() - 2]),
+                "state",
+            )
+            && (subagent_state_component_matches(
+                std::ffi::OsStr::new(components[components.len() - 3]),
+                ".codewhale",
+            ) || subagent_state_component_matches(
+                std::ffi::OsStr::new(components[components.len() - 3]),
+                ".deepseek",
+            ))
+    })
+}
+
+fn status_path_is_protected(path: &str, archive_relative: &str) -> bool {
+    if archive_relative.is_empty() {
+        // The repository root itself sits inside the archive: every path is
+        // within the protected subtree.
+        return true;
+    }
+    let path = path.trim_end_matches('/');
+    let matches = |path: &str, archive_relative: &str| {
+        path == archive_relative
+            || path
+                .strip_prefix(archive_relative)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        matches(
+            &crate::sandbox::read_guard::fold_case_for_check(path),
+            &crate::sandbox::read_guard::fold_case_for_check(archive_relative),
+        )
+    } else {
+        matches(path, archive_relative)
     }
 }
 
@@ -9365,10 +10395,19 @@ fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts
         .model_history_projection
         .as_ref()?
         .subagent_transcripts
-        .as_ref()?;
-    scope
-        .belongs_to_session(&context.state_namespace)
-        .then_some(scope)
+        .as_deref()?;
+    if !scope.belongs_to_session(&context.state_namespace) {
+        return None;
+    }
+    // A stale projection left behind after a workspace/session rebind must not
+    // keep serving the old workspace's transcript archive: the engine's
+    // effective protected scope is authoritative when attached.
+    if let Some(effective) = context.protected_subagent_transcripts()
+        && !scope.state_root_matches(effective.state_root())
+    {
+        return None;
+    }
+    Some(scope)
 }
 
 fn model_transcript_reference(context: &ToolContext, agent_id: &str) -> Option<Value> {
@@ -9574,6 +10613,12 @@ fn checked_subagent_state_path(state_root: &Path, path: &Path) -> Result<PathBuf
     let file_name = absolute
         .file_name()
         .ok_or_else(|| anyhow!("sub-agent state path must include a file name"))?;
+    // Reject lexical symlink components BEFORE canonicalizing the parent:
+    // canonicalizing first resolves an archive/state-dir symlink away, so
+    // `reject_root_relative_symlinks` would inspect the target path and miss
+    // the redirect entirely (a workspace-planted `subagent-transcripts ->
+    // ../../data` symlink would write raw transcripts into `data/`).
+    reject_root_relative_symlinks(&state_root, &absolute)?;
     let parent = absolute
         .parent()
         .ok_or_else(|| anyhow!("sub-agent state path must include a parent directory"))?;
@@ -9594,11 +10639,12 @@ fn checked_subagent_state_path(state_root: &Path, path: &Path) -> Result<PathBuf
 }
 
 fn normalize_subagent_workspace(workspace: &Path) -> PathBuf {
+    let workspace = crate::sandbox::read_guard::expand_home_prefix(workspace.to_path_buf());
     if let Ok(canonical) = workspace.canonicalize() {
         return canonical;
     }
     let absolute = if workspace.is_absolute() {
-        workspace.to_path_buf()
+        workspace
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -9649,11 +10695,295 @@ fn reject_root_relative_symlinks(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_no_symlink_components(root: &Path, path: &Path) -> std::io::Result<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "protected state path must stay within state root: {}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "protected state path must not traverse symlinks: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Create a configured missing state-root chain, each newly created directory
+/// private (`0700`) on Unix and never following symlinked components.
+fn create_private_root_chain(root: &Path) -> std::io::Result<()> {
+    if !root.is_absolute() {
+        fs::create_dir_all(root)?;
+        return Ok(());
+    }
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = root.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                // Symlinked ancestors above the configured root are ordinary
+                // host layout (macOS `/tmp` -> `/private/tmp`, a symlinked
+                // home). Follow them when they resolve to a directory; the
+                // symlink-component refusal for paths *below* the state root
+                // remains in `create_private_dir_all`/`reject_root_relative_symlinks`.
+                let is_dir = if metadata.file_type().is_symlink() {
+                    fs::metadata(&current)
+                        .map(|resolved| resolved.is_dir())
+                        .unwrap_or(false)
+                } else {
+                    metadata.is_dir()
+                };
+                if !is_dir {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!(
+                            "protected state root is not a directory: {}",
+                            current.display()
+                        ),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = current.parent().map(std::path::Path::to_path_buf) else {
+                    return Err(err);
+                };
+                if parent == current {
+                    return Err(err);
+                }
+                missing.push(current);
+                current = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&dir)?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&dir)?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Create missing directories down to `dir` with mode 0700 on Unix, leaving
+/// every pre-existing directory's mode untouched (the "never re-permissioned"
+/// contract) and refusing symlink components at each step. Called by runtime
+/// writers (transcription/ledger/coordination), which may target a configured
+/// external state root that does not exist yet; constructor-time
+/// `ensure_protected_state_files` separately requires the root to exist so a
+/// missing/typo workspace is never materialized as a setup side effect.
+fn create_private_dir_all(root: &Path, dir: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!(
+                    "protected state root is not a directory: {}",
+                    root.display()
+                ),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            create_private_root_chain(root)?;
+        }
+        Err(err) => return Err(err),
+    }
+    let relative = dir.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "protected state path must stay within state root: {}",
+                dir.display()
+            ),
+        )
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "protected state path must not traverse symlinks: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => continue,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "protected state path is not a directory: {}",
+                        current.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    match builder.create(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let metadata = fs::symlink_metadata(&current)?;
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    match fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let metadata = fs::symlink_metadata(&current)?;
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// On Unix, tighten a pre-existing regular private file to mode 0600 without
+/// following symlinks. Pre-existing directories keep their mode untouched; the
+/// open uses O_NOFOLLOW so a swapped symlink leaf is refused rather than
+/// chmodded through.
+fn tighten_private_file_permissions(path: &Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "protected state ledger must be a regular file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if metadata.permissions().mode() & 0o777 == 0o600 {
+            return Ok(());
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "protected state ledger must be a regular file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, metadata);
+        Ok(())
+    }
+}
+
+/// Read a legacy state ledger with a fixed size cap so a corrupted or
+/// workspace-planted file cannot exhaust memory during migration.
+fn read_bounded_legacy_ledger(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let mut file = file;
+    let mut bytes = Vec::new();
+    std::io::Read::take(&mut file, MAX_LEGACY_SUBAGENT_LEDGER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LEGACY_SUBAGENT_LEDGER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "legacy sub-agent state ledger exceeds {MAX_LEGACY_SUBAGENT_LEDGER_BYTES} bytes: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
     let mut file = open_verified_subagent_state_file(state_root, path)?;
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    Ok(raw)
+    let mut bytes = Vec::new();
+    std::io::Read::take(&mut file, MAX_LEGACY_SUBAGENT_LEDGER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LEGACY_SUBAGENT_LEDGER_BYTES {
+        return Err(anyhow!(
+            "sub-agent state ledger exceeds {MAX_LEGACY_SUBAGENT_LEDGER_BYTES} bytes: {}",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| anyhow!("sub-agent state ledger is not valid UTF-8: {err}"))
 }
 
 fn open_verified_subagent_state_file(state_root: &Path, path: &Path) -> Result<fs::File> {
@@ -9689,18 +11019,14 @@ fn open_subagent_state_file(path: &Path) -> Result<fs::File> {
 
 fn prepare_subagent_transcript_parent(state_root: &Path, path: &Path) -> Result<()> {
     reject_root_relative_symlinks(state_root, path)?;
+    let normalized_root = normalize_subagent_workspace(state_root);
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("sub-agent transcript artifact must have a parent directory"))?;
-    fs::create_dir_all(parent)?;
+    create_private_dir_all(&normalized_root, parent)?;
     // Re-check after creation so a pre-existing component cannot redirect the
     // private transcript outside the state root.
-    reject_root_relative_symlinks(state_root, path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+    reject_root_relative_symlinks(&normalized_root, path)?;
     Ok(())
 }
 
@@ -9793,15 +11119,8 @@ static STATE_PUBLISH_SEQUENCES: std::sync::OnceLock<parking_lot::Mutex<HashMap<P
 
 fn write_json_atomic(state_root: &Path, path: &Path, value: &PersistedSubAgentState) -> Result<()> {
     let state_root = normalize_subagent_workspace(state_root);
-    reject_root_relative_symlinks(&state_root, path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let payload = serde_json::to_string_pretty(value)?;
-    let seq = WRITE_JSON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    reject_root_relative_symlinks(&state_root, &tmp_path)?;
-    fs::write(&tmp_path, payload)?;
+    let tmp_path = stage_state_payload(&state_root, path, payload.as_bytes())?;
     let publish_sequences =
         STATE_PUBLISH_SEQUENCES.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
     let mut published = publish_sequences.lock();
@@ -9819,6 +11138,48 @@ fn write_json_atomic(state_root: &Path, path: &Path, value: &PersistedSubAgentSt
     }
     published.insert(path.to_path_buf(), value.snapshot_sequence);
     Ok(())
+}
+
+/// Stage a state payload in the protected ledger staging directory so an
+/// in-flight or crash-leftover temp file carries the same protection as the
+/// ledger itself. Returns the temp path ready for atomic rename onto `path`.
+fn stage_state_payload(state_root: &Path, path: &Path, payload: &[u8]) -> Result<PathBuf> {
+    let state_root = normalize_subagent_workspace(state_root);
+    reject_root_relative_symlinks(&state_root, path)?;
+    if let Some(parent) = path.parent() {
+        create_private_dir_all(&state_root, parent)?;
+        reject_root_relative_symlinks(&state_root, path)?;
+    }
+    let staging = subagent_state_directory(&state_root).join(SUBAGENT_STATE_STAGING_DIR);
+    reject_root_relative_symlinks(&state_root, &staging)?;
+    create_private_dir_all(&state_root, &staging)?;
+    reject_root_relative_symlinks(&state_root, &staging)?;
+    let seq = WRITE_JSON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = staging.join(format!("{}.{seq}.tmp", std::process::id()));
+    reject_root_relative_symlinks(&state_root, &tmp_path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    use std::io::Write as _;
+    let staged = (|| -> std::io::Result<()> {
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = staged {
+        // Never leave a partially written temp ledger behind on a write/sync
+        // failure: the file may carry transcript content while short of the
+        // complete state payload.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(tmp_path)
 }
 
 /// Create a shared sub-agent manager with a configurable limit.
@@ -9890,6 +11251,7 @@ pub fn new_shared_subagent_manager_with_state_root_and_timeout(
             None
         }
     };
+    let state_root_exists = normalize_subagent_workspace(&state_root).is_dir();
     let manager = if state_root == workspace {
         SubAgentManager::new(workspace, max_agents)
     } else {
@@ -9906,7 +11268,11 @@ pub fn new_shared_subagent_manager_with_state_root_and_timeout(
         manager = manager.with_state_path(state_path);
     }
     manager = manager.require_coordination_process_lock();
-    if let Err(error) = manager.ensure_coordination_process_lock() {
+    // Do not materialize a missing state root (or a typo'd workspace path)
+    // just to acquire the coordination lock; Engine construction separately
+    // refuses to create a missing root, so skip the lock/load entirely when
+    // the root does not exist yet.
+    if state_root_exists && let Err(error) = manager.ensure_coordination_process_lock() {
         tracing::warn!(target: "subagent", %error, "this session cannot append to the shared coordination ledger");
     }
     // Loading is a read. It was previously gated behind the *write* flock,

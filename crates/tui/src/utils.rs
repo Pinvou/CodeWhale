@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::models::{ContentBlock, Message};
 use anyhow::{Context, Result};
@@ -111,6 +112,133 @@ pub fn is_key_file(path: &Path) -> bool {
     )
 }
 
+/// Whether `path` names protected sub-agent state beneath a state root: the
+/// transcript archive subtree, the persisted state ledger, or the protected
+/// ledger staging directory under either the canonical `.codewhale/state/`
+/// layout or the legacy `.deepseek/state/` layout.
+///
+/// Callers without access to the host's transcript projection (the `/init`
+/// prompt builder and project-context pack) use this static boundary: these
+/// locations are fixed by the sub-agent runtime, so excluding them here honors
+/// the same discovery boundary the projection enforces on the tool walks.
+/// Matching is component-wise (exact case on Linux, case-insensitive on
+/// macOS/Windows) and also checks the canonical target spelling so a workspace
+/// opened through a symlink/`..` alias into the state tree cannot bypass it.
+#[must_use]
+pub fn is_state_transcript_path(path: &Path) -> bool {
+    crate::tools::subagent::is_protected_subagent_state_path(path)
+}
+
+/// Resolve a model-supplied workspace path (task/automation/send_later) to an
+/// absolute canonical path relative to the active session workspace. The raw
+/// input must never be persisted: downstream engines resolve a relative
+/// workspace against the process cwd, which can be an ancestor of the session
+/// workspace and would turn `"."` into an ancestor-workspace bypass.
+pub(crate) fn absolute_workspace_path(candidate: &Path, workspace: &Path) -> PathBuf {
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace.join(candidate)
+    };
+    crate::sandbox::read_guard::canonicalize_for_check(&absolute)
+}
+
+/// True when `candidate` resolves to a strict ancestor of `workspace`.
+/// Approving a durable-task/automation workspace at an ancestor would give the
+/// child a workspace boundary that contains the parent's protected sub-agent
+/// state (whose dynamic scope only covers the child's own root).
+pub(crate) fn workspace_is_strict_ancestor(candidate: &Path, workspace: &Path) -> bool {
+    let candidate = absolute_workspace_path(candidate, workspace);
+    let workspace = crate::sandbox::read_guard::canonicalize_for_check(workspace);
+    candidate != workspace
+        && crate::sandbox::read_guard::path_is_within_for_check(&workspace, &candidate)
+}
+
+/// True when `candidate` is unsafe as a durable task/automation/send_later
+/// workspace while protected sub-agent state is active: a strict ancestor of
+/// `workspace` (its boundary would contain the parent's protected state), or
+/// at/under the session workspace's protected state namespaces
+/// (`.codewhale` / `.deepseek`, covering their state, archive, ledger, and
+/// staging descendants), matched in both literal and canonical spellings.
+pub(crate) fn workspace_conflicts_with_protected_state(candidate: &Path, workspace: &Path) -> bool {
+    if workspace_is_strict_ancestor(candidate, workspace) {
+        return true;
+    }
+    let candidate = absolute_workspace_path(candidate, workspace);
+    let candidate_literal =
+        crate::sandbox::read_guard::normalize_lexically_for_check(candidate.as_path());
+    // A candidate rooted exactly at a `.codewhale` / `.deepseek` namespace
+    // directory (e.g. `/repo/.codewhale` from `/repo/sub`) is not caught by
+    // the per-workspace prefix check below, yet a child engine rooted there
+    // would expose `/repo/.codewhale/state/*` inside its own workspace.
+    if candidate_reaches_protected_namespace(&candidate)
+        || candidate_reaches_protected_namespace(&candidate_literal)
+    {
+        return true;
+    }
+    let workspace_canonical = crate::sandbox::read_guard::canonicalize_for_check(workspace);
+    let workspace_literal = crate::sandbox::read_guard::normalize_lexically_for_check(workspace);
+    [workspace_canonical, workspace_literal]
+        .into_iter()
+        .any(|root| {
+            [".codewhale", ".deepseek"].into_iter().any(|namespace| {
+                let protected = root.join(namespace);
+                crate::sandbox::read_guard::path_is_within_for_check(&candidate, &protected)
+                    || crate::sandbox::read_guard::path_is_within_for_check(
+                        &candidate_literal,
+                        &protected,
+                    )
+            })
+        })
+}
+
+fn candidate_reaches_protected_namespace(candidate: &Path) -> bool {
+    let component_matches = |component: &std::ffi::OsStr, expected: &str| {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            component
+                .to_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case(expected))
+        } else {
+            component == std::ffi::OsStr::new(expected)
+        }
+    };
+    let components: Vec<&std::ffi::OsStr> = candidate
+        .components()
+        .map(std::path::Component::as_os_str)
+        .collect();
+    let ends_at_namespace = components.last().is_some_and(|component| {
+        component_matches(component, ".codewhale") || component_matches(component, ".deepseek")
+    });
+    let has_namespace_state = components.windows(2).any(|window| {
+        (component_matches(window[0], ".codewhale") || component_matches(window[0], ".deepseek"))
+            && component_matches(window[1], "state")
+    });
+    ends_at_namespace
+        || has_namespace_state
+        || crate::tools::subagent::is_protected_subagent_state_path(candidate)
+}
+
+/// Read a workspace-local prompt artifact (`.codewhale/handoff.md`,
+/// `.codewhale/anchors.md`) without following symlinks into protected state or
+/// outside the workspace. Used by system-prompt/compaction readers that run in
+/// the host process outside the tool boundary.
+pub(crate) fn read_workspace_prompt_file(workspace: &Path, relative: &str) -> Option<String> {
+    let workspace_canon = workspace.canonicalize().ok()?;
+    let path = workspace.join(relative);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(&workspace_canon)
+        || is_state_transcript_path(&canonical)
+        || is_state_transcript_path(&path)
+    {
+        return None;
+    }
+    std::fs::read_to_string(&canonical).ok()
+}
+
 /// Generate a high-level summary of the project based on key files.
 ///
 /// Output is byte-stable across calls: `WalkBuilder` doesn't sort siblings
@@ -121,10 +249,26 @@ pub fn is_key_file(path: &Path) -> bool {
 /// and only falls back here when no project-context document exists.
 #[must_use]
 pub fn summarize_project(root: &Path) -> String {
+    summarize_project_filtered(root, |_| true)
+}
+
+/// Filtered [`summarize_project`] for callers that must hide host-reserved
+/// entries from the summary walk. Returning `false` hides the entry and skips
+/// descending into it.
+#[must_use]
+pub fn summarize_project_filtered<F>(root: &Path, filter: F) -> String
+where
+    F: Fn(&Path) -> bool + Send + Sync + 'static,
+{
     let mut key_files = Vec::new();
+    let filter = Arc::new(filter);
 
     let mut builder = WalkBuilder::new(root);
-    builder.hidden(false).follow_links(false).max_depth(Some(2));
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .max_depth(Some(2))
+        .filter_entry(move |entry| filter(entry.path()));
     let walker = builder.build();
 
     for entry in walker {
@@ -184,13 +328,31 @@ pub fn summarize_project(root: &Path) -> String {
 /// while making the rendered output byte-stable across runs.
 #[must_use]
 pub fn project_tree(root: &Path, max_depth: usize, follow_symlinks: bool) -> String {
+    project_tree_filtered(root, max_depth, follow_symlinks, |_| true)
+}
+
+/// Filtered [`project_tree`] for callers that must hide host-reserved entries
+/// from the rendered tree. Returning `false` hides the entry and skips
+/// descending into it.
+#[must_use]
+pub fn project_tree_filtered<F>(
+    root: &Path,
+    max_depth: usize,
+    follow_symlinks: bool,
+    filter: F,
+) -> String
+where
+    F: Fn(&Path) -> bool + Send + Sync + 'static,
+{
     let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    let filter = Arc::new(filter);
 
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
         .follow_links(follow_symlinks)
-        .max_depth(Some(max_depth + 1));
+        .max_depth(Some(max_depth + 1))
+        .filter_entry(move |entry| filter(entry.path()));
 
     for entry in builder.build().flatten() {
         if entry.file_type().is_some_and(|ft| ft.is_symlink()) && !follow_symlinks {
@@ -1896,6 +2058,191 @@ mod project_mapping_tests {
                 assert!(!msg.is_empty(), "error message must not be empty");
                 assert!(msg.contains("empty"), "unexpected error message: {msg}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod state_transcript_path_tests {
+    use std::path::Path;
+
+    #[test]
+    fn matches_overlapping_dot_codewhale_components_without_skipping() {
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/.codewhale/state/subagent-transcripts/x.jsonl"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagent-transcripts"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/.codewhale/state/subagents.v1.json"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagents.v1.json"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagent-transcripts-old/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/.codewhale/states/subagent-transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/other.json"
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn matching_is_exact_case_on_linux() {
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.Codewhale/state/subagent-transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/State/subagent-transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/Subagent-Transcripts/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/SubAgents.v1.json"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagent-transcripts/x.jsonl"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.codewhale/state/subagents.v1.json"
+        )));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn matching_is_case_insensitive_on_macos_and_windows() {
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.CODEWHALE/State/Subagent-Transcripts/x.jsonl"
+        )));
+        assert!(super::is_state_transcript_path(Path::new(
+            "/ws/.CodeWhale/STATE/SubAgents.v1.JSON"
+        )));
+    }
+
+    #[test]
+    fn absolute_workspace_path_resolves_relative_against_session_workspace() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("repo/sub");
+        std::fs::create_dir_all(&workspace).expect("mkdir");
+        let workspace_canonical = workspace.canonicalize().expect("canon");
+        assert_eq!(
+            super::absolute_workspace_path(Path::new("."), &workspace),
+            workspace_canonical,
+            "`.` must become the session workspace, not the process cwd"
+        );
+        assert_eq!(
+            super::absolute_workspace_path(Path::new("child"), &workspace),
+            workspace_canonical.join("child")
+        );
+        assert!(!super::workspace_is_strict_ancestor(
+            Path::new("."),
+            &workspace
+        ));
+    }
+
+    #[test]
+    fn workspace_conflicts_with_protected_state_rejects_namespaces_and_descendants() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("mkdir");
+        for candidate in [
+            ".codewhale",
+            ".codewhale/state",
+            ".codewhale/state/subagent-transcripts",
+            ".codewhale/state/subagents.v1.json",
+            ".codewhale/state/subagent-state-staging/123.1.tmp",
+            ".deepseek",
+            ".deepseek/state",
+            ".deepseek/state/subagent-transcripts/abc.jsonl",
+            ".deepseek/state/subagents.v1.json",
+            "..",
+        ] {
+            assert!(
+                super::workspace_conflicts_with_protected_state(Path::new(candidate), &workspace),
+                "candidate {candidate} must be refused while protected state is active"
+            );
+        }
+        let sub_workspace = workspace.join("sub");
+        std::fs::create_dir_all(&sub_workspace).expect("mkdir sub");
+        for candidate in [
+            workspace.join(".codewhale"),
+            workspace.join(".deepseek"),
+            workspace.join(".codewhale/state"),
+        ] {
+            assert!(
+                super::workspace_conflicts_with_protected_state(&candidate, &sub_workspace),
+                "namespace-rooted candidate {candidate:?} must be refused"
+            );
+        }
+        for candidate in [
+            ".",
+            "child",
+            "src/main.rs",
+            ".codewhale-other",
+            ".deepseek-notes",
+        ] {
+            assert!(
+                !super::workspace_conflicts_with_protected_state(Path::new(candidate), &workspace),
+                "ordinary candidate {candidate} must remain allowed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_conflicts_with_protected_state_matches_symlink_into_state_namespace() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("repo");
+        let state = workspace.join(".codewhale/state");
+        std::fs::create_dir_all(&state).expect("mkdir state");
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&state, &alias).expect("symlink alias");
+        assert!(
+            super::workspace_conflicts_with_protected_state(&alias, &workspace),
+            "a symlink resolving into the protected state namespace must be refused"
+        );
+    }
+
+    #[test]
+    fn agrees_with_protected_transcripts_scope() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let archive_dir = root.path().join(".codewhale/state/subagent-transcripts");
+        let archive_file = archive_dir.join("abc123.jsonl");
+        let state_file = root.path().join(".codewhale/state/subagents.v1.json");
+        let state_dir = root.path().join(".codewhale/state");
+        let sibling = root.path().join(".codewhale/state/other.json");
+        let ordinary = root.path().join("src/main.rs");
+        let scope = crate::tools::subagent::ProtectedTranscripts::new(
+            root.path().to_path_buf(),
+            "host-session".into(),
+        );
+
+        for (path, expected) in [
+            (archive_file.as_path(), true),
+            (archive_dir.as_path(), true),
+            (state_file.as_path(), true),
+            (state_dir.as_path(), false),
+            (sibling.as_path(), false),
+            (ordinary.as_path(), false),
+        ] {
+            assert_eq!(
+                super::is_state_transcript_path(path),
+                expected,
+                "static classifier mismatch for {}",
+                path.display()
+            );
+            assert_eq!(
+                scope.protects(path),
+                expected,
+                "ProtectedTranscripts scope mismatch for {}",
+                path.display()
+            );
         }
     }
 }
