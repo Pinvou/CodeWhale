@@ -1,5 +1,6 @@
 pub mod approval_mode;
 pub mod bash_arity;
+pub mod sensitive_paths;
 pub mod shell_expand;
 
 pub use approval_mode::ApprovalMode;
@@ -583,7 +584,27 @@ impl ExecPolicyEngine {
         // Deny rules match positional tokens at a word boundary: the command
         // must equal the rule or continue past it, so "rm" blocks "rm -rf /"
         // but NOT "rmdir" or "rmview". See `denied_prefix_matches`.
-        let deny_targets = deny_scan_targets(ctx.command);
+        let (deny_targets, expansion_truncated) = deny_scan_targets(ctx.command);
+        // Under-emitting is a bypass by construction: when the expansion cap
+        // dropped part of the command, no candidate list can be trusted, so
+        // the command is refused outright rather than evaluated against the
+        // truncated set. Both in-tree deny callers (`execpolicy`'s engine
+        // here, the TUI rules layer's `evaluate`) MUST keep this refusal —
+        // `expanded_commands`'s doc points deny callers at the checked form
+        // for exactly this contract.
+        if expansion_truncated {
+            return Ok(ExecPolicyDecision {
+                allow: false,
+                requires_approval: false,
+                matched_rule: None,
+                matched_action: None,
+                requirement: ExecApprovalRequirement::Forbidden {
+                    reason:
+                        "Command nesting exceeded the expansion safety cap; refusing to evaluate"
+                            .to_string(),
+                },
+            });
+        }
         if let Some(rule) = denied_prefixes.iter().find(|rule| {
             // Match the whole command OR any command the shell would actually
             // run for it — chained segments, command-substitution bodies, and
@@ -810,18 +831,24 @@ impl ExecPolicyEngine {
 /// over-splits (it ignores quoting), and for deny matching over-splitting is
 /// the safe direction, so keeping it costs nothing and cannot regress a rule
 /// that used to fire.
-fn deny_scan_targets(command: &str) -> Vec<String> {
+/// Returns the deny-scan targets plus whether the shell expansion hit a
+/// safety cap (nesting depth or command-line budget). A truncated expansion
+/// under-emits by construction — the dropped bodies never reach the list —
+/// so the caller must refuse the command outright instead of trusting the
+/// returned targets.
+fn deny_scan_targets(command: &str) -> (Vec<String>, bool) {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
+    let (expanded, truncated) = shell_expand::expanded_commands_checked(command);
     for target in std::iter::once(command.trim().to_string())
         .chain(command_segments(command))
-        .chain(shell_expand::expanded_commands(command))
+        .chain(expanded)
     {
         if !target.is_empty() && seen.insert(target.clone()) {
             targets.push(target);
         }
     }
-    targets
+    (targets, truncated)
 }
 
 /// Split a shell command into its top-level segments on the chaining/pipe
@@ -878,8 +905,8 @@ fn denied_prefix_matches(rule: &str, command: &str) -> bool {
     let rule_tokens: Vec<String> = normalize_command(rule)
         .split_whitespace()
         .map(sanitize_shell_wrappers)
+        .map(strip_surrounding_quotes)
         .filter(|token| !token.is_empty())
-        .map(ToOwned::to_owned)
         .collect();
     if rule_tokens.is_empty() {
         return false;
@@ -887,8 +914,8 @@ fn denied_prefix_matches(rule: &str, command: &str) -> bool {
     let command_tokens: Vec<String> = normalize_command(command)
         .split_whitespace()
         .map(sanitize_shell_wrappers)
+        .map(strip_surrounding_quotes)
         .filter(|token| !token.is_empty())
-        .map(ToOwned::to_owned)
         .collect();
 
     // `FOO=bar git push` is still a `git push`. Skip leading environment
@@ -963,6 +990,27 @@ fn denied_prefix_matches(rule: &str, command: &str) -> bool {
     false
 }
 
+/// Strip one matching quote pair from a token's edges: `"git` → `git`,
+/// `'push'` → `push`. Deny-rule text often quotes tokens (`bash -c "git
+/// push --force"`), and the decoded command candidates the engine matches
+/// have already had their quotes removed — comparing a quoted rule token
+/// against the decoded command could never meet, while the TUI TOML channel
+/// (shlex on both sides) DID match the same rule and command. Stripping the
+/// same pair on both sides here makes the two deny channels agree; for deny
+/// rules the direction is widened matching (fail-closed), and a rule that
+/// genuinely targets a literal starting quote can still spell it as `\"`
+/// (sanitize_shell_wrappers keeps it, since the pair check sees escaped
+/// edges only when the token itself starts and ends with the same quote
+/// character).
+fn strip_surrounding_quotes(token: &str) -> String {
+    // Edge characters only: a token's INTERIOR is untouched, so a rule
+    // naming a literal quote still matches commands that carry it mid-token.
+    token
+        .trim_start_matches(['"', '\''])
+        .trim_end_matches(['"', '\''])
+        .to_string()
+}
+
 /// True for a cmd.exe-style single-letter flag such as `/f`, `/s`, `/q`, `/y`.
 ///
 /// cmd.exe flags are a slash plus exactly one letter (`del /f /s /q`, `xcopy
@@ -1030,17 +1078,41 @@ fn sanitize_shell_wrappers(token: &str) -> &str {
         token = rest;
     }
     token = token.trim_start_matches(['(', '{']);
-    token.trim_end_matches([')', '}', ';'])
+    // A trailing backtick is stripped alongside `)`/`}`/`;`: a raw
+    // backtick-substitution token must not keep a wrapper byte that prevents
+    // its body from matching the same rule the body matches when typed
+    // bare (`cat /etc/shadow` vs `` `cat /etc/shadow` ``). A LEADING
+    // backtick is not stripped here — the raw `` `cat /etc/shadow` `` token
+    // keeps `` `cat ``, which never matches a rule head; that is inert
+    // because the backtick arm always expands the body into its own
+    // candidate, and the tokenizer never produces a leading-backtick token
+    // that hides a real head token.
+    token.trim_end_matches([')', '}', ';', '`'])
 }
 
 fn normalize_command(value: &str) -> String {
-    // Normalize: lowercase, collapse internal whitespace to single spaces.
-    // This prevents bypass via "git  status" (double space) vs "git status".
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+    normalize_command_with_case(value, platform_paths_are_case_insensitive())
+}
+
+/// Lowercase and collapse internal whitespace to single spaces, so
+/// `git  status` cannot bypass a `git status` rule by re-spacing.
+///
+/// The fold class keys off the same platform flag the containment parser
+/// uses: on NTFS/APFS-style hosts the filesystem folds long s, dotless i,
+/// final sigma, and micro sign exactly like [`sensitive_paths::
+/// folded_string`], so an exec-channel rule spelled `~/.ssh/id_rsa` must
+/// also catch `~/.ssh/ıd_rsa` — the read deny-list denies that spelling,
+/// and one inventory consumed by two channels must not produce opposite
+/// verdicts. On case-sensitive hosts only ASCII case folds, matching the
+/// filesystem: `Cat` and `cat` are different files there, and the ASCII
+/// fold that remains is the documented over-emission face.
+fn normalize_command_with_case(value: &str, case_insensitive: bool) -> String {
+    let lowered = if case_insensitive {
+        sensitive_paths::folded_string(value, true)
+    } else {
+        value.to_ascii_lowercase()
+    };
+    lowered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn first_token(command: &str) -> String {
@@ -1186,7 +1258,10 @@ struct PathForMatching {
 /// files — compare equal, so a narrow `Allow` ask-rule written for a reviewed
 /// file would also authorize a same-name-different-case file that was never
 /// reviewed.
-const fn platform_paths_are_case_insensitive() -> bool {
+///
+/// Public so consumers of the containment parser (the read deny-list) key
+/// their case folding off the same platform set instead of re-deriving it.
+pub const fn platform_paths_are_case_insensitive() -> bool {
     cfg!(any(target_os = "windows", target_os = "macos"))
 }
 
@@ -3848,5 +3923,84 @@ mod tests {
             sandbox_mode: Some("workspace-write"),
             workspace_roots: Vec::new(),
         }
+    }
+
+    /// Round-13 (the "shared decode representation" family): a QUOTED
+    /// command against an unquoted deny rule must match the same way in
+    /// BOTH in-tree deny channels. The TUI TOML channel shlex-strips both
+    /// sides, so `bash -c "git push --force"` matched a `bash -c git push
+    /// --force` rule there while the engine channel kept the quotes inside
+    /// its tokens (`"git` ≠ `git`) and allowed the same pair — one rule,
+    /// one command, opposite verdicts. Edge quote characters are now
+    /// stripped on both sides here, so the channels agree; direction is
+    /// widened matching for deny rules (fail-closed).
+    #[test]
+    fn quoted_command_tokens_match_unquoted_rules() {
+        let rule = "bash -c git push --force";
+        assert!(
+            denied_prefix_matches(rule, "bash -c \"git push --force\""),
+            "a double-quoted command must match the unquoted rule like the TOML channel does"
+        );
+        assert!(
+            denied_prefix_matches(rule, "bash -c 'git push --force'"),
+            "single-quoted spelling must match too"
+        );
+        assert!(
+            denied_prefix_matches(
+                "bash -c \"git push --force\"",
+                "bash -c \"git push --force\""
+            ),
+            "a quoted rule keeps matching its identical command"
+        );
+        assert!(
+            !denied_prefix_matches(rule, "git push --force"),
+            "a bare command does not satisfy the bash -c anchor (both channels agree)"
+        );
+        assert!(
+            !denied_prefix_matches(rule, "bash -c \"git push --force-with-lease\""),
+            "positional tokens keep exact matching"
+        );
+    }
+
+    /// Round-12 P1: the exec channel must fold the same class the
+    /// containment channel folds on folding hosts — otherwise a host whose
+    /// filesystem equates `~/.ssh/ıd_rsa` with `~/.ssh/id_rsa` (the read
+    /// deny-list denies both spellings) lets the spelling past the exec
+    /// gate. Dual-flag pin so the folding arm runs on Linux CI; the
+    /// end-to-end engine pin is Windows-gated in `sensitive_paths`.
+    #[test]
+    fn command_normalization_folds_the_platform_class_on_folding_hosts() {
+        // Case-sensitive host: only ASCII folds. The dotless-i spelling
+        // names a different file there and must stay unfolded.
+        assert_eq!(
+            normalize_command_with_case("cat ~/.ssh/\u{131}d_rsa", false),
+            "cat ~/.ssh/\u{131}d_rsa"
+        );
+        // Folding host: long s and dotless i fold exactly like
+        // `sensitive_paths::folded_string`, so the executed file matches
+        // the rule token.
+        assert_eq!(
+            normalize_command_with_case("cat ~/.ssh/\u{131}d_rsa", true),
+            "cat ~/.ssh/id_rsa"
+        );
+        assert_eq!(
+            normalize_command_with_case("cat ~/.pgpa\u{17f}\u{17f}", true),
+            "cat ~/.pgpass"
+        );
+        // İ stays distinct (i + combining dot) — the stricter class the
+        // containment channel documents, never a looser merge.
+        assert_ne!(
+            normalize_command_with_case("cat ~/.ssh/\u{130}d_rsa", true),
+            "cat ~/.ssh/id_rsa"
+        );
+        // Whitespace collapse is preserved under both flags.
+        assert_eq!(
+            normalize_command_with_case("git   status", true),
+            "git status"
+        );
+        assert_eq!(
+            normalize_command_with_case("git   status", false),
+            "git status"
+        );
     }
 }
