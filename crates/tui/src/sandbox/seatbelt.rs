@@ -266,6 +266,13 @@ fn generate_policy(
     if !denied_read_subpaths.is_empty() {
         full_policy.push_str("\n\n; Opt-in read deny-list (user-configured)\n");
         for path in denied_read_subpaths {
+            if path.to_str().is_none() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "protected read deny path is not valid UTF-8 and cannot be expressed in the Seatbelt profile; refusing to emit a lossy deny rule"
+                );
+                continue;
+            }
             let escaped = path
                 .to_string_lossy()
                 .replace('\\', "\\\\")

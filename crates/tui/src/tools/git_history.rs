@@ -96,6 +96,11 @@ impl ToolSpec for GitLogTool {
         let mut args = vec![
             "log".to_string(),
             "--no-color".to_string(),
+            // Match diff/show: repo-configured external diff, textconv, and
+            // submodule log helpers must not run from a nominal history read.
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--submodule=short".to_string(),
             format!("--max-count={max_count}"),
             "--date=iso-strict".to_string(),
             "--pretty=format:%H%nAuthor: %an <%ae>%nDate: %ad%nSubject: %s%n".to_string(),
@@ -115,7 +120,12 @@ impl ToolSpec for GitLogTool {
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
-        let output = super::git::run_git_command(&git_ctx.working_dir, &args).await?;
+        let output = super::git::run_git_command_with_workspace(
+            &context.workspace,
+            &git_ctx.working_dir,
+            &args,
+        )
+        .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Ok(
@@ -213,8 +223,7 @@ impl ToolSpec for GitShowTool {
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
-        let rev = required_str(&input, "rev")?;
-        validate_git_rev(rev)?;
+        let rev = validate_git_rev(required_str(&input, "rev")?)?;
         let git_ctx = resolve_git_context(context, optional_str(&input, "path")?)?;
         let patch = optional_bool(&input, "patch", true)?;
         let stat = optional_bool(&input, "stat", true)?;
@@ -250,7 +259,12 @@ impl ToolSpec for GitShowTool {
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
-        let output = super::git::run_git_command(&git_ctx.working_dir, &args).await?;
+        let output = super::git::run_git_command_with_workspace(
+            &context.workspace,
+            &git_ctx.working_dir,
+            &args,
+        )
+        .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Ok(ToolResult::error(format!(
@@ -364,8 +378,7 @@ impl ToolSpec for GitBlameTool {
             ToolError::invalid_input(format!("Path has no parent directory: {path_str}"))
         })?;
         let pathspec = pathspec_from(working_dir, &resolved_path);
-        let rev = optional_str(&input, "rev")?.unwrap_or("HEAD");
-        validate_git_rev(rev)?;
+        let rev = validate_git_rev(optional_str(&input, "rev")?.unwrap_or("HEAD"))?;
         let start_line = optional_u64(&input, "start_line", DEFAULT_BLAME_START_LINE)?.max(1);
         let max_lines = optional_u64(&input, "max_lines", DEFAULT_BLAME_MAX_LINES)?
             .clamp(1, MAX_BLAME_MAX_LINES);
@@ -393,7 +406,9 @@ impl ToolSpec for GitBlameTool {
         args.push(pathspec.display().to_string());
 
         let command_str = format_command(working_dir, &args);
-        let output = super::git::run_git_command(working_dir, &args).await?;
+        let output =
+            super::git::run_git_command_with_workspace(&context.workspace, working_dir, &args)
+                .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Ok(ToolResult::error(format!(
@@ -490,7 +505,7 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
     })
 }
 
-fn validate_git_rev(rev: &str) -> Result<(), ToolError> {
+fn validate_git_rev(rev: &str) -> Result<&str, ToolError> {
     let trimmed = rev.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(
@@ -515,7 +530,9 @@ fn validate_git_rev(rev: &str) -> Result<(), ToolError> {
             "git revision must not contain control characters".to_string(),
         ));
     }
-    Ok(())
+    // Return the normalized spelling so callers pass exactly the revision
+    // that was validated (leading/trailing whitespace never reaches git).
+    Ok(trimmed)
 }
 
 fn canonical_or_workspace(workspace: &Path) -> PathBuf {
@@ -847,6 +864,34 @@ mod tests {
             .await
             .expect("ordinary state file blame executes");
         assert!(result.success, "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn git_log_pins_diff_helper_defenses_and_normalizes_revision() {
+        assert_eq!(validate_git_rev("  HEAD \n").expect("trimmed rev"), "HEAD");
+        assert!(validate_git_rev(" \t ").is_err());
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
+        commit_all(tmp.path(), "first");
+        let ctx = ToolContext::new(tmp.path());
+        let result = GitLogTool.execute(json!({}), &ctx).await.expect("execute");
+        assert!(result.success, "{}", result.content);
+        let command = result
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("command"))
+            .and_then(Value::as_str)
+            .expect("command metadata");
+        for flag in ["--no-ext-diff", "--no-textconv", "--submodule=short"] {
+            assert!(
+                command.contains(flag),
+                "git log argv must pin {flag}: {command}"
+            );
+        }
     }
 
     #[tokio::test]

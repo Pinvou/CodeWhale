@@ -81,11 +81,29 @@ fn validate_anchors_path(app: &App, path: &std::path::Path) -> Result<(), String
         .workspace
         .canonicalize()
         .map_err(|e| format!("Failed to resolve workspace: {e}"))?;
-    if let Some(parent) = path.parent()
-        && let Ok(meta) = std::fs::symlink_metadata(parent)
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Anchors path has no parent directory".to_string())?;
+    if let Ok(meta) = std::fs::symlink_metadata(parent)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         return Err("Anchors directory must not be a symlink or non-directory".to_string());
+    }
+    // Resolve the parent directory even when `anchors.md` itself does not
+    // exist yet: the file write/create would follow a symlinked or Windows
+    // junction/reparse-point parent outside the workspace even though the
+    // absent leaf passed the checks below. Require the resolved parent to be
+    // exactly the workspace-local `.codewhale` (or legacy `.deepseek`) state
+    // directory.
+    if parent.exists() {
+        let canonical_parent = parent
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve the anchors directory: {e}"))?;
+        let canonical_codewhale = workspace.join(".codewhale");
+        let canonical_deepseek = workspace.join(".deepseek");
+        if canonical_parent != canonical_codewhale && canonical_parent != canonical_deepseek {
+            return Err("Anchors directory escapes the workspace state directory".to_string());
+        }
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -344,5 +362,34 @@ mod tests {
         let result = anchor(&mut app, Some("injected"));
         assert!(result.is_error, "{:?}", result.message);
         assert_eq!(std::fs::read_to_string(&ledger).unwrap(), "LEDGER_SECRET");
+    }
+
+    #[test]
+    fn anchor_rejects_escaped_codewhale_directory() {
+        #[cfg(any(unix, windows))]
+        {
+            let tmpdir = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let mut app = create_test_app_with_tmpdir(&tmpdir);
+            std::fs::write(outside.path().join("anchors.md"), "OUTSIDE").unwrap();
+            #[cfg(unix)]
+            let linked =
+                std::os::unix::fs::symlink(outside.path(), tmpdir.path().join(".codewhale"))
+                    .is_ok();
+            #[cfg(windows)]
+            let linked =
+                std::os::windows::fs::symlink_dir(outside.path(), tmpdir.path().join(".codewhale"))
+                    .is_ok();
+            if !linked {
+                return;
+            }
+            let result = anchor(&mut app, Some("injected"));
+            assert!(result.is_error, "{:?}", result.message);
+            assert_eq!(
+                std::fs::read_to_string(outside.path().join("anchors.md")).unwrap(),
+                "OUTSIDE",
+                "anchors must never be written through an escaped state directory"
+            );
+        }
     }
 }

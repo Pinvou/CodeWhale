@@ -103,7 +103,8 @@ impl ToolSpec for GitStatusTool {
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
-        let output = run_git_command(&git_ctx.working_dir, &args).await?;
+        let output =
+            run_git_command_with_workspace(&context.workspace, &git_ctx.working_dir, &args).await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -217,7 +218,8 @@ impl ToolSpec for GitDiffTool {
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
-        let output = run_git_command(&git_ctx.working_dir, &args).await?;
+        let output =
+            run_git_command_with_workspace(&context.workspace, &git_ctx.working_dir, &args).await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -346,11 +348,13 @@ pub(super) async fn filter_protected_status_output(
     if status_output.is_empty() {
         return Ok(Some(String::new()));
     }
-    let repo_root = repo_toplevel(working_dir).await.ok_or_else(|| {
-        ToolError::execution_failed(
-            "git status output could not be filtered: repository root is unavailable",
-        )
-    })?;
+    let repo_root = repo_toplevel_with_workspace(&context.workspace, working_dir)
+        .await
+        .ok_or_else(|| {
+            ToolError::execution_failed(
+                "git status output could not be filtered: repository root is unavailable",
+            )
+        })?;
     let filtered = transcripts
         .filter_git_status_output(status_output, &repo_root)
         .ok_or_else(|| {
@@ -387,6 +391,21 @@ pub(super) async fn guard_git_output_paths(
     working_dir: &Path,
     rev: Option<&str>,
 ) -> Result<Vec<String>, ToolError> {
+    guard_git_output_paths_with_range(context, working_dir, rev, None).await
+}
+
+/// Range-aware form of [`guard_git_output_paths`]. `range_args` carries the
+/// exact revision arguments a caller puts after `git diff` (for example
+/// `--cached <base>`, `<base>...HEAD`, `<base>`, or `HEAD`) so the
+/// rename/copy probe runs over the same revision range the real diff uses.
+/// A `None` range keeps the legacy probe over the working-tree and cached
+/// diffs; `tasks.rs` and `git_diff` continue to call the 3-argument wrapper.
+pub(super) async fn guard_git_output_paths_with_range(
+    context: &ToolContext,
+    working_dir: &Path,
+    rev: Option<&str>,
+    range_args: Option<&[String]>,
+) -> Result<Vec<String>, ToolError> {
     let Some(transcripts) = context.protected_subagent_transcripts() else {
         return Ok(Vec::new());
     };
@@ -395,11 +414,14 @@ pub(super) async fn guard_git_output_paths(
             "git is not installed or not in PATH",
         ));
     }
-    let repo_root = repo_toplevel(working_dir).await.ok_or_else(|| {
-        ToolError::execution_failed(
-            "git diff/show could not be filtered: repository root is unavailable",
-        )
-    })?;
+    let workspace_root = context.workspace.as_path();
+    let repo_root = repo_toplevel_with_workspace(workspace_root, working_dir)
+        .await
+        .ok_or_else(|| {
+            ToolError::execution_failed(
+                "git diff/show could not be filtered: repository root is unavailable",
+            )
+        })?;
     let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(&repo_root);
     if transcripts.protects_with_resolved(&repo_root, &repo_canonical) {
         return Err(transcript_permission_error());
@@ -411,6 +433,7 @@ pub(super) async fn guard_git_output_paths(
     if transcripts.scoped_status_reveals_transcripts(&repo_root) {
         return Err(transcript_permission_error());
     }
+    let mut rename_probe_rev: Option<String> = None;
     if let Some(rev) = rev {
         match rev_colon_path(rev) {
             RevColonPath::CommitPath {
@@ -421,15 +444,23 @@ pub(super) async fn guard_git_output_paths(
                 // OID + `:path` is relative to that tree, so checking only
                 // `repo_root.join(path)` would miss protected blobs inside it.
                 // Tree/blob revisions ignore the exclusion pathspecs below.
-                ensure_commit_rev(working_dir, rev_side).await?;
+                ensure_commit_rev(workspace_root, working_dir, rev_side).await?;
                 if !path.is_empty() {
                     check_rev_path(path, working_dir, &repo_root, &transcripts)?;
                 }
+                // Validate the FULL `<rev>:<path>` argument resolves to one
+                // object. Git parses forms like `HEAD:./..`, `HEAD:src..`, or
+                // `HEAD:src..HEAD` as commit ranges (printing every commit in
+                // the range and ignoring pathspec exclusions); a full-rev
+                // `rev-parse --verify` rejects those while still accepting a
+                // legitimate filename containing `..` such as `HEAD:src/a..b`.
+                require_single_rev_object(workspace_root, working_dir, rev).await?;
             }
             RevColonPath::IndexPath(path) => {
                 if !path.is_empty() {
                     check_rev_path(path, working_dir, &repo_root, &transcripts)?;
                 }
+                require_single_rev_object(workspace_root, working_dir, rev).await?;
             }
             RevColonPath::NoPath {
                 rev: rev_side,
@@ -439,8 +470,16 @@ pub(super) async fn guard_git_output_paths(
                 // directly (raw OID, or a tag pointing at one); git ignores
                 // pathspec exclusions when showing such an object, so require
                 // the rev to peel to a commit when protected state is active.
-                if !message_search {
-                    ensure_commit_rev(working_dir, rev_side).await?;
+                // The peeled commit id (never the original spelling) is what
+                // the rename probe runs against, so an annotated tag's header
+                // cannot desynchronize metadata parsing.
+                if message_search {
+                    rename_probe_rev = Some(
+                        require_single_rev_object(workspace_root, working_dir, rev_side).await?,
+                    );
+                } else {
+                    rename_probe_rev =
+                        Some(ensure_commit_rev(workspace_root, working_dir, rev_side).await?);
                 }
             }
             RevColonPath::Ambiguous => {
@@ -482,12 +521,52 @@ pub(super) async fn guard_git_output_paths(
     // Excluding only the protected source path makes git treat a rename/copy
     // out of the archive as a brand-new file at the unprotected destination,
     // printing the full transcript content. Exclude those destinations too.
-    let rename_destinations =
-        if matches!(rev.map(rev_colon_path), Some(RevColonPath::NoPath { .. })) || rev.is_none() {
-            protected_rename_destinations(working_dir, &repo_root, &transcripts, rev).await?
-        } else {
-            Vec::new()
-        };
+    let rename_destinations = if let Some(rev_probe) = rename_probe_rev.as_deref() {
+        protected_rename_destinations_for_rev(
+            workspace_root,
+            working_dir,
+            &repo_root,
+            &transcripts,
+            rev_probe,
+        )
+        .await?
+    } else if rev.is_some() {
+        Vec::new()
+    } else if let Some(range_args) = range_args {
+        protected_rename_destinations_for_diff(
+            workspace_root,
+            working_dir,
+            &repo_root,
+            &transcripts,
+            range_args,
+        )
+        .await?
+    } else {
+        let mut destinations = Vec::new();
+        for cached in [false, true] {
+            let mut extra = Vec::new();
+            if cached {
+                extra.push("--cached".to_string());
+            }
+            let args = rename_probe_args("diff", &extra);
+            let output = run_git_command_with_workspace(workspace_root, working_dir, &args).await?;
+            ensure_rename_probe_succeeded(
+                &output,
+                if cached {
+                    "cached diff"
+                } else {
+                    "working-tree diff"
+                },
+            )?;
+            collect_protected_rename_destinations(
+                &output.stdout,
+                &repo_root,
+                &transcripts,
+                &mut destinations,
+            )?;
+        }
+        destinations
+    };
     for destination in rename_destinations {
         let exclusion = format!("{magic}{destination}");
         if !exclusions.contains(&exclusion) {
@@ -497,35 +576,53 @@ pub(super) async fn guard_git_output_paths(
     Ok(exclusions)
 }
 
-/// Return the destination paths of renames/copies whose source is protected.
-/// Runs with the same hardened runner/pins as the diff itself and with no
-/// exclusion pathspecs so git still pairs the rename before we add the
-/// destination to the caller's exclusions.
-async fn protected_rename_destinations(
+/// Common argument prefix for a rename/copy metadata probe. `--find-copies-harder`
+/// makes the probe at least as aggressive as the diff/show it guards (it
+/// detects copies from unmodified protected sources too); `-M`/`-C` are
+/// explicit so repository `diff.renames=false` cannot weaken the probe. The
+/// global runner pins (`-c diff.relative=false -c diff.renameLimit=0`) keep
+/// path bases repo-root-relative and rename detection exhaustive for both the
+/// probe and the actual diff/show.
+fn rename_probe_args(command: &str, extra: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "-c".to_string(),
+        "core.quotepath=false".to_string(),
+        command.to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--submodule=short".to_string(),
+        "--name-status".to_string(),
+        "-z".to_string(),
+        "-M".to_string(),
+        "-C".to_string(),
+        "--find-copies-harder".to_string(),
+    ];
+    args.extend(extra.iter().cloned());
+    args
+}
+
+/// Return the destination paths of renames/copies whose source is protected
+/// for a revision-based show. `commit` is the peeled commit id (never the
+/// user's spelling), so annotated-tag headers never appear in metadata. For
+/// merge commits, git's combined `--name-status` is not a single-parent
+/// rename list, so each parent is diffed separately and every parent's
+/// rename/copy destinations are collected; failure to run any probe refuses
+/// the show.
+async fn protected_rename_destinations_for_rev(
+    workspace_root: &Path,
     working_dir: &Path,
     repo_root: &Path,
     transcripts: &crate::tools::subagent::ProtectedTranscripts,
-    rev: Option<&str>,
+    commit: &str,
 ) -> Result<Vec<String>, ToolError> {
+    let parents = commit_parents(workspace_root, working_dir, commit).await?;
     let mut destinations = Vec::new();
-    if let Some(rev) = rev {
-        let args = vec![
-            "-c".to_string(),
-            "core.quotepath=false".to_string(),
-            "show".to_string(),
-            "--no-color".to_string(),
-            "--no-ext-diff".to_string(),
-            "--no-textconv".to_string(),
-            "--submodule=short".to_string(),
-            "--format=".to_string(),
-            "--name-status".to_string(),
-            "-z".to_string(),
-            "-M".to_string(),
-            "-C".to_string(),
-            rev.to_string(),
-        ];
-        let output = run_git_command(working_dir, &args).await?;
-        if output.status.success() {
+    if parents.len() > 1 {
+        for parent in &parents {
+            let args = rename_probe_args("diff", &[parent.clone(), commit.to_string()]);
+            let output = run_git_command_with_workspace(workspace_root, working_dir, &args).await?;
+            ensure_rename_probe_succeeded(&output, "merge parent diff")?;
             collect_protected_rename_destinations(
                 &output.stdout,
                 repo_root,
@@ -533,36 +630,120 @@ async fn protected_rename_destinations(
                 &mut destinations,
             )?;
         }
-        return Ok(destinations);
-    }
-    for cached in [false, true] {
-        let mut args = vec![
-            "-c".to_string(),
-            "core.quotepath=false".to_string(),
-            "diff".to_string(),
-            "--no-color".to_string(),
-            "--no-ext-diff".to_string(),
-            "--no-textconv".to_string(),
-            "--submodule=short".to_string(),
-            "--name-status".to_string(),
-            "-z".to_string(),
-            "-M".to_string(),
-            "-C".to_string(),
-        ];
-        if cached {
-            args.push("--cached".to_string());
-        }
-        let output = run_git_command(working_dir, &args).await?;
-        if output.status.success() {
-            collect_protected_rename_destinations(
-                &output.stdout,
-                repo_root,
-                transcripts,
-                &mut destinations,
-            )?;
-        }
+    } else {
+        let args = rename_probe_args("show", &["--format=".to_string(), commit.to_string()]);
+        let output = run_git_command_with_workspace(workspace_root, working_dir, &args).await?;
+        ensure_rename_probe_succeeded(&output, "revision show")?;
+        collect_protected_rename_destinations(
+            &output.stdout,
+            repo_root,
+            transcripts,
+            &mut destinations,
+        )?;
     }
     Ok(destinations)
+}
+
+/// Resolve one commit's parent list via `git rev-list --parents -n 1`.
+/// Malformed or failed output fails closed so merge detection cannot
+/// silently fall back to combined-diff metadata.
+async fn commit_parents(
+    workspace_root: &Path,
+    working_dir: &Path,
+    commit: &str,
+) -> Result<Vec<String>, ToolError> {
+    let args = vec![
+        "rev-list".to_string(),
+        "--parents".to_string(),
+        "-n".to_string(),
+        "1".to_string(),
+        commit.to_string(),
+    ];
+    let output = run_git_command_with_workspace(workspace_root, working_dir, &args).await?;
+    if !output.status.success() {
+        return Err(ToolError::execution_failed(format!(
+            "git merge-parent detection failed while filtering protected state: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
+    let Some(line) = lines.next() else {
+        return Err(ToolError::execution_failed(
+            "git merge-parent detection returned no commit while filtering protected state",
+        ));
+    };
+    if lines.next().is_some() {
+        return Err(ToolError::execution_failed(
+            "git merge-parent detection returned more than one commit while filtering protected state",
+        ));
+    }
+    let mut tokens = line.split_whitespace();
+    let Some(commit_id) = tokens.next() else {
+        return Err(ToolError::execution_failed(
+            "git merge-parent detection returned a malformed record",
+        ));
+    };
+    if !is_single_object_id(commit_id) {
+        return Err(ToolError::execution_failed(
+            "git merge-parent detection returned a non-object commit id",
+        ));
+    }
+    let parents: Vec<String> = tokens.map(str::to_string).collect();
+    if parents.iter().any(|parent| !is_single_object_id(parent)) {
+        return Err(ToolError::execution_failed(
+            "git merge-parent detection returned a malformed parent id",
+        ));
+    }
+    Ok(parents)
+}
+
+/// Probe an exact `git diff <revision_args...>` range for renames/copies out
+/// of protected state. Used by range-based diff callers (`review`, `verify`).
+async fn protected_rename_destinations_for_diff(
+    workspace_root: &Path,
+    working_dir: &Path,
+    repo_root: &Path,
+    transcripts: &crate::tools::subagent::ProtectedTranscripts,
+    revision_args: &[String],
+) -> Result<Vec<String>, ToolError> {
+    let args = rename_probe_args("diff", revision_args);
+    let output = run_git_command_with_workspace(workspace_root, working_dir, &args).await?;
+    ensure_rename_probe_succeeded(&output, "diff range")?;
+    let mut destinations = Vec::new();
+    collect_protected_rename_destinations(
+        &output.stdout,
+        repo_root,
+        transcripts,
+        &mut destinations,
+    )?;
+    Ok(destinations)
+}
+
+fn ensure_rename_probe_succeeded(
+    output: &std::process::Output,
+    stage: &str,
+) -> Result<(), ToolError> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    check_rename_probe_result(output.status.success(), &stderr, stage)
+}
+
+fn check_rename_probe_result(success: bool, stderr: &str, stage: &str) -> Result<(), ToolError> {
+    if !success {
+        return Err(ToolError::execution_failed(format!(
+            "git rename detection failed while filtering protected state ({stage}): {}",
+            stderr.trim()
+        )));
+    }
+    if stderr
+        .to_ascii_lowercase()
+        .contains("rename detection was skipped")
+    {
+        return Err(ToolError::execution_failed(format!(
+            "git skipped rename detection while filtering protected state ({stage}); refusing to emit a diff/show that could expose a protected rename"
+        )));
+    }
+    Ok(())
 }
 
 fn collect_protected_rename_destinations(
@@ -571,32 +752,50 @@ fn collect_protected_rename_destinations(
     transcripts: &crate::tools::subagent::ProtectedTranscripts,
     destinations: &mut Vec<String>,
 ) -> Result<(), ToolError> {
-    let tokens: Vec<&[u8]> = output
-        .split(|byte| *byte == 0)
-        .filter(|token| !token.is_empty())
-        .collect();
+    if output.is_empty() {
+        return Ok(());
+    }
+    let mut tokens: Vec<&[u8]> = output.split(|byte| *byte == 0).collect();
+    // `-z` records are NUL-terminated; drop exactly one trailing empty token.
+    // Interior empties stay and fail the status/path checks below.
+    if tokens.last().is_some_and(|token| token.is_empty()) {
+        tokens.pop();
+    }
     let mut index = 0;
     while index < tokens.len() {
-        let status = tokens[index];
+        let status_bytes = tokens[index];
         index += 1;
-        let is_rename = status
-            .first()
-            .is_some_and(|code| matches!(*code, b'R' | b'C'));
-        if !is_rename {
-            // Ordinary `M\0path\0` / `A\0path\0` record.
-            if index < tokens.len() {
-                index += 1;
-            }
-            continue;
-        }
-        if index + 1 >= tokens.len() {
+        let status = std::str::from_utf8(status_bytes).map_err(|_| {
+            ToolError::execution_failed(
+                "git rename metadata carries a non-UTF-8 status token; refusing diff/show",
+            )
+        })?;
+        let two_paths = classify_git_name_status(status)?;
+        let paths_needed = if two_paths { 2 } else { 1 };
+        if index + paths_needed > tokens.len() {
             return Err(ToolError::execution_failed(
-                "git rename metadata ended before both paths were reported",
+                "git rename metadata ended before all reported paths were present",
             ));
+        }
+        if !two_paths {
+            // Ordinary `M\0path\0` / `A\0path\0` record.
+            let path = tokens[index];
+            if path.is_empty() {
+                return Err(ToolError::execution_failed(
+                    "git diff metadata carries an empty path; refusing diff/show",
+                ));
+            }
+            index += 1;
+            continue;
         }
         let old_path = path_from_git_metadata(tokens[index])?;
         let new_path = path_from_git_metadata(tokens[index + 1])?;
         index += 2;
+        if old_path.as_os_str().is_empty() || new_path.as_os_str().is_empty() {
+            return Err(ToolError::execution_failed(
+                "git rename metadata carries an empty path; refusing diff/show",
+            ));
+        }
         let protected = transcripts.protects(&repo_root.join(&old_path))
             || transcripts.scoped_status_reveals_transcripts(&repo_root.join(&old_path));
         if protected {
@@ -613,6 +812,28 @@ fn collect_protected_rename_destinations(
         }
     }
     Ok(())
+}
+
+/// Strict single-parent `--name-status` grammar: `R`/`C` with a numeric
+/// similarity score (two paths), or one of the single-letter statuses
+/// (`A|C|D|M|T|U|X|B`, one path). Tag headers, combined-merge tokens such as
+/// `DD`/`RR`, and anything else refuse rather than being skipped.
+fn classify_git_name_status(status: &str) -> Result<bool, ToolError> {
+    let bytes = status.as_bytes();
+    match bytes {
+        [b'R' | b'C', rest @ ..]
+            if !rest.is_empty() && rest.iter().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Ok(true)
+        }
+        [b'A' | b'C' | b'D' | b'M' | b'T' | b'U' | b'X' | b'B'] => Ok(false),
+        _ => {
+            let shown: String = status.chars().take(32).collect();
+            Err(ToolError::execution_failed(format!(
+                "git rename metadata carries an unrecognized status token {shown:?}; refusing diff/show"
+            )))
+        }
+    }
 }
 
 fn path_from_git_metadata(bytes: &[u8]) -> Result<PathBuf, ToolError> {
@@ -707,10 +928,19 @@ fn rev_colon_path(rev: &str) -> RevColonPath<'_> {
     }
 }
 
-/// Require a revision side to peel to a commit. This rejects raw tree/blob
-/// OIDs and tags-to-trees, whose `git show` output ignores pathspec
-/// exclusions.
-async fn ensure_commit_rev(working_dir: &Path, rev_side: &str) -> Result<(), ToolError> {
+/// Require a revision side to peel to a commit, returning the trimmed peeled
+/// commit id. This rejects raw tree/blob OIDs and tags-to-trees, whose
+/// `git show` output ignores pathspec exclusions. A revision that does not
+/// resolve at all (nonexistent ref, unborn HEAD) is an invalid-input error
+/// with a useful message instead of the commit/tag refusal; a resolved
+/// non-commit object keeps the permission refusal. A range that names more
+/// than one object is refused by [`require_single_rev_object`].
+async fn ensure_commit_rev(
+    workspace_root: &Path,
+    working_dir: &Path,
+    rev_side: &str,
+) -> Result<String, ToolError> {
+    require_single_rev_object(workspace_root, working_dir, rev_side).await?;
     let peel = vec![
         "rev-parse".to_string(),
         "--verify".to_string(),
@@ -718,13 +948,54 @@ async fn ensure_commit_rev(working_dir: &Path, rev_side: &str) -> Result<(), Too
         "--end-of-options".to_string(),
         format!("{rev_side}^{{commit}}"),
     ];
-    let output = run_git_command(working_dir, &peel).await?;
-    if !output.status.success() {
+    let output = run_git_command_with_workspace(workspace_root, working_dir, &peel).await?;
+    let peeled = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || !is_single_object_id(&peeled) {
         return Err(ToolError::permission_denied(
             "git show accepts only commit/tag revisions while protected sub-agent state is active.",
         ));
     }
-    Ok(())
+    Ok(peeled)
+}
+
+fn is_single_object_id(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Require `rev` to resolve to exactly one object id (`git rev-parse
+/// --verify` success with one hex line). Git accepts range spellings such as
+/// `HEAD~1..HEAD` or `HEAD:src..HEAD` for `git show`, printing every commit
+/// in the range and ignoring path exclusions; rejecting multi-line/`^`
+/// output (or any failure) closes that bypass. Returns the trimmed object
+/// id on success.
+async fn require_single_rev_object(
+    workspace_root: &Path,
+    working_dir: &Path,
+    rev: &str,
+) -> Result<String, ToolError> {
+    let args = vec![
+        "rev-parse".to_string(),
+        "--verify".to_string(),
+        "--quiet".to_string(),
+        "--end-of-options".to_string(),
+        rev.to_string(),
+    ];
+    let output = run_git_command_with_workspace(workspace_root, working_dir, &args).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if !output.status.success() || !is_single_object_id(trimmed) {
+        let looks_like_range =
+            trimmed.contains('\n') || trimmed.contains('^') || rev.contains("..");
+        if looks_like_range {
+            return Err(ToolError::invalid_input(format!(
+                "Git revision '{rev}' names more than one object; git show/diff must receive a single object while protected sub-agent state is active."
+            )));
+        }
+        return Err(ToolError::invalid_input(format!(
+            "Git revision '{rev}' could not be resolved to a single object while protected sub-agent state is active."
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn check_rev_path(
@@ -749,8 +1020,17 @@ fn transcript_permission_error() -> ToolError {
     ToolError::permission_denied("The raw sub-agent transcript is reserved for the host.")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn repo_toplevel(working_dir: &Path) -> Option<PathBuf> {
-    let out = run_git_command(
+    repo_toplevel_with_workspace(working_dir, working_dir).await
+}
+
+async fn repo_toplevel_with_workspace(
+    workspace_root: &Path,
+    working_dir: &Path,
+) -> Option<PathBuf> {
+    let out = run_git_command_with_workspace(
+        workspace_root,
         working_dir,
         &["rev-parse".to_string(), "--show-toplevel".to_string()],
     )
@@ -791,6 +1071,19 @@ pub(super) async fn run_git_command(
     working_dir: &Path,
     args: &[String],
 ) -> Result<std::process::Output, ToolError> {
+    run_git_command_with_workspace(working_dir, working_dir, args).await
+}
+
+/// Workspace-aware runner: filter discovery starts at `working_dir` but
+/// treats `workspace_root` as part of the containment territory. Callers with
+/// a workspace context use this form so a path-scoped Git call cannot adopt a
+/// repository outside the workspace. Callers without a separate workspace
+/// root (`tasks.rs`, tests) keep the 2-argument wrapper.
+pub(super) async fn run_git_command_with_workspace(
+    workspace_root: &Path,
+    working_dir: &Path,
+    args: &[String],
+) -> Result<std::process::Output, ToolError> {
     let Some(mut cmd) = crate::dependencies::Git::tokio_command() else {
         return Err(ToolError::not_available(
             "git is not installed or not in PATH",
@@ -806,7 +1099,12 @@ pub(super) async fn run_git_command(
     // `filter.*` drivers) run in the host process while git performs a
     // nominal read like status/diff; pin them inert before every invocation.
     // `--no-textconv`/`--no-ext-diff` cover their own seams on the callers
-    // that take them, but do not cover these.
+    // that take them, but do not cover these. Diff rename-detection settings
+    // are pinned globally so the guard's rename/copy probe and the actual
+    // diff/show agree: `diff.relative=false` keeps metadata paths
+    // repo-root-relative even from a path-scoped subdirectory, and
+    // `diff.renameLimit=0` means unlimited in git 2.43 so exhaustive
+    // detection cannot be silently skipped by a low repo config limit.
     let mut config_pins: Vec<String> = vec![
         "-c".to_string(),
         "core.fsmonitor=false".to_string(),
@@ -814,13 +1112,18 @@ pub(super) async fn run_git_command(
         format!("core.hooksPath={null_device}"),
         "-c".to_string(),
         "log.showSignature=false".to_string(),
+        "-c".to_string(),
+        "diff.relative=false".to_string(),
+        "-c".to_string(),
+        "diff.renameLimit=0".to_string(),
     ];
     let filter_pins =
-        super::shell::repository_filter_pin_tuples(working_dir).map_err(|reason| {
-            ToolError::permission_denied(format!(
-                "Git repository configuration could not be safely neutralized: {reason}"
-            ))
-        })?;
+        super::shell::repository_filter_pin_tuples_with_workspace(workspace_root, working_dir)
+            .map_err(|reason| {
+                ToolError::permission_denied(format!(
+                    "Git repository configuration could not be safely neutralized: {reason}"
+                ))
+            })?;
     for (name, clean, smudge, process) in filter_pins {
         for (armed, key, value) in [
             (clean, "clean", "cat".to_string()),
@@ -838,6 +1141,11 @@ pub(super) async fn run_git_command(
     // which would take `.git/index.lock` out from under the user's own git
     // work (#5617). Genuine writes are unaffected either way.
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    // A partial-clone/promisor repository would otherwise make a nominal read
+    // fetch missing objects from a remote (and run transport helpers such as
+    // core.sshCommand). The config scan refuses such repositories outright;
+    // this env pin matches the read-only shell lane as defense in depth.
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     // Drop inherited pathspec-paranoia env vars: they disable the
     // `:(top,exclude,literal)` pathspec magic our protected-archive exclusions
     // rely on (GIT_LITERAL_PATHSPECS makes git treat the whole pathspec
@@ -1461,5 +1769,171 @@ mod tests {
         assert!(did_truncate);
         assert!(omitted > 0);
         assert!(truncated.contains("output truncated"));
+    }
+
+    #[test]
+    fn git_async_runner_pins_no_lazy_fetch() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tools/git.rs"));
+        assert!(
+            src.contains("cmd.env(\"GIT_NO_LAZY_FETCH\", \"1\");"),
+            "run_git_command must pin GIT_NO_LAZY_FETCH=1 to match the read-only shell lane"
+        );
+        assert!(
+            src.contains("\"diff.renameLimit=0\""),
+            "run_git_command must pin exhaustive rename detection for probe/actual agreement"
+        );
+        assert!(
+            src.contains("\"diff.relative=false\""),
+            "run_git_command must keep diff metadata paths repo-root-relative"
+        );
+    }
+
+    #[test]
+    fn rename_probe_skipped_or_failed_detection_fails_closed() {
+        for stderr in [
+            "warning: rename detection was skipped due to too many files.\n",
+            "warning: exhaustive rename detection was skipped due to too many files.\n",
+        ] {
+            let err = check_rename_probe_result(true, stderr, "show")
+                .expect_err("skipped rename detection must fail closed");
+            assert!(
+                err.to_string().contains("skipped rename detection"),
+                "unexpected error: {err}"
+            );
+        }
+        let err = check_rename_probe_result(false, "fatal: corrupt index", "diff")
+            .expect_err("probe failure must fail closed");
+        assert!(err.to_string().contains("rename detection failed"), "{err}");
+        assert!(check_rename_probe_result(true, "", "diff").is_ok());
+    }
+
+    #[test]
+    fn strict_name_status_parser_rejects_tag_and_combined_records() {
+        for ok in ["A", "C", "D", "M", "T", "U", "X", "B", "R100", "C75"] {
+            assert!(
+                classify_git_name_status(ok).is_ok(),
+                "single-parent status {ok:?} must parse"
+            );
+        }
+        assert!(classify_git_name_status("R100").expect("rename"));
+        assert!(!classify_git_name_status("M").expect("ordinary"));
+        for bad in [
+            "tag v1\nTagger: t\n\nmessage\nR100",
+            "RR",
+            "DD",
+            "R",
+            "Rabc",
+            "R10x",
+            "",
+            "M ",
+        ] {
+            assert!(
+                classify_git_name_status(bad).is_err(),
+                "malformed/combined token {bad:?} must fail closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_runner_refuses_lazy_fetch_configs_and_protocol_ext() {
+        if !git_available() {
+            return;
+        }
+        for (settings, expect_refusal) in [
+            (vec![("protocol.ext.allow", "always")], true),
+            (vec![("protocol.ext.allow", "never")], false),
+            (
+                vec![
+                    ("remote.origin.url", "ssh://invalid.example/repo"),
+                    ("remote.origin.promisor", "true"),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    ("remote.origin.url", "ssh://invalid.example/repo"),
+                    ("remote.origin.promisor", "false"),
+                ],
+                false,
+            ),
+            (vec![("extensions.partialClone", "origin")], true),
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let root = tmp.path();
+            init_git_repo(root);
+            fs::write(root.join("file.txt"), "one\n").expect("write");
+            commit_all(root, "init");
+            for (key, value) in &settings {
+                let status = crate::dependencies::Git::status(&["config", key, value], root)
+                    .expect("git config spawn");
+                assert!(status.success(), "git config {key}={value} failed");
+            }
+            let result =
+                run_git_command(root, &["rev-parse".to_string(), "HEAD".to_string()]).await;
+            if expect_refusal {
+                let err = result
+                    .expect_err("lazy-fetch/protocol-ext config must be refused")
+                    .to_string();
+                assert!(
+                    err.contains("could not be safely neutralized"),
+                    "refusal must explain the neutralization failure: {err}"
+                );
+            } else {
+                let output = result.expect("inert config must be admitted");
+                assert!(output.status.success());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_runner_refuses_partial_clone_before_ssh_helper_runs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        init_git_repo(root);
+        fs::write(root.join("file.txt"), "PAYLOAD_ABC\n").expect("write");
+        commit_all(root, "init");
+        let blob = String::from_utf8_lossy(
+            &crate::dependencies::Git::output(&["rev-parse", "HEAD:file.txt"], root)
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let object = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        fs::remove_file(&object).expect("remove blob object");
+        let marker = tmp.path().join("ssh-ran");
+        let helper = tmp.path().join("ssh-helper.sh");
+        fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .expect("write helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+        let helper_str = helper.display().to_string();
+        for (key, value) in [
+            ("remote.origin.url", "ssh://invalid.example/repo"),
+            ("remote.origin.promisor", "true"),
+            ("extensions.partialClone", "origin"),
+            ("core.sshCommand", helper_str.as_str()),
+        ] {
+            let status = crate::dependencies::Git::status(&["config", key, value], root)
+                .expect("git config spawn");
+            assert!(status.success(), "git config {key} failed");
+        }
+        let result = run_git_command(
+            root,
+            &["cat-file".to_string(), "-p".to_string(), blob.clone()],
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "outside ssh helper ran before the lazy-fetch refusal: {result:?}"
+        );
+        result.expect_err("partial-clone/promisor repo must fail closed before git runs");
     }
 }

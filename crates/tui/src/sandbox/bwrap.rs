@@ -184,6 +184,13 @@ pub fn build_bwrap_command(
     // symlinked state root) emit one mount instead of a broken duplicate.
     let mut emitted_denied = BTreeSet::new();
     for denied in denied_read_subpaths {
+        if denied.to_str().is_none() {
+            tracing::warn!(
+                path = %denied.display(),
+                "protected read deny path is not valid UTF-8 and cannot be expressed in the bubblewrap argv; refusing to emit a lossy mask"
+            );
+            continue;
+        }
         let canonical = std::fs::canonicalize(denied).unwrap_or_else(|_| denied.clone());
         let Ok(meta) = std::fs::metadata(&canonical) else {
             continue;

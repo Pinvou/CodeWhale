@@ -153,7 +153,8 @@ pub(super) async fn ensure_github_repo(context: &ToolContext) -> Result<(), Tool
     // budget, `GIT_OPTIONAL_LOCKS=0`, null stdin). A hung `git rev-parse` on
     // a huge or NFS-backed worktree previously ran on the executor thread
     // with no timeout — the same hazard this tool's `gh` calls already had.
-    let out = super::super::git::run_git_command(
+    let out = super::super::git::run_git_command_with_workspace(
+        &context.workspace,
         &context.workspace,
         &["rev-parse".to_string(), "--is-inside-work-tree".to_string()],
     )
@@ -168,7 +169,8 @@ pub(super) async fn ensure_github_repo(context: &ToolContext) -> Result<(), Tool
 }
 
 pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String, ToolError> {
-    let out = super::super::git::run_git_command(
+    let out = super::super::git::run_git_command_with_workspace(
+        &context.workspace,
         &context.workspace,
         &[
             // Pin collapsed untracked-directory semantics and unquoted

@@ -564,18 +564,20 @@ impl SandboxManager {
         self.bwrap_extensions = extensions;
     }
 
-    /// Set the opt-in read deny-list (S1, #5568). A leading `~` in a path
-    /// expands to the user's home directory here, and each existing path is
-    /// ALSO recorded in canonicalized form when that differs: macOS Seatbelt
-    /// matches the kernel-resolved path, so a rule written against
-    /// `/var/...` alone never fires for the real `/private/var/...` file —
-    /// the deny must name both spellings to actually deny.
+    /// Extend the opt-in read deny-list (S1, #5568) with additional paths,
+    /// preserving any previously installed masks.
     pub fn extend_denied_read_subpaths(&mut self, paths: Vec<PathBuf>) {
         let mut merged = self.denied_read_subpaths.clone();
         merged.extend(paths);
         self.set_denied_read_subpaths(merged);
     }
 
+    /// Set the opt-in read deny-list (S1, #5568). A leading `~` in a path
+    /// expands to the user's home directory here, and each existing path is
+    /// ALSO recorded in canonicalized form when that differs: macOS Seatbelt
+    /// matches the kernel-resolved path, so a rule written against
+    /// `/var/...` alone never fires for the real `/private/var/...` file —
+    /// the deny must name both spellings to actually deny.
     pub fn set_denied_read_subpaths(&mut self, paths: Vec<PathBuf>) {
         let mut resolved: Vec<PathBuf> = Vec::with_capacity(paths.len());
         for path in paths.into_iter().map(expand_home_prefix) {
@@ -663,7 +665,13 @@ impl SandboxManager {
                 .iter()
                 .any(|denied| denied == path || canonical(denied) == resolved)
         };
-        if directories.is_empty() || !directories.iter().all(|path| denied_matches(path)) {
+        if directories.is_empty()
+            // Non-UTF-8 paths cannot be expressed losslessly in the OS
+            // wrapper's string command line; never claim the wrapper masks
+            // them so the shell's parsed operand gate still applies.
+            || directories.iter().any(|path| path.to_str().is_none())
+            || !directories.iter().all(|path| denied_matches(path))
+        {
             return false;
         }
         match env.sandbox_type {
@@ -673,9 +681,12 @@ impl SandboxManager {
             SandboxType::LinuxBubblewrap => directories.iter().all(|path| {
                 let resolved = canonical(path);
                 let Ok(metadata) = std::fs::metadata(&resolved) else {
-                    // An absent path is not readable; every protected path that
-                    // the engine writes is materialized before shell startup.
-                    return true;
+                    // Bubblewrap emits no mask for a path that does not exist
+                    // yet, so this launch has not actually protected it; leave
+                    // the predicate false so the caller's operand gate still
+                    // applies and a path materialized before spawn stays
+                    // enforced.
+                    return false;
                 };
                 if metadata.is_dir() {
                     env.command
@@ -1490,8 +1501,8 @@ mod tests {
             "directory tmpfs + file /dev/null masks must both satisfy the predicate"
         );
         assert!(
-            manager.protects_read_directories(&env, &[archive, ledger, absent]),
-            "an absent protected path is not readable and stays satisfied"
+            !manager.protects_read_directories(&env, &[archive, ledger, absent]),
+            "bwrap emits no mask for an absent path, so the wrapper must not be treated as protecting it"
         );
     }
 }

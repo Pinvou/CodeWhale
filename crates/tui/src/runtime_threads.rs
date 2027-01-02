@@ -5942,10 +5942,22 @@ impl RuntimeThreadManager {
             .model
             .filter(|m| !m.trim().is_empty())
             .unwrap_or(default_model);
-        let workspace = req.workspace.unwrap_or_else(|| self.workspace.clone());
+        let requested_workspace = req.workspace;
         // Same guard as update_thread: an empty workspace persists a vacuous
-        // primary root (`starts_with("")` contains every path), so reject it
-        // at intake instead of defaulting it silently.
+        // primary root (`starts_with("")` contains every path), and an
+        // explicitly supplied relative workspace would be re-resolved against
+        // an arbitrary process cwd on load. Reject both at intake instead of
+        // defaulting them silently. A manager-defaulted workspace keeps its
+        // historical behavior (test/config callers may still use ".").
+        if let Some(workspace) = requested_workspace.as_ref() {
+            if workspace.as_os_str().is_empty() {
+                bail!("workspace must not be empty");
+            }
+            if !workspace.is_absolute() {
+                bail!("workspace must be a non-empty absolute path");
+            }
+        }
+        let workspace = requested_workspace.unwrap_or_else(|| self.workspace.clone());
         if workspace.as_os_str().is_empty() {
             bail!("workspace must not be empty");
         }

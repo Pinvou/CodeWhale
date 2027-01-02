@@ -2562,7 +2562,8 @@ async fn run_async_main_dispatch(
                     args.acp,
                 )?;
                 if args.mcp {
-                    tokio::task::block_in_place(|| mcp_server::run_mcp_server(workspace))
+                    let config = load_config_from_cli(&cli)?;
+                    tokio::task::block_in_place(|| mcp_server::run_mcp_server(workspace, config))
                 } else if http_selected {
                     let (mut config, config_profile) =
                         load_config_from_cli_with_effective_profile(&cli)?;
@@ -12218,6 +12219,7 @@ async fn build_direct_workflow_tool(
     .with_shell_policy(shell_policy)
     .with_trusted_external_paths(trusted.paths().to_vec())
     .with_default_protected_state()
+    .with_configured_read_denylist(&config.read_denylist())
     .with_elevated_sandbox_policy(crate::core::authority::sandbox_policy_for_turn(
         mode,
         if yolo {
@@ -14972,6 +14974,60 @@ mod terminal_mode_tests {
             err.to_string().contains("reserved for the host"),
             "unexpected refusal: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_workflow_builder_installs_configured_read_denylist() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let secret = workspace.path().join("configured-secret");
+        std::fs::write(&secret, "CONFIGURED_SECRET").expect("write secret");
+        let config = Config {
+            provider: Some("vllm".to_string()),
+            mcp_config_path: Some(
+                workspace
+                    .path()
+                    .join("missing-mcp.json")
+                    .display()
+                    .to_string(),
+            ),
+            providers: Some(crate::config::ProvidersConfig {
+                vllm: crate::config::ProviderConfig {
+                    base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                    model: Some("offline-test-model".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            sandbox_denied_read_paths: vec![secret.clone()],
+            ..Default::default()
+        };
+        let route = CliAutoRoute {
+            provider: crate::config::ApiProvider::Vllm,
+            model: "offline-test-model".to_string(),
+            reasoning_effort: None,
+            auto_controls_reasoning: false,
+            auto_model: false,
+        };
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+        let plugins = Arc::new(crate::plugins::PluginRegistry::empty(workspace.path()));
+        let (_tool, context) =
+            build_direct_workflow_tool(&config, &route, workspace.path(), event_tx, plugins)
+                .await
+                .expect("build direct workflow runtime");
+        let canonical = crate::sandbox::read_guard::canonicalize_for_check(&secret);
+        let mask = context
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        assert!(
+            mask.contains(&secret) || mask.contains(&canonical),
+            "configured denied path must be present in the workflow shell manager mask: {mask:?}"
+        );
+        crate::sandbox::read_guard::active()
+            .check(&secret)
+            .expect_err("configured denied path must be refused in-process");
     }
 
     #[tokio::test]

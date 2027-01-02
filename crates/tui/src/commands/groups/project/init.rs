@@ -80,6 +80,16 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
         // protected-state corruption.
         return;
     }
+    if crate::utils::is_state_transcript_path(&gitignore)
+        || gitignore
+            .canonicalize()
+            .ok()
+            .is_some_and(|canonical| crate::utils::is_state_transcript_path(&canonical))
+    {
+        // A repository rooted inside protected sub-agent state must not have
+        // its `.gitignore` rewritten by `/init`.
+        return;
+    }
     let entries = [
         "**/.codewhale/*",
         "!**/.codewhale/constitution.json",
@@ -220,10 +230,31 @@ fn gather_project_context(workspace: &Path) -> String {
     ctx
 }
 
+/// Read a workspace-root project manifest without following a symlink (or
+/// reading through an escaped/protected-state path). Mirrors
+/// [`read_existing_agents_md`]'s symlink and transcript-boundary checks.
+fn read_workspace_project_file(workspace: &Path, file_name: &str) -> Option<String> {
+    let path = workspace.join(file_name);
+    let link_meta = std::fs::symlink_metadata(&path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
+    if crate::utils::is_state_transcript_path(&path) {
+        return None;
+    }
+    if path
+        .canonicalize()
+        .ok()
+        .is_some_and(|canonical| crate::utils::is_state_transcript_path(&canonical))
+    {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()
+}
+
 /// Parse `Cargo.toml` and return a human-readable summary of the Rust project structure.
 fn parse_cargo_toml(workspace: &Path) -> Option<String> {
-    let cargo_path = workspace.join("Cargo.toml");
-    let raw = std::fs::read_to_string(&cargo_path).ok()?;
+    let raw = read_workspace_project_file(workspace, "Cargo.toml")?;
     let doc: toml::Value = toml::from_str(&raw).ok()?;
 
     let mut lines: Vec<String> = Vec::new();
@@ -305,8 +336,7 @@ fn parse_cargo_toml(workspace: &Path) -> Option<String> {
 
 /// Parse `package.json` and return a human-readable summary of the Node.js project.
 fn parse_package_json(workspace: &Path) -> Option<String> {
-    let pkg_path = workspace.join("package.json");
-    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let raw = read_workspace_project_file(workspace, "package.json")?;
     let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
 
     let mut lines: Vec<String> = Vec::new();
@@ -635,7 +665,7 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
 
     // Rust: check Cargo.toml dev-dependencies (both crate and workspace level).
-    if let Ok(raw) = std::fs::read_to_string(workspace.join("Cargo.toml"))
+    if let Some(raw) = read_workspace_project_file(workspace, "Cargo.toml")
         && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
     {
         let mut dep_keys: Vec<&str> = Vec::new();
@@ -667,7 +697,7 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
     }
 
     // Node.js: check package.json devDependencies.
-    if let Ok(raw) = std::fs::read_to_string(workspace.join("package.json"))
+    if let Some(raw) = read_workspace_project_file(workspace, "package.json")
         && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
         && let Some(dev_deps) = doc.get("devDependencies").and_then(|v| v.as_object())
     {
@@ -694,10 +724,9 @@ fn detect_test_frameworks(workspace: &Path) -> Vec<String> {
     if workspace.join("pytest.ini").exists()
         || workspace.join("tox.ini").exists()
         || workspace.join("conftest.py").exists()
-        || (workspace.join("pyproject.toml").exists()
-            && std::fs::read_to_string(workspace.join("pyproject.toml"))
-                .ok()
-                .is_some_and(|raw| raw.contains("[tool.pytest")))
+        || workspace.join("pyproject.toml").exists()
+            && read_workspace_project_file(workspace, "pyproject.toml")
+                .is_some_and(|raw| raw.contains("[tool.pytest"))
     {
         found.push("pytest".to_string());
     }
@@ -1647,6 +1676,73 @@ mod tests {
         assert!(
             !prompt.contains("SYMLINK_LEDGER_SECRET_VALUE"),
             "protected ledger content must not leak through AGENTS.md: {prompt:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_project_manifest_reads_skip_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmpdir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(
+            outside.path().join("Cargo.toml"),
+            "[package]
+name = \"outside-crate\"
+[dev-dependencies]
+criterion = \"0.5\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("package.json"),
+            r#"{"name":"outside-pkg","devDependencies":{"jest":"29"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        for name in ["Cargo.toml", "package.json", "pyproject.toml"] {
+            symlink(outside.path().join(name), tmpdir.path().join(name)).unwrap();
+        }
+        assert!(
+            parse_cargo_toml(tmpdir.path()).is_none(),
+            "a symlinked Cargo.toml must not be read"
+        );
+        assert!(
+            parse_package_json(tmpdir.path()).is_none(),
+            "a symlinked package.json must not be read"
+        );
+        let frameworks = detect_test_frameworks(tmpdir.path());
+        assert!(
+            !frameworks.iter().any(|name| name.contains("criterion")),
+            "a symlinked Cargo.toml must not surface dev-dependencies: {frameworks:?}"
+        );
+        assert!(
+            !frameworks.iter().any(|name| name == "Jest"),
+            "a symlinked package.json must not surface devDependencies: {frameworks:?}"
+        );
+        assert!(
+            !frameworks.iter().any(|name| name == "pytest"),
+            "a symlinked pyproject.toml must not be read: {frameworks:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_deepseek_gitignored_skips_protected_state_target() {
+        let tmpdir = TempDir::new().unwrap();
+        let workspace = tmpdir
+            .path()
+            .join(".codewhale/state/subagent-transcripts/repo");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".gitignore"), "keep-me\n").unwrap();
+        ensure_deepseek_gitignored(&workspace);
+        let content = std::fs::read_to_string(workspace.join(".gitignore")).unwrap();
+        assert_eq!(
+            content, "keep-me\n",
+            "a .gitignore inside protected transcript state must not be appended"
         );
     }
 }

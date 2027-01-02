@@ -2328,14 +2328,23 @@ impl Engine {
     fn install_working_set_discovery_boundary(
         session: &mut crate::core::session::Session,
         protected: Option<&std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
+        host_path_policy: Option<&crate::tools::spec::HostPathPolicy>,
     ) {
-        let Some(transcripts) = protected.cloned() else {
+        let transcripts = protected.cloned();
+        let host_policy = host_path_policy.cloned();
+        if transcripts.is_none() && host_policy.is_none() {
             return;
-        };
-        session.working_set.discovery_filter =
-            Some(crate::working_set::WorkingSetDiscoveryBoundary::new(
-                move |path: &std::path::Path| !transcripts.protects(path),
-            ));
+        }
+        session.working_set.discovery_filter = Some(
+            crate::working_set::WorkingSetDiscoveryBoundary::new(move |path: &std::path::Path| {
+                host_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.allows_discovered_path(path))
+                    && transcripts
+                        .as_ref()
+                        .is_none_or(|transcripts| !transcripts.protects(path))
+            }),
+        );
     }
 
     /// The configured default sub-agent state root: an explicit host override
@@ -2353,10 +2362,39 @@ impl Engine {
     /// changes the workspace or session id.
     fn refresh_protected_state_scope(&mut self) {
         let state_root = Self::configured_subagent_state_root(&self.config);
-        let scope =
+        // Rebuilding the scope for a new workspace/session must not unprotect
+        // the previous workspace's `.codewhale/state` / `.deepseek/state`
+        // leaves — e.g. when the new workspace is an ancestor of the old one
+        // and can otherwise reach them directly. Carry every previous state
+        // directory (including carried-over rebind dirs) into the new scope.
+        let previous_state_directories = self
+            .protected_subagent_state
+            .as_ref()
+            .map(|scope| scope.state_directories())
+            .unwrap_or_default();
+        let base_scope =
             Self::effective_protected_transcripts(&self.config, &state_root, &self.session.id);
+        let scope = if previous_state_directories.is_empty() {
+            base_scope
+        } else {
+            std::sync::Arc::new(
+                base_scope
+                    .as_ref()
+                    .clone()
+                    .extended_with_state_directories(&previous_state_directories),
+            )
+        };
         let effective_state_root = scope.state_root().to_path_buf();
-        Self::install_working_set_discovery_boundary(&mut self.session, Some(&scope));
+        Self::install_working_set_discovery_boundary(
+            &mut self.session,
+            Some(&scope),
+            self.config.host.host_path_policy.as_ref(),
+        );
+        // Reinstall the process-wide read guard for the new scope so
+        // in-process readers (`@` mentions, raw reads) see the rebound state
+        // paths, including canonical targets of symlinked state directories.
+        crate::sandbox::read_guard::set_active(self.config.read_denylist.clone());
+        crate::sandbox::read_guard::extend_active_subtrees(&scope.read_guard_paths());
         if let Err(err) = scope.ensure_protected_state_files() {
             tracing::warn!(
                 target: "subagent",
@@ -2559,6 +2597,7 @@ impl Engine {
         Self::install_working_set_discovery_boundary(
             &mut session,
             protected_subagent_state.as_ref(),
+            config.host.host_path_policy.as_ref(),
         );
         // Set up stable system prompt with project context (default to agent mode).
         // Per-turn working-set metadata is injected into the latest user
@@ -2643,6 +2682,9 @@ impl Engine {
         // `read_file`/`read`/`read_media` tools read in-process, so the same
         // deny-list is installed process-wide for them to consult (S1).
         crate::sandbox::read_guard::set_active(config.read_denylist.clone());
+        if let Some(transcripts) = protected_subagent_state.as_deref() {
+            crate::sandbox::read_guard::extend_active_subtrees(&transcripts.read_guard_paths());
+        }
         // Materialize the protected transcript archive before any shell/PTY/
         // background child can spawn: bubblewrap only masks an existing
         // directory, so a lazily-created archive would leave early shells
@@ -10338,7 +10380,7 @@ mod working_set_boundary_install_tests {
             "Session::new must not pre-install a boundary"
         );
         let scope = Engine::effective_protected_transcripts(&config, &state_root, "host-session");
-        Engine::install_working_set_discovery_boundary(&mut session, Some(&scope));
+        Engine::install_working_set_discovery_boundary(&mut session, Some(&scope), None);
         let boundary = session
             .working_set
             .discovery_filter
@@ -10368,7 +10410,7 @@ mod working_set_boundary_install_tests {
         );
         let bare_scope =
             Engine::effective_protected_transcripts(&bare, &state_root, &bare_session.id);
-        Engine::install_working_set_discovery_boundary(&mut bare_session, Some(&bare_scope));
+        Engine::install_working_set_discovery_boundary(&mut bare_session, Some(&bare_scope), None);
         let bare_boundary = bare_session
             .working_set
             .discovery_filter
@@ -10381,6 +10423,55 @@ mod working_set_boundary_install_tests {
         assert!(
             !bare_boundary.hides(&ordinary),
             "the default protected scope must admit ordinary workspace files"
+        );
+    }
+
+    #[test]
+    fn install_boundary_hides_host_reserved_paths_and_protected_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let reserved = workspace.join("host-secret.txt");
+        std::fs::write(&reserved, "HOST_SECRET").expect("write reserved");
+        let ordinary = workspace.join("ordinary.txt");
+        std::fs::write(&ordinary, "ordinary").expect("write ordinary");
+        let reserved_for_policy = reserved.clone();
+        let mut config = EngineConfig {
+            workspace: workspace.clone(),
+            ..Default::default()
+        };
+        config.host.host_path_policy = Some(crate::tools::spec::HostPathPolicy::new(move |path| {
+            path != reserved_for_policy.as_path()
+        }));
+        let mut session = Session::new(
+            config.model.clone(),
+            config.workspace.clone(),
+            config.allow_shell,
+            config.trust_mode,
+            config.notes_path.clone(),
+            config.mcp_config_path.clone(),
+        );
+        let scope = Engine::effective_protected_transcripts(&config, &workspace, "host-session");
+        Engine::install_working_set_discovery_boundary(
+            &mut session,
+            Some(&scope),
+            config.host.host_path_policy.as_ref(),
+        );
+        let boundary = session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("boundary installed");
+        assert!(
+            boundary.hides(&reserved),
+            "host-reserved paths must be hidden from working-set discovery"
+        );
+        assert!(
+            boundary.hides(&workspace.join(".codewhale/state/subagents.v1.json")),
+            "protected state must still be hidden alongside the host policy"
+        );
+        assert!(
+            !boundary.hides(&ordinary),
+            "ordinary workspace files stay admitted"
         );
     }
 
@@ -10862,6 +10953,142 @@ mod protected_state_regression_tests {
         assert_eq!(
             scope.state_root(),
             wb.path().canonicalize().expect("canonical workspace b")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_session_ancestor_workspace_rebind_keeps_old_protected_state_unreadable() {
+        let root = tempdir().expect("root");
+        let parent = root.path().canonicalize().expect("canonical parent");
+        let wa = parent.join("workspace-a");
+        let rel_a = format!(
+            ".codewhale/state/subagent-transcripts/{}.jsonl",
+            "a".repeat(64)
+        );
+        let transcript_a = wa.join(&rel_a);
+        fs::create_dir_all(transcript_a.parent().expect("parent a")).expect("mkdir a");
+        fs::write(&transcript_a, "SECRET_A").expect("write a");
+        fs::write(wa.join("ordinary.txt"), "ordinary").expect("write ordinary");
+
+        let config = EngineConfig {
+            workspace: wa.clone(),
+            ..Default::default()
+        };
+        let (mut engine, _handle) = Engine::new(config, &Config::default());
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                parent.clone(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+
+        let ctx_b = engine.build_tool_context(AppMode::Agent, false);
+        assert_eq!(ctx_b.workspace, parent);
+        let rel_from_parent = format!("workspace-a/{rel_a}");
+        let err = ctx_b
+            .resolve_path(&rel_from_parent)
+            .expect_err("old workspace transcript must stay refused from the ancestor workspace");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+        let scope = ctx_b
+            .protected_subagent_transcripts()
+            .expect("scope installed");
+        assert!(
+            scope.protects(&transcript_a),
+            "rebound scope must protect the previous workspace's state leaves"
+        );
+        assert!(
+            scope.state_directories().iter().any(|dir| {
+                crate::sandbox::read_guard::path_is_within_for_check(&transcript_a, dir)
+            }),
+            "previous workspace state directory must be carried into the new scope"
+        );
+        assert!(
+            crate::sandbox::read_guard::active()
+                .check(&transcript_a)
+                .is_err(),
+            "process read guard must include the carried-over protected state"
+        );
+        let boundary = engine
+            .session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("working set boundary reinstalled");
+        assert!(boundary.hides(&transcript_a));
+        let mask = engine
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        let archive_a = wa.join(".codewhale/state/subagent-transcripts");
+        let archive_a_canonical = crate::sandbox::read_guard::canonicalize_for_check(&archive_a);
+        assert!(
+            mask.contains(&archive_a) || mask.contains(&archive_a_canonical),
+            "shell mask must include the previous workspace archive, got {mask:?}"
+        );
+        assert!(
+            ctx_b.resolve_path("workspace-a/ordinary.txt").is_ok(),
+            "ordinary files under the ancestor workspace stay readable"
+        );
+
+        // A sibling workspace sync remains fine and keeps the old protection.
+        let sibling = parent.join("workspace-sibling");
+        fs::create_dir_all(&sibling).expect("mkdir sibling");
+        fs::write(sibling.join("sibling.txt"), "sibling").expect("write sibling");
+        engine
+            .apply_synced_session(
+                None,
+                Vec::new(),
+                None,
+                false,
+                "deepseek-v4-pro".to_string(),
+                sibling.clone(),
+                Vec::new(),
+                AppMode::Agent,
+            )
+            .await;
+        let ctx_sibling = engine.build_tool_context(AppMode::Agent, false);
+        assert!(ctx_sibling.resolve_path("sibling.txt").is_ok());
+        let err = ctx_sibling
+            .resolve_path(transcript_a.to_string_lossy().as_ref())
+            .expect_err("old workspace transcript stays refused after a sibling sync");
+        assert!(err.to_string().contains("reserved for the host"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_new_extends_read_guard_with_symlinked_state_canonical_target() {
+        let tmp = tempdir().expect("tempdir");
+        let ws = tmp.path().canonicalize().expect("canonical workspace");
+        let real_state = ws.join("leak/state");
+        let archive = real_state.join("subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::create_dir_all(ws.join(".codewhale")).expect("mkdir .codewhale");
+        let transcript = archive.join("aaa111.jsonl");
+        fs::write(&transcript, "SECRET").expect("write transcript");
+        std::os::unix::fs::symlink("../leak/state", ws.join(".codewhale/state"))
+            .expect("symlink state");
+        assert!(
+            !crate::utils::is_state_transcript_path(&transcript),
+            "fixture: canonical target escapes the static namespace check"
+        );
+        let config = EngineConfig {
+            workspace: ws,
+            ..Default::default()
+        };
+        let (_engine, _handle) = Engine::new(config, &Config::default());
+        assert!(
+            crate::sandbox::read_guard::active()
+                .check(&transcript)
+                .is_err(),
+            "Engine::new must install canonical targets of symlinked state dirs into the active read guard"
         );
     }
 }

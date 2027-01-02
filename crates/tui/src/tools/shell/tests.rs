@@ -3389,15 +3389,16 @@ fn readonly_glob_walk_refuses_once_its_deadline_has_passed() {
         .unwrap_or_else(|_| workspace.path().to_path_buf())];
 
     let mut budget = ReadonlyGlobBudget::expired();
-    let error = enforce_readonly_glob_operand("inside*", &roots, workspace.path(), &mut budget)
-        .expect_err("an expired walk budget must refuse");
+    let error =
+        enforce_readonly_glob_operand("inside*", &roots, workspace.path(), &mut budget, None)
+            .expect_err("an expired walk budget must refuse");
     assert!(
         error.to_string().contains("operand.glob_deadline"),
         "{error}"
     );
 
     let mut budget = ReadonlyGlobBudget::default();
-    enforce_readonly_glob_operand("inside*", &roots, workspace.path(), &mut budget)
+    enforce_readonly_glob_operand("inside*", &roots, workspace.path(), &mut budget, None)
         .expect("an unexpired budget walks normally");
 }
 
@@ -6687,6 +6688,313 @@ async fn forkguard_readonly_shell_keeps_literal_reads_in_the_protected_workspace
         .await
         .expect("full-access shell keeps the worksheet operation");
     assert!(full_access.success, "{}", full_access.content);
+}
+
+fn readonly_default_scope_context(workspace: &std::path::Path) -> ToolContext {
+    ToolContext::new(workspace.to_path_buf())
+        .with_shell_policy(ShellPolicy::ReadOnly)
+        .with_elevated_sandbox_policy(ExecutionSandboxPolicy::DangerFullAccess)
+        .with_default_protected_state()
+}
+
+#[test]
+fn readonly_default_scope_gate_refuses_protected_state_bypasses() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path();
+    let context = readonly_default_scope_context(root);
+    let scope = context
+        .protected_subagent_transcripts()
+        .expect("default protected scope");
+    let archive = scope.read_denylist().clone();
+    std::fs::create_dir_all(root.join(".codewhale/state/subagent-transcripts")).expect("mkdir");
+    std::fs::write(
+        root.join(".codewhale/state/subagents.v1.json"),
+        "LEDGER_SECRET",
+    )
+    .expect("write ledger");
+    std::fs::write(
+        root.join(".codewhale/state/subagent-transcripts/abc.jsonl"),
+        "TRANSCRIPT_SECRET",
+    )
+    .expect("write transcript");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}").expect("write src");
+
+    let roots = vec![root.to_path_buf()];
+    let absolute_ledger = root
+        .join(".codewhale/state/subagents.v1.json")
+        .to_string_lossy()
+        .into_owned();
+    let denied = [
+        "cat .codewhale/state/*".to_string(),
+        "cat .codewhale/state/subagent*".to_string(),
+        "cat .codewhale/state/subagents.v1'.json'".to_string(),
+        "cd .codewhale/state; cat *.json".to_string(),
+        "cd .codewhale/state".to_string(),
+        "rg --hidden --no-ignore -n '.' .".to_string(),
+        "git grep --untracked -n '.'".to_string(),
+        "find .".to_string(),
+        "fd -H .".to_string(),
+        "ls -R".to_string(),
+        "git ls-files".to_string(),
+        "git ls-files --exclude-from=.codewhale".to_string(),
+        format!("cat {absolute_ledger}"),
+    ];
+    for command in &denied {
+        let error =
+            enforce_readonly_workspace_operands_with_archive(command, &roots, root, Some(&archive))
+                .expect_err("protected-state read must be refused");
+        assert!(
+            error.to_string().contains("protected_state"),
+            "refusal for {command:?} must name protected state: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            ".codewhale/state/subagents.v1.json",
+            root.join("ledger-alias"),
+        )
+        .expect("symlink ledger alias");
+        std::os::unix::fs::symlink(".codewhale/state", root.join("state-alias"))
+            .expect("symlink state alias");
+        for command in ["cat ledger-alias", "cat state-alias/*"] {
+            let error = enforce_readonly_workspace_operands_with_archive(
+                command,
+                &roots,
+                root,
+                Some(&archive),
+            )
+            .expect_err("symlink alias into protected state must be refused");
+            assert!(
+                error.to_string().contains("protected_state"),
+                "refusal for {command:?} must name protected state: {error}"
+            );
+        }
+    }
+
+    let allowed = [
+        "git status",
+        "ls | head",
+        "git log -1 --oneline",
+        "rg pattern src",
+        "fd -H pattern src",
+        "find src",
+        "ls -R src",
+        "git ls-files src",
+        "git grep -n ok src",
+        "cat src/lib.rs",
+    ];
+    for command in allowed {
+        enforce_readonly_workspace_operands_with_archive(command, &roots, root, Some(&archive))
+            .unwrap_or_else(|error| {
+                panic!("ordinary read-only command {command:?} must stay allowed: {error}")
+            });
+    }
+
+    // A context without any protected scope keeps the pre-existing workspace
+    // containment behaviour unchanged.
+    for command in [
+        "cat .codewhale/state/*",
+        "cat .codewhale/state/subagents.v1'.json'",
+        "cd .codewhale/state; cat *.json",
+        "rg --hidden --no-ignore -n '.' .",
+        "find .",
+    ] {
+        enforce_readonly_workspace_operands(command, &roots, root)
+            .unwrap_or_else(|error| panic!("no-scope gate changed for {command:?}: {error}"));
+    }
+}
+
+async fn assert_readonly_denied_with_protected_state(context: &ToolContext, command: &str) {
+    match LowercaseBashTool
+        .execute(serde_json::json!({"command": command}), context)
+        .await
+    {
+        Ok(result) => {
+            assert!(
+                !result.success,
+                "{command:?} must be refused: {}",
+                result.content
+            );
+            assert!(
+                result.content.contains("protected_state"),
+                "refusal for {command:?} must name protected state: {}",
+                result.content
+            );
+        }
+        Err(error) => {
+            assert!(
+                error.to_string().contains("protected_state"),
+                "refusal for {command:?} must name protected state: {error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn readonly_default_scope_tool_refuses_protected_state_bypasses() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path();
+    let context = readonly_default_scope_context(root);
+    std::fs::create_dir_all(root.join(".codewhale/state/subagent-transcripts")).expect("mkdir");
+    std::fs::write(
+        root.join(".codewhale/state/subagents.v1.json"),
+        "LEDGER_SECRET",
+    )
+    .expect("write ledger");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}").expect("write src");
+    let absolute_ledger = root
+        .join(".codewhale/state/subagents.v1.json")
+        .to_string_lossy()
+        .into_owned();
+
+    let denied = [
+        "cat .codewhale/state/*".to_string(),
+        "cat .codewhale/state/subagent*".to_string(),
+        "cat .codewhale/state/subagents.v1'.json'".to_string(),
+        "cd .codewhale/state; cat *.json".to_string(),
+        "cd .codewhale/state".to_string(),
+        "rg --hidden --no-ignore -n '.' .".to_string(),
+        "git grep --untracked -n '.'".to_string(),
+        "find .".to_string(),
+        format!("cat {absolute_ledger}"),
+    ];
+    for command in &denied {
+        assert_readonly_denied_with_protected_state(&context, command).await;
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            ".codewhale/state/subagents.v1.json",
+            root.join("ledger-alias"),
+        )
+        .expect("symlink ledger alias");
+        assert_readonly_denied_with_protected_state(&context, "cat ledger-alias").await;
+    }
+}
+
+#[tokio::test]
+async fn readonly_no_scope_tool_keeps_protected_looking_reads_unaffected() {
+    let workspace = tempdir().expect("workspace");
+    let root = workspace.path();
+    std::fs::create_dir_all(root.join(".codewhale/state")).expect("mkdir");
+    std::fs::write(
+        root.join(".codewhale/state/subagents.v1.json"),
+        "ORDINARY_WITHOUT_SCOPE",
+    )
+    .expect("write ledger");
+    let context = ToolContext::new(root.to_path_buf())
+        .with_shell_policy(ShellPolicy::ReadOnly)
+        .with_elevated_sandbox_policy(ExecutionSandboxPolicy::DangerFullAccess);
+    let result = LowercaseBashTool
+        .execute(
+            serde_json::json!({"command": "cat .codewhale/state/subagents.v1.json"}),
+            &context,
+        )
+        .await
+        .expect("no-scope read still runs");
+    assert!(result.success, "{}", result.content);
+    assert!(result.content.contains("ORDINARY_WITHOUT_SCOPE"));
+}
+
+#[test]
+fn readonly_shell_scope_falls_back_to_effective_scope_after_stale_projection() {
+    use crate::compaction::ModelHistoryProjection;
+
+    let workspace_a = tempdir().expect("workspace a");
+    let workspace_b = tempdir().expect("workspace b");
+    let mut context = ToolContext::new(workspace_b.path().to_path_buf())
+        .with_state_namespace("host-session")
+        .with_shell_policy(ShellPolicy::ReadOnly)
+        .with_elevated_sandbox_policy(ExecutionSandboxPolicy::DangerFullAccess);
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+            workspace_a.path().to_path_buf(),
+            "host-session".to_string(),
+        ),
+    );
+    context.protected_subagent_state = Some(std::sync::Arc::new(
+        crate::tools::subagent::ProtectedTranscripts::new(
+            workspace_b.path().to_path_buf(),
+            "host-session".to_string(),
+        ),
+    ));
+    let roots =
+        codewhale_core::normalize_workspace_roots(&context.workspace, &context.workspace_roots);
+    let scope = readonly_shell_scope(&context, &roots);
+    assert!(
+        scope.archive.is_none(),
+        "a stale projection scope must not arm the strict host gate"
+    );
+    let default = scope
+        .default_archive
+        .expect("the effective live scope must arm the default archive gate");
+    assert!(
+        default
+            .check(
+                &workspace_b
+                    .path()
+                    .join(".codewhale/state/subagents.v1.json")
+            )
+            .is_err()
+    );
+    assert!(
+        default
+            .check(
+                &workspace_b
+                    .path()
+                    .join(".codewhale/state/subagent-transcripts")
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn readonly_shell_tool_refuses_stale_projection_workspace_state() {
+    use crate::compaction::ModelHistoryProjection;
+
+    let workspace_a = tempdir().expect("workspace a");
+    let workspace_b = tempdir().expect("workspace b");
+    let ledger_b = workspace_b
+        .path()
+        .join(".codewhale/state/subagents.v1.json");
+    std::fs::create_dir_all(ledger_b.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&ledger_b, "SECRET_B").expect("write ledger");
+    let mut context = ToolContext::new(workspace_b.path().to_path_buf())
+        .with_state_namespace("host-session")
+        .with_shell_policy(ShellPolicy::ReadOnly)
+        .with_elevated_sandbox_policy(ExecutionSandboxPolicy::DangerFullAccess);
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+            workspace_a.path().to_path_buf(),
+            "host-session".to_string(),
+        ),
+    );
+    context.protected_subagent_state = Some(std::sync::Arc::new(
+        crate::tools::subagent::ProtectedTranscripts::new(
+            workspace_b.path().to_path_buf(),
+            "host-session".to_string(),
+        ),
+    ));
+    let command = format!("cat {}", ledger_b.display());
+    match LowercaseBashTool
+        .execute(serde_json::json!({"command": command}), &context)
+        .await
+    {
+        Ok(result) => {
+            assert!(!result.success, "{}", result.content);
+            assert!(
+                result.content.contains("protected_state"),
+                "{}",
+                result.content
+            );
+        }
+        Err(error) => assert!(error.to_string().contains("protected_state"), "{error}"),
+    }
 }
 
 /// B14-1: the operand/cwd gate judges against the full declared root set.

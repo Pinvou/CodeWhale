@@ -2223,11 +2223,14 @@ fn build_acp_tool_registry(
         workspace_roots,
         crate::core::authority::SandboxNetworkAccess::from_config(config.sandbox_network_access),
     );
+    let configured_read_denylist = config.read_denylist();
+    crate::sandbox::read_guard::set_active(configured_read_denylist.clone());
     let mut context = ToolContext::new(workspace)
         .with_workspace_roots(workspace_roots.to_vec())
         .with_shell_policy(shell_policy)
         .with_elevated_sandbox_policy(sandbox_policy)
-        .with_default_protected_state();
+        .with_default_protected_state()
+        .with_configured_read_denylist(&configured_read_denylist);
     if acp_mode(config) == crate::tui::app::AppMode::Plan {
         // Use the shared headless authority cap for file/Git dispatch too:
         // an OS shell sandbox alone cannot prevent in-process tool writes.
@@ -4254,6 +4257,34 @@ mod tests {
             "ACP must not expose stateful terminal tools"
         );
         assert!(reg1.context().runtime.hook_executor.is_some());
+    }
+
+    #[test]
+    fn build_acp_tool_registry_installs_configured_read_denylist() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let secret = dir.path().join("configured-secret");
+        std::fs::write(&secret, "CONFIGURED_SECRET").expect("write secret");
+        let config = Config {
+            allow_shell: Some(true),
+            sandbox_denied_read_paths: vec![secret.clone()],
+            ..Config::default()
+        };
+        let registry = build_acp_tool_registry(&config, dir.path(), &[], true);
+        let canonical = crate::sandbox::read_guard::canonicalize_for_check(&secret);
+        let mask = registry
+            .context()
+            .shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .denied_read_subpaths_for_test()
+            .to_vec();
+        assert!(
+            mask.contains(&secret) || mask.contains(&canonical),
+            "configured denied path must be present in the ACP shell manager mask: {mask:?}"
+        );
+        crate::sandbox::read_guard::active()
+            .check(&secret)
+            .expect_err("configured denied path must be refused in-process");
     }
 
     #[test]

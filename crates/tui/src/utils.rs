@@ -154,6 +154,35 @@ pub(crate) fn workspace_is_strict_ancestor(candidate: &Path, workspace: &Path) -
         && crate::sandbox::read_guard::path_is_within_for_check(&workspace, &candidate)
 }
 
+/// True when `candidate` is unsafe as a durable task/automation/send_later
+/// workspace while protected sub-agent state is active: a strict ancestor of
+/// `workspace` (its boundary would contain the parent's protected state), or
+/// at/under the session workspace's protected state namespaces
+/// (`.codewhale` / `.deepseek`, covering their state, archive, ledger, and
+/// staging descendants), matched in both literal and canonical spellings.
+pub(crate) fn workspace_conflicts_with_protected_state(candidate: &Path, workspace: &Path) -> bool {
+    if workspace_is_strict_ancestor(candidate, workspace) {
+        return true;
+    }
+    let candidate = absolute_workspace_path(candidate, workspace);
+    let candidate_literal =
+        crate::sandbox::read_guard::normalize_lexically_for_check(candidate.as_path());
+    let workspace_canonical = crate::sandbox::read_guard::canonicalize_for_check(workspace);
+    let workspace_literal = crate::sandbox::read_guard::normalize_lexically_for_check(workspace);
+    [workspace_canonical, workspace_literal]
+        .into_iter()
+        .any(|root| {
+            [".codewhale", ".deepseek"].into_iter().any(|namespace| {
+                let protected = root.join(namespace);
+                crate::sandbox::read_guard::path_is_within_for_check(&candidate, &protected)
+                    || crate::sandbox::read_guard::path_is_within_for_check(
+                        &candidate_literal,
+                        &protected,
+                    )
+            })
+        })
+}
+
 /// Read a workspace-local prompt artifact (`.codewhale/handoff.md`,
 /// `.codewhale/anchors.md`) without following symlinks into protected state or
 /// outside the workspace. Used by system-prompt/compaction readers that run in
@@ -2080,6 +2109,57 @@ mod state_transcript_path_tests {
             Path::new("."),
             &workspace
         ));
+    }
+
+    #[test]
+    fn workspace_conflicts_with_protected_state_rejects_namespaces_and_descendants() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("mkdir");
+        for candidate in [
+            ".codewhale",
+            ".codewhale/state",
+            ".codewhale/state/subagent-transcripts",
+            ".codewhale/state/subagents.v1.json",
+            ".codewhale/state/subagent-state-staging/123.1.tmp",
+            ".deepseek",
+            ".deepseek/state",
+            ".deepseek/state/subagent-transcripts/abc.jsonl",
+            ".deepseek/state/subagents.v1.json",
+            "..",
+        ] {
+            assert!(
+                super::workspace_conflicts_with_protected_state(Path::new(candidate), &workspace),
+                "candidate {candidate} must be refused while protected state is active"
+            );
+        }
+        for candidate in [
+            ".",
+            "child",
+            "src/main.rs",
+            ".codewhale-other",
+            ".deepseek-notes",
+        ] {
+            assert!(
+                !super::workspace_conflicts_with_protected_state(Path::new(candidate), &workspace),
+                "ordinary candidate {candidate} must remain allowed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_conflicts_with_protected_state_matches_symlink_into_state_namespace() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("repo");
+        let state = workspace.join(".codewhale/state");
+        std::fs::create_dir_all(&state).expect("mkdir state");
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&state, &alias).expect("symlink alias");
+        assert!(
+            super::workspace_conflicts_with_protected_state(&alias, &workspace),
+            "a symlink resolving into the protected state namespace must be refused"
+        );
     }
 
     #[test]

@@ -302,6 +302,32 @@ impl ReadDenylist {
         }
     }
 
+    /// Append literal subtree rules for protected sub-agent state paths,
+    /// skipping empty entries and paths already covered by an existing
+    /// subtree rule. Literal rules are never symlink-resolved so an alias
+    /// leaf protects only itself, not an arbitrary target.
+    pub fn extend_with_literal_subtrees(&mut self, paths: &[PathBuf]) {
+        for raw in paths {
+            if raw.as_os_str().is_empty() {
+                continue;
+            }
+            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+            if path.as_os_str().is_empty()
+                || self.subtrees.iter().any(|rule| {
+                    matches!(rule, DenyRule::Subtree { path: existing, .. } if existing == &path)
+                })
+            {
+                continue;
+            }
+            self.subtrees.push(DenyRule::Subtree {
+                path,
+                resolved: None,
+                label: "protected sub-agent state",
+                exemptible: false,
+            });
+        }
+    }
+
     /// True when nothing is denied — i.e. the posture really does grant read of
     /// every file on disk.
     #[must_use]
@@ -426,6 +452,29 @@ static FALLBACK: OnceLock<Arc<ReadDenylist>> = OnceLock::new();
 pub fn set_active(list: ReadDenylist) {
     if let Ok(mut slot) = ACTIVE.write() {
         *slot = Some(Arc::new(list));
+    }
+}
+
+/// Extend the process-wide active deny-list with literal subtree rules for
+/// protected sub-agent state paths (canonical spellings of symlinked state
+/// dirs, custom external state roots, carried-over rebind scopes). In-process
+/// consumers such as `@`-mention expansion consult this list in addition to
+/// the static namespace classifier.
+pub(crate) fn extend_active_subtrees(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let current = match ACTIVE.read() {
+        Ok(slot) => slot.as_ref().map(Arc::clone),
+        Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+    };
+    let base = current.unwrap_or_else(active);
+    let mut extended = (*base).clone();
+    extended.extend_with_literal_subtrees(paths);
+    let extended = Arc::new(extended);
+    match ACTIVE.write() {
+        Ok(mut slot) => *slot = Some(extended),
+        Err(poisoned) => *poisoned.into_inner() = Some(extended),
     }
 }
 
@@ -1372,6 +1421,44 @@ mod tests {
         assert!(
             list.check(Path::new("/private/etc/hosts")).is_ok(),
             "/etc/hosts is not a credential store"
+        );
+    }
+
+    #[test]
+    fn extend_with_literal_subtrees_skips_empty_and_duplicates() {
+        let mut list = ReadDenylist::empty();
+        let protected = PathBuf::from("/tmp/does-not-exist/protected-state");
+        let child = protected.join("archive");
+        list.extend_with_literal_subtrees(&[
+            PathBuf::new(),
+            protected.clone(),
+            protected.clone(),
+            child.clone(),
+        ]);
+        assert_eq!(list.subtree_paths(), vec![protected.clone(), child]);
+        let denial = list
+            .check(&protected.join("ledger.json"))
+            .expect_err("protected subtree must deny");
+        assert_eq!(denial.rule.describe(), "protected sub-agent state");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extend_with_literal_subtrees_does_not_escalate_leaf_symlink_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&state).expect("mkdir state");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let leaf = state.join("subagent-transcripts");
+        std::os::unix::fs::symlink(&data, &leaf).expect("symlink leaf");
+        let mut list = ReadDenylist::empty();
+        list.extend_with_literal_subtrees(std::slice::from_ref(&leaf));
+        list.check(&leaf.join("alias.jsonl"))
+            .expect_err("literal alias path must be denied");
+        assert!(
+            list.check(&data.join("ordinary.txt")).is_ok(),
+            "leaf symlink target must not become a deny rule"
         );
     }
 

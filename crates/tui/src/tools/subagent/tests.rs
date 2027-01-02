@@ -30239,3 +30239,222 @@ fn workspace_rooted_inside_state_dir_protects_the_real_leaves() {
     );
     assert!(scope.protects(&state_dir.join("subagents.v1.json")));
 }
+
+#[tokio::test]
+async fn rebase_session_roots_aborts_live_agents_and_clears_session_side_maps() {
+    let ws_a = tempdir().expect("workspace a");
+    let ws_b = tempdir().expect("workspace b");
+    let mut manager = SubAgentManager::new(ws_a.path().to_path_buf(), 5);
+
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped_task = std::sync::Arc::clone(&dropped);
+    let (input_tx, _input_rx) = mpsc::unbounded_channel();
+    let mut agent = SubAgent::new(
+        "live-agent".to_string(),
+        FleetRole::Worker,
+        "work".to_string(),
+        make_assignment(),
+        "deepseek-v4-flash".to_string(),
+        None,
+        None,
+        input_tx,
+        ws_a.path().to_path_buf(),
+        manager.session_boot_id().to_string(),
+    );
+    agent.status = SubAgentStatus::Running;
+    agent.owner_session_id = "session-old".to_string();
+    agent.task_handle = Some(tokio::spawn(async move {
+        struct DropMark(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropMark {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _mark = DropMark(dropped_task);
+        std::future::pending::<()>().await;
+    }));
+    let agent_id = agent.id.clone();
+    manager.agents.insert(agent_id.clone(), agent);
+    manager
+        .queued_mail
+        .insert(agent_id.clone(), std::collections::VecDeque::new());
+    manager.pending_follow_ups.insert(
+        agent_id.clone(),
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+    );
+    manager
+        .resume_targets
+        .insert(agent_id.clone(), "resumed-agent".to_string());
+    let (approval_tx, _approval_rx) = tokio::sync::oneshot::channel();
+    manager
+        .child_approvals
+        .insert("agent:approval".to_string(), approval_tx);
+    manager.woken_agents.insert(agent_id.clone(), true);
+    manager.in_flight_unbounded.push(InFlightUnboundedWork {
+        token: 7,
+        owner: agent_id.clone(),
+        lane: CoordinationLane::SharedCheckout,
+        shell_task_ids: Vec::new(),
+    });
+    manager.persist_pending = true;
+    // Let the spawned task actually enter its pending await so the drop mark
+    // exists before rebase aborts it.
+    tokio::task::yield_now().await;
+
+    manager.rebase_session_roots(ws_b.path().to_path_buf(), ws_b.path().to_path_buf());
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !dropped.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("rebase must abort the old workspace's running agent task");
+    assert!(manager.agents.is_empty(), "old fleet must be cleared");
+    assert!(
+        manager.worker_records.is_empty(),
+        "old worker records must be cleared"
+    );
+    assert!(manager.queued_mail.is_empty());
+    assert!(manager.pending_follow_ups.is_empty());
+    assert!(manager.resume_targets.is_empty());
+    assert!(manager.child_approvals.is_empty());
+    assert!(manager.woken_agents.is_empty());
+    assert!(manager.in_flight_unbounded.is_empty());
+    assert!(!manager.persist_pending);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_guard_paths_keep_literal_leaf_alias_when_target_escapes_state_dir() {
+    let root = tempdir().expect("state root");
+    let root_canonical = root.path().canonicalize().expect("canonical root");
+    let state = root_canonical.join(".codewhale/state");
+    let data = root_canonical.join("data");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    std::fs::create_dir_all(&data).expect("mkdir data");
+    std::os::unix::fs::symlink("../../data", state.join("subagent-transcripts"))
+        .expect("symlink archive leaf");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+
+    let literal_archive = state.join("subagent-transcripts");
+    let paths = scope.read_guard_paths();
+    assert!(
+        paths.contains(&literal_archive),
+        "literal protected leaf alias must stay in the read guard list: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&data),
+        "symlink target outside the state directory must not be escalated: {paths:?}"
+    );
+}
+
+#[test]
+fn preupgrade_ledger_temp_created_after_scope_construction_is_protected() {
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let temp = state.join("subagents.v1.4321.9.tmp");
+    std::fs::write(&temp, "LATE_TEMP_LEDGER_SECRET").expect("write");
+    assert!(
+        scope.protects(&temp),
+        "post-construction pre-upgrade temp ledger must be protected dynamically"
+    );
+    let resolved = crate::sandbox::read_guard::canonicalize_for_check(&temp);
+    assert!(scope.protects_with_resolved(&temp, &resolved));
+}
+
+#[test]
+fn ensure_protected_state_files_refuses_to_create_a_missing_state_root() {
+    let base = tempdir().expect("base");
+    let missing = base.path().join("typo-workspace");
+    assert!(!missing.exists());
+    let scope = ProtectedTranscripts::new(missing.clone(), "host-session".into());
+    let err = scope
+        .ensure_protected_state_files()
+        .expect_err("a missing state root must not be materialized");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+    assert!(
+        !missing.exists(),
+        "protected-state setup must not create a missing workspace root"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preexisting_state_ledger_permissions_are_tightened_to_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let ledger = state.join(SUBAGENT_STATE_FILE);
+    std::fs::write(&ledger, "{}").expect("write ledger");
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o644)).expect("set mode");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    scope
+        .ensure_protected_state_files()
+        .expect("tighten existing ledger");
+    assert_eq!(
+        std::fs::metadata(&ledger)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "pre-existing regular ledger must be tightened to 0600"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preexisting_symlink_ledger_is_refused_without_touching_target_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir().expect("state root");
+    let state = root.path().join(".codewhale/state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let target = root.path().join("outside-ledger.json");
+    std::fs::write(&target, "{}").expect("write target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+        .expect("set target mode");
+    std::os::unix::fs::symlink(&target, state.join(SUBAGENT_STATE_FILE)).expect("symlink ledger");
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let err = scope
+        .ensure_protected_state_files()
+        .expect_err("symlinked ledger must be refused");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::metadata(&target)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "symlink target must never be chmodded through the ledger leaf"
+    );
+}
+
+#[test]
+fn oversized_legacy_state_ledger_is_refused_by_bounded_read() {
+    let root = tempdir().expect("state root");
+    let legacy_dir = root.path().join(".deepseek/state");
+    std::fs::create_dir_all(&legacy_dir).expect("mkdir");
+    let legacy = legacy_dir.join(SUBAGENT_STATE_FILE);
+    let file = std::fs::File::create(&legacy).expect("create legacy");
+    file.set_len(MAX_LEGACY_SUBAGENT_LEDGER_BYTES + 1)
+        .expect("size legacy");
+    drop(file);
+    let scope = ProtectedTranscripts::new(root.path().to_path_buf(), "host-session".into());
+    let err = scope
+        .ensure_protected_state_files()
+        .expect_err("oversized legacy ledger must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(
+        !root
+            .path()
+            .join(".codewhale/state")
+            .join(SUBAGENT_STATE_FILE)
+            .exists(),
+        "no canonical ledger may be staged from an oversized legacy file"
+    );
+}

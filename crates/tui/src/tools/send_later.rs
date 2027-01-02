@@ -314,12 +314,12 @@ async fn execute_schedule(input: &Value, context: &ToolContext) -> Result<ToolRe
         }
     };
     if context.protected_subagent_transcripts().is_some()
-        && workspace
-            .as_deref()
-            .is_some_and(|ws| crate::utils::workspace_is_strict_ancestor(ws, &context.workspace))
+        && workspace.as_deref().is_some_and(|ws| {
+            crate::utils::workspace_conflicts_with_protected_state(ws, &context.workspace)
+        })
     {
         return Err(ToolError::permission_denied(
-            "send_later workspace cannot be an ancestor of the current workspace while protected sub-agent state is active",
+            "send_later workspace cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
         ));
     }
 
@@ -1070,5 +1070,28 @@ mod tests {
             ancestor.is_err(),
             "an ancestor workspace must be refused: {ancestor:?}"
         );
+
+        for protected_state in [
+            ".codewhale",
+            ".deepseek",
+            ".codewhale/state",
+            ".deepseek/state",
+        ] {
+            let rejected = tool
+                .execute(
+                    json!({
+                        "action": "schedule",
+                        "delay_minutes": 60,
+                        "message": "escape into protected state",
+                        "workspace": protected_state
+                    }),
+                    &ctx,
+                )
+                .await;
+            assert!(
+                rejected.is_err(),
+                "workspace inside protected state namespace `{protected_state}` must be refused: {rejected:?}"
+            );
+        }
     }
 }

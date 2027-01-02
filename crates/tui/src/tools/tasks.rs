@@ -343,11 +343,24 @@ impl TasksTool {
             }
             None => crate::utils::absolute_workspace_path(&context.workspace, &context.workspace),
         };
+        let trust_mode = optional_bool_opt(input, "trust_mode")?;
         if context.protected_subagent_transcripts().is_some()
-            && crate::utils::workspace_is_strict_ancestor(&workspace, &context.workspace)
+            && crate::utils::workspace_conflicts_with_protected_state(
+                &workspace,
+                &context.workspace,
+            )
         {
             return Err(ToolError::permission_denied(
-                "task workspace cannot be an ancestor of the current workspace while protected sub-agent state is active",
+                "task workspace cannot be an ancestor of or inside the protected state namespace of the current workspace while protected sub-agent state is active",
+            ));
+        }
+        if context.protected_subagent_transcripts().is_some()
+            && trust_mode == Some(true)
+            && crate::sandbox::read_guard::canonicalize_for_check(&workspace)
+                != crate::sandbox::read_guard::canonicalize_for_check(&context.workspace)
+        {
+            return Err(ToolError::permission_denied(
+                "a trusted task workspace must match the current workspace while protected sub-agent state is active",
             ));
         }
         let prompt = required_str(input, "prompt")?.to_string();
@@ -361,7 +374,7 @@ impl TasksTool {
             // Authority declarations: read strictly. A malformed value that
             // silently reads as "unset" is a restriction that evaporates.
             allow_shell: optional_bool_opt(input, "allow_shell")?,
-            trust_mode: optional_bool_opt(input, "trust_mode")?,
+            trust_mode,
             auto_approve: optional_bool_opt(input, "auto_approve")?,
             owner_session_id: Some(context.state_namespace.clone()),
         };

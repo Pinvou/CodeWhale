@@ -1560,6 +1560,29 @@ impl ToolContext {
         self
     }
 
+    /// Extend the context's shell denied-read masks with the configured
+    /// process read deny-list subtree paths (`Config::read_denylist`), without
+    /// replacing any masks already installed (such as the protected
+    /// sub-agent state paths from [`Self::with_default_protected_state`]).
+    /// Process-wide in-process tools still consult
+    /// `crate::sandbox::read_guard::set_active`.
+    #[must_use]
+    pub fn with_configured_read_denylist(
+        self,
+        denylist: &crate::sandbox::read_guard::ReadDenylist,
+    ) -> Self {
+        let denied = denylist.subtree_paths();
+        if !denied.is_empty() {
+            match self.shell_manager.lock() {
+                Ok(mut manager) => manager.extend_denied_read_subpaths(denied),
+                Err(poisoned) => {
+                    poisoned.into_inner().extend_denied_read_subpaths(denied);
+                }
+            }
+        }
+        self
+    }
+
     /// Attach the active route's effective context window.
     #[must_use]
     pub fn with_route_context_window(mut self, context_window: u32) -> Self {

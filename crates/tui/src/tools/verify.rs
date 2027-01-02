@@ -697,7 +697,8 @@ async fn resolve_verify_base(
     }
     let workspace = context.workspace.as_path();
     let revision = format!("{base}^{{commit}}");
-    let output = super::git::run_git_command(
+    let output = super::git::run_git_command_with_workspace(
+        workspace,
         workspace,
         &[
             "rev-parse".to_string(),
@@ -741,11 +742,13 @@ async fn run_git_diff(context: &ToolContext, args: &[String]) -> Result<Option<S
         "--submodule=short".to_string(),
     ];
     diff_args.extend(args.iter().cloned());
-    let exclusions = super::git::guard_git_output_paths(context, workspace, None).await?;
+    let exclusions =
+        super::git::guard_git_output_paths_with_range(context, workspace, None, Some(args)).await?;
     diff_args.push("--".to_string());
     diff_args.extend(exclusions);
 
-    let output = super::git::run_git_command(workspace, &diff_args).await?;
+    let output =
+        super::git::run_git_command_with_workspace(workspace, workspace, &diff_args).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ToolError::execution_failed(format!(
@@ -1311,6 +1314,165 @@ mod tests {
         assert!(joined.contains("ordinary v2"), "{joined}");
         assert!(!joined.contains("VERIFY_TRANSCRIPT_SECRET"), "{joined}");
         assert!(!joined.contains("subagent-transcripts"), "{joined}");
+    }
+
+    fn protected_verify_context(repo: &Path) -> ToolContext {
+        let mut context = ToolContext::new(repo.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    repo.to_path_buf(),
+                    "host-session".to_string(),
+                ),
+        );
+        context
+    }
+
+    #[tokio::test]
+    async fn verify_staged_diff_with_base_excludes_protected_rename_out() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().expect("temp git repository");
+        let git = |args: &[&str]| {
+            let output = crate::dependencies::Git::command()
+                .expect("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "user.name", "Codewhale Test"]);
+        git(&["config", "user.email", "codewhale-test@example.invalid"]);
+        let archive = repo.path().join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir archive");
+        std::fs::write(archive.join("a.jsonl"), "VERIFY_STAGED_RENAME_SECRET\n")
+            .expect("write transcript");
+        std::fs::write(repo.path().join("ordinary.txt"), "base\n").expect("write ordinary");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base with transcript"]);
+        let base = String::from_utf8_lossy(
+            &crate::dependencies::Git::output(&["rev-parse", "HEAD"], repo.path())
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        git(&["rm", "-q", ".codewhale/state/subagent-transcripts/a.jsonl"]);
+        git(&["commit", "-q", "-m", "drop transcript from branch"]);
+        std::fs::write(
+            repo.path().join("published.txt"),
+            "VERIFY_STAGED_RENAME_SECRET\n",
+        )
+        .expect("write published");
+        std::fs::write(
+            repo.path().join("ordinary.txt"),
+            "base\nstaged ordinary change\n",
+        )
+        .expect("modify ordinary");
+        git(&["add", "published.txt", "ordinary.txt"]);
+
+        let context = protected_verify_context(repo.path());
+        let blocks = gather_diff_evidence(&context, true, Some(&base))
+            .await
+            .expect("gather staged base evidence");
+        let joined = blocks
+            .iter()
+            .map(|b| b.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("staged ordinary change"),
+            "verify staged diff with base must keep ordinary changes: {joined}"
+        );
+        assert!(
+            !joined.contains("VERIFY_STAGED_RENAME_SECRET"),
+            "verify staged diff with base leaked renamed transcript content: {joined}"
+        );
+        assert!(
+            !joined.contains("published.txt"),
+            "verify staged diff with base exposed renamed destination: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_base_range_diff_excludes_protected_rename_out() {
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let repo = tempfile::TempDir::new().expect("temp git repository");
+        let git = |args: &[&str]| {
+            let output = crate::dependencies::Git::command()
+                .expect("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "user.name", "Codewhale Test"]);
+        git(&["config", "user.email", "codewhale-test@example.invalid"]);
+        let archive = repo.path().join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&archive).expect("mkdir archive");
+        std::fs::write(archive.join("a.jsonl"), "VERIFY_BASE_RENAME_SECRET\n")
+            .expect("write transcript");
+        std::fs::write(repo.path().join("ordinary.txt"), "base\n").expect("write ordinary");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base with transcript"]);
+        let base = String::from_utf8_lossy(
+            &crate::dependencies::Git::output(&["rev-parse", "HEAD"], repo.path())
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        git(&[
+            "mv",
+            ".codewhale/state/subagent-transcripts/a.jsonl",
+            "published.txt",
+        ]);
+        std::fs::write(
+            repo.path().join("ordinary.txt"),
+            "base\ncommitted ordinary change\n",
+        )
+        .expect("modify ordinary");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "publish transcript"]);
+
+        let context = protected_verify_context(repo.path());
+        let blocks = gather_diff_evidence(&context, false, Some(&base))
+            .await
+            .expect("gather base range evidence");
+        let joined = blocks
+            .iter()
+            .map(|b| b.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("committed ordinary change"),
+            "verify base...HEAD diff must keep ordinary changes: {joined}"
+        );
+        assert!(
+            !joined.contains("VERIFY_BASE_RENAME_SECRET"),
+            "verify base...HEAD diff leaked renamed transcript content: {joined}"
+        );
+        assert!(
+            !joined.contains("published.txt"),
+            "verify base...HEAD diff exposed renamed destination: {joined}"
+        );
     }
 
     #[tokio::test]

@@ -3060,7 +3060,12 @@ impl ShellManager {
                     .sandbox_manager
                     .protects_read_directories(&exec_env, &archive.subtree_paths())
             {
-                enforce_readonly_default_archive_operands(&spec, archive)?;
+                enforce_readonly_default_archive_operands(
+                    command,
+                    scope.roots,
+                    &work_dir,
+                    archive,
+                )?;
             }
         }
 
@@ -7669,13 +7674,31 @@ fn readonly_git_dir_for(
 /// symlinked `.git` entries and walks past invalid `.git` directories, and
 /// forks into submodules, so any weaker duplicate misses repositories whose
 /// filters then execute in the host process outside every path guard.
+#[allow(dead_code)] // retained as the workspace==working_dir wrapper for tests/other lanes
 pub(crate) fn repository_filter_pin_tuples(
     working_dir: &std::path::Path,
 ) -> Result<Vec<(String, bool, bool, bool)>, String> {
-    let root = working_dir
-        .canonicalize()
-        .unwrap_or_else(|_| working_dir.to_path_buf());
-    let roots = [root];
+    repository_filter_pin_tuples_with_workspace(working_dir, working_dir)
+}
+
+/// Workspace-aware form of [`repository_filter_pin_tuples`]: discovery starts
+/// at `working_dir` (a path-scoped Git call may name a subdirectory), while
+/// containment is judged against BOTH the workspace root and the working
+/// directory. Seeding only the working directory let a path-scoped call
+/// adopt an outside gitdir reachable through a workspace-level `.git` link
+/// or planted alternates, so the workspace root is always part of the
+/// territory a discovered repository must stay inside.
+pub(crate) fn repository_filter_pin_tuples_with_workspace(
+    workspace_root: &std::path::Path,
+    working_dir: &std::path::Path,
+) -> Result<Vec<(String, bool, bool, bool)>, String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in [workspace_root, working_dir] {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if !roots.contains(&canonical) {
+            roots.push(canonical);
+        }
+    }
     let env_path = std::env::var_os("PATH");
     let mut pins = Vec::new();
     let mut scanned = std::collections::HashSet::new();
@@ -7861,6 +7884,7 @@ fn readonly_git_config_filter_names(
         // validation and the filter-name accumulation each re-parsed the
         // same text before.
         let settings = parse_git_config_settings(&text)?;
+        validate_git_lazy_fetch_config(&settings)?;
         if !linked_worktree {
             validated_core_worktree(&settings, gitdir, worktree_dir)?;
         }
@@ -8172,6 +8196,69 @@ fn parse_git_config_settings(config_text: &str) -> Result<Vec<ParsedGitConfigSet
     Ok(settings)
 }
 
+/// Refuse repository-local configuration that can make a nominal read fetch
+/// objects from a remote (or spawn an arbitrary protocol helper) while git
+/// runs. A partial-clone repository declares `extensions.partialClone`
+/// and/or `remote.<name>.promisor`; a missing object then triggers a lazy
+/// fetch through transport helpers (including `core.sshCommand`). A
+/// `protocol.ext.allow` other than `never` can authorize the `ext::`
+/// transport. The scan runs before git spawns, so refusing here fails
+/// closed before any helper executes; `run_git_command` additionally sets
+/// `GIT_NO_LAZY_FETCH=1` as defense in depth. Values that are missing,
+/// continued, or not clearly boolean-false refuse rather than guessing at
+/// the string git applies.
+fn validate_git_lazy_fetch_config(settings: &[ParsedGitConfigSetting]) -> Result<(), String> {
+    for setting in settings {
+        if setting.base == "extensions" && setting.key == "partialclone" {
+            return Err(
+                "the repository enables the partial-clone extension (`extensions.partialClone`), which can lazily fetch objects while git runs".to_string(),
+            );
+        }
+        if setting.base == "remote" && setting.subsection.is_some() && setting.key == "promisor" {
+            if setting.continued {
+                return Err(
+                    "the repository declares `remote.<name>.promisor` with a continued value this scan cannot classify".to_string(),
+                );
+            }
+            let raw = setting.value.as_deref();
+            let inert = raw.is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "false" | "no" | "off" | "0"
+                )
+            });
+            if !inert {
+                return Err(format!(
+                    "the repository declares the promisor remote option (`remote.{}.promisor = {}`), which can lazily fetch objects while git runs",
+                    readonly_refusal_echo(setting.subsection.as_deref().unwrap_or("")),
+                    readonly_refusal_echo(raw.unwrap_or(""))
+                ));
+            }
+        }
+        if setting.base == "protocol"
+            && setting
+                .subsection
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("ext"))
+            && setting.key == "allow"
+        {
+            if setting.continued {
+                return Err(
+                    "the repository declares `protocol.ext.allow` with a continued value this scan cannot classify".to_string(),
+                );
+            }
+            let raw = setting.value.as_deref().unwrap_or("");
+            if !raw.trim().eq_ignore_ascii_case("never") {
+                return Err(format!(
+                    "the repository enables the `ext` protocol transport (`protocol.ext.allow = {}`), which can spawn arbitrary helper commands while git runs",
+                    readonly_refusal_echo(raw)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Filter declarations armed by one config text. Only `filter.<name>` keys
 /// that execute a conversion arm a pin — `required` alone never does — and
 /// names are matched byte-exactly, the way git matches an attribute value
@@ -8316,6 +8403,538 @@ fn validated_core_worktree(
     Ok(())
 }
 
+/// Precomputed protected sub-agent archive boundary for the read-only shell
+/// operand/recursive-program gate. The rules are frozen when the gate starts
+/// (same posture as `ReadDenylist`): every protected subtree is kept in both
+/// its lexical and best-effort-resolved spelling, so a symlink alias planted
+/// in the workspace cannot hide a match from either side.
+#[derive(Clone, Debug, Default)]
+struct ReadonlyProtectedArchive {
+    subtrees: Vec<PathBuf>,
+    /// The protected state directories (parents of the archive/ledger/staging
+    /// leaves, e.g. `<workspace>/.codewhale/state`), in both spellings.
+    state_directories: Vec<PathBuf>,
+}
+
+fn readonly_protected_forms(path: &std::path::Path) -> Vec<PathBuf> {
+    let literal = crate::sandbox::read_guard::normalize_lexically_for_check(path);
+    let resolved = crate::sandbox::read_guard::canonicalize_for_check(path);
+    let mut forms = vec![literal.clone()];
+    if resolved != literal {
+        forms.push(resolved);
+    }
+    forms
+}
+
+fn readonly_push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+impl ReadonlyProtectedArchive {
+    fn from_denylist(denylist: &ReadDenylist, roots: &[PathBuf]) -> Self {
+        let root_forms: Vec<PathBuf> = roots
+            .iter()
+            .flat_map(|root| readonly_protected_forms(root))
+            .collect();
+        let mut subtrees = Vec::new();
+        let mut state_directories = Vec::new();
+        for protected in denylist.subtree_paths() {
+            for form in readonly_protected_forms(&protected) {
+                readonly_push_unique_path(&mut subtrees, form);
+            }
+            if let Some(parent) = protected.parent() {
+                for form in readonly_protected_forms(parent) {
+                    // The workspace root and its ordinary subdirectories must
+                    // never be mistaken for a protected state directory just
+                    // because a custom rule lives directly beneath one.
+                    if !root_forms.contains(&form) {
+                        readonly_push_unique_path(&mut state_directories, form);
+                    }
+                }
+            }
+        }
+        Self {
+            subtrees,
+            state_directories,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.subtrees.is_empty()
+    }
+
+    /// Whether `candidate` is at or below any protected subtree.
+    fn contains_subtree(&self, candidate: &std::path::Path) -> bool {
+        let forms = readonly_protected_forms(candidate);
+        self.subtrees.iter().any(|rule| {
+            forms
+                .iter()
+                .any(|form| crate::sandbox::read_guard::path_is_within_for_check(form, rule))
+        })
+    }
+
+    /// Whether `candidate` is itself or an ancestor of a protected subtree.
+    fn is_ancestor_of_subtree(&self, candidate: &std::path::Path) -> bool {
+        let forms = readonly_protected_forms(candidate);
+        self.subtrees.iter().any(|rule| {
+            forms
+                .iter()
+                .any(|form| crate::sandbox::read_guard::path_is_within_for_check(rule, form))
+        })
+    }
+
+    /// Whether `candidate` is at or below one of the protected state
+    /// directories. The workspace root and ordinary subdirectories are not
+    /// state directories, so they stay admissible.
+    fn is_at_or_below_state_directory(&self, candidate: &std::path::Path) -> bool {
+        let forms = readonly_protected_forms(candidate);
+        self.state_directories.iter().any(|directory| {
+            forms
+                .iter()
+                .any(|form| crate::sandbox::read_guard::path_is_within_for_check(form, directory))
+        })
+    }
+
+    /// Whether `directory` contains (or equals an ancestor of) any protected
+    /// subtree, i.e. a recursive program run in `directory` could reach one.
+    fn contains_protected_under(&self, directory: &std::path::Path) -> bool {
+        let forms = readonly_protected_forms(directory);
+        self.subtrees.iter().any(|rule| {
+            forms
+                .iter()
+                .any(|form| crate::sandbox::read_guard::path_is_within_for_check(rule, form))
+        })
+    }
+
+    fn enforce_operand(
+        &self,
+        candidate: &std::path::Path,
+        roots: &[PathBuf],
+    ) -> Result<(), ToolError> {
+        if self.contains_subtree(candidate) {
+            return Err(ToolError::permission_denied(format!(
+                "[shell.readonly.operand.protected_state] Read-only shell operands may not access protected sub-agent state; refused {candidate:?}. Use read or search tools."
+            )));
+        }
+        if self.is_ancestor_of_subtree(candidate) {
+            let is_workspace_root = {
+                let forms = readonly_protected_forms(candidate);
+                roots.iter().any(|root| {
+                    let root_forms = readonly_protected_forms(root);
+                    forms
+                        .iter()
+                        .any(|form| root_forms.iter().any(|root_form| form == root_form))
+                })
+            };
+            if !is_workspace_root {
+                return Err(ToolError::permission_denied(format!(
+                    "[shell.readonly.operand.protected_state] Read-only shell operands may not name an ancestor directory of protected sub-agent state; refused {candidate:?}. Use read or search tools."
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Upper-bound helper for one recursive program's explicit search-root
+/// operands. `None` means the stage is not a recursive content-search/listing
+/// program; `Some(paths)` carries the explicit root spellings (empty when the
+/// program defaults to the working directory).
+fn readonly_recursive_search_operands(argv: &[String]) -> Option<Vec<String>> {
+    let program = argv.first()?.as_str();
+    match program {
+        "ls" => readonly_ls_recursive(&argv[1..]).then(|| readonly_ls_path_operands(&argv[1..])),
+        "find" => Some(readonly_find_path_operands(&argv[1..])),
+        "fd" => Some(readonly_fd_path_operands(&argv[1..])),
+        "rg" => Some(readonly_rg_path_operands(&argv[1..])),
+        "grep" => {
+            readonly_grep_recursive(&argv[1..]).then(|| readonly_grep_path_operands(&argv[1..]))
+        }
+        "git" => {
+            let preamble = readonly_git_preamble_len(argv);
+            match argv.get(preamble).map(String::as_str) {
+                Some("grep") => Some(readonly_git_grep_path_operands(&argv[preamble + 1..])),
+                Some("ls-files") => {
+                    Some(readonly_git_ls_files_path_operands(&argv[preamble + 1..]))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn readonly_ls_recursive(tokens: &[String]) -> bool {
+    let mut options = true;
+    for token in tokens {
+        if options && token == "--" {
+            options = false;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if token == "--recursive" {
+                return true;
+            }
+            if !token.starts_with("--")
+                && token[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+                && token[1..].contains('R')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn readonly_ls_path_operands(tokens: &[String]) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut options = true;
+    for token in tokens {
+        if options && token == "--" {
+            options = false;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            continue;
+        }
+        operands.push(token.clone());
+    }
+    operands
+}
+
+fn readonly_find_path_operands(tokens: &[String]) -> Vec<String> {
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if matches!(token, "-H" | "-L" | "-P") {
+            index += 1;
+        } else if token == "-D" {
+            index += 2;
+        } else if token.starts_with("-O") {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let mut operands = Vec::new();
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if token == "--" {
+            break;
+        }
+        if token.starts_with('-') || matches!(token, "!" | "(" | ")" | ",") {
+            break;
+        }
+        operands.push(token.to_string());
+        index += 1;
+    }
+    operands
+}
+
+fn readonly_fd_path_operands(tokens: &[String]) -> Vec<String> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "-e",
+        "--extension",
+        "-t",
+        "--type",
+        "-d",
+        "--max-depth",
+        "-E",
+        "--exclude",
+    ];
+    const SHORT_VALUE_PREFIXES: &[&str] = &["-e", "-t", "-d", "-E"];
+    let mut positionals = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if options && token == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if VALUE_OPTIONS.contains(&token) {
+                index += 2;
+                continue;
+            }
+            if token.contains('=')
+                || SHORT_VALUE_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix) && token.len() > prefix.len())
+            {
+                index += 1;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        positionals.push(token.to_string());
+        index += 1;
+    }
+    if positionals.len() <= 1 {
+        Vec::new()
+    } else {
+        positionals[1..].to_vec()
+    }
+}
+
+fn readonly_rg_path_operands(tokens: &[String]) -> Vec<String> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "-g",
+        "--glob",
+        "-t",
+        "--type",
+        "-T",
+        "--type-not",
+        "-m",
+        "--max-count",
+        "-A",
+        "--after-context",
+        "-B",
+        "--before-context",
+        "-C",
+        "--context",
+        "--sort",
+    ];
+    const SHORT_VALUE_PREFIXES: &[&str] = &["-g", "-t", "-T", "-m", "-A", "-B", "-C"];
+    let mut positionals = Vec::new();
+    let mut pattern_via_option = false;
+    let mut options = true;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if options && token == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if token == "-e" || token == "--regexp" {
+                pattern_via_option = true;
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--regexp=")
+                || (token.starts_with("-e") && token.len() > 2 && !token.starts_with("--"))
+            {
+                pattern_via_option = true;
+                index += 1;
+                continue;
+            }
+            if VALUE_OPTIONS.contains(&token) {
+                index += 2;
+                continue;
+            }
+            if token.contains('=')
+                || SHORT_VALUE_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix) && token.len() > prefix.len())
+            {
+                index += 1;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        positionals.push(token.to_string());
+        index += 1;
+    }
+    if pattern_via_option {
+        positionals
+    } else if positionals.is_empty() {
+        Vec::new()
+    } else {
+        positionals[1..].to_vec()
+    }
+}
+
+fn readonly_grep_recursive(tokens: &[String]) -> bool {
+    let mut options = true;
+    for token in tokens {
+        if options && token == "--" {
+            options = false;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if token.starts_with("--recursive") || token.starts_with("--dereference-recursive") {
+                return true;
+            }
+            if !token.starts_with("--") && token[1..].chars().any(|ch| ch == 'r' || ch == 'R') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn readonly_grep_path_operands(tokens: &[String]) -> Vec<String> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "-m",
+        "--max-count",
+        "-A",
+        "--after-context",
+        "-B",
+        "--before-context",
+        "-C",
+        "--context",
+    ];
+    const SHORT_VALUE_PREFIXES: &[&str] = &["-m", "-A", "-B", "-C"];
+    let mut positionals = Vec::new();
+    let mut pattern_via_option = false;
+    let mut options = true;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if options && token == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if token == "-e" || token == "--regexp" || token == "-f" || token == "--file" {
+                if token == "-e" || token == "--regexp" {
+                    pattern_via_option = true;
+                }
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--regexp=")
+                || token.starts_with("--file=")
+                || (token.starts_with("-e") && token.len() > 2 && !token.starts_with("--"))
+            {
+                if !token.starts_with("--file") {
+                    pattern_via_option = true;
+                }
+                index += 1;
+                continue;
+            }
+            if VALUE_OPTIONS.contains(&token) {
+                index += 2;
+                continue;
+            }
+            if token.contains('=')
+                || SHORT_VALUE_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix) && token.len() > prefix.len())
+            {
+                index += 1;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        positionals.push(token.to_string());
+        index += 1;
+    }
+    if pattern_via_option {
+        positionals
+    } else if positionals.is_empty() {
+        Vec::new()
+    } else {
+        positionals[1..].to_vec()
+    }
+}
+
+fn readonly_git_grep_path_operands(tokens: &[String]) -> Vec<String> {
+    const VALUE_OPTIONS: &[&str] = &["-e", "--max-depth"];
+    let mut positionals = Vec::new();
+    let mut pattern_via_option = false;
+    let mut options = true;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if options && token == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if token == "-e" || token == "--regexp" {
+                pattern_via_option = true;
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--regexp=")
+                || (token.starts_with("-e") && token.len() > 2 && !token.starts_with("--"))
+            {
+                pattern_via_option = true;
+                index += 1;
+                continue;
+            }
+            if VALUE_OPTIONS.contains(&token) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        positionals.push(token.to_string());
+        index += 1;
+    }
+    if pattern_via_option {
+        positionals
+    } else if positionals.is_empty() {
+        Vec::new()
+    } else {
+        positionals[1..].to_vec()
+    }
+}
+
+fn readonly_git_ls_files_path_operands(tokens: &[String]) -> Vec<String> {
+    const VALUE_OPTIONS: &[&str] = &["--exclude", "--exclude-from"];
+    let mut operands = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index).map(String::as_str) {
+        if options && token == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && token.starts_with('-') && token != "-" {
+            if VALUE_OPTIONS.contains(&token) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        operands.push(token.to_string());
+        index += 1;
+    }
+    operands
+}
+
+fn enforce_readonly_protected_recursive_program(
+    argv: &[String],
+    cwd: &std::path::Path,
+    protected: &ReadonlyProtectedArchive,
+) -> Result<(), ToolError> {
+    let Some(operands) = readonly_recursive_search_operands(argv) else {
+        return Ok(());
+    };
+    let denied = || {
+        ToolError::permission_denied(format!(
+            "[shell.readonly.operand.protected_state] Read-only recursive search/listing command {:?} could reach protected sub-agent state under the working directory; name explicit paths outside protected state or use read or search tools.",
+            argv.first().map(String::as_str).unwrap_or_default()
+        ))
+    };
+    if operands.is_empty() {
+        if protected.contains_protected_under(cwd) {
+            return Err(denied());
+        }
+        return Ok(());
+    }
+    for operand in operands {
+        let joined = if std::path::Path::new(&operand).is_absolute() {
+            PathBuf::from(&operand)
+        } else {
+            cwd.join(&operand)
+        };
+        if protected.contains_subtree(&joined) || protected.is_ancestor_of_subtree(&joined) {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
 /// Returns the FOLDED working directory: the cwd every later segment runs
 /// under once the admitted `cd` segments have folded left-to-right. The
 /// npm `.npmrc` chain scan consumes it (round-29: npm's own project chain
@@ -8323,10 +8942,20 @@ fn validated_core_worktree(
 /// chain below the dispatch working directory — a scan keyed on the
 /// dispatch base never opens a planted `sub/.npmrc` the shell-lane child
 /// reads first).
+#[cfg(test)]
 fn enforce_readonly_workspace_operands(
     command: &str,
     roots: &[PathBuf],
     effective_cwd: &std::path::Path,
+) -> Result<std::path::PathBuf, ToolError> {
+    enforce_readonly_workspace_operands_with_archive(command, roots, effective_cwd, None)
+}
+
+fn enforce_readonly_workspace_operands_with_archive(
+    command: &str,
+    roots: &[PathBuf],
+    effective_cwd: &std::path::Path,
+    protected_denylist: Option<&ReadDenylist>,
 ) -> Result<std::path::PathBuf, ToolError> {
     let roots = canonical_readonly_roots(roots).map_err(|error| {
         ToolError::execution_failed(format!(
@@ -8341,6 +8970,16 @@ fn enforce_readonly_workspace_operands(
     if !roots.iter().any(|root| effective_cwd.starts_with(root)) {
         return Err(ToolError::permission_denied(
             "[shell.readonly.cwd.outside_workspace] Read-only shell working directory resolves outside the workspace.",
+        ));
+    }
+    let protected = protected_denylist
+        .map(|denylist| ReadonlyProtectedArchive::from_denylist(denylist, &roots))
+        .filter(|archive| !archive.is_empty());
+    if let Some(protected) = protected.as_ref()
+        && protected.is_at_or_below_state_directory(&effective_cwd)
+    {
+        return Err(ToolError::permission_denied(
+            "[shell.readonly.cwd.protected_state] Read-only shell working directory is inside protected sub-agent state.",
         ));
     }
 
@@ -8386,6 +9025,7 @@ fn enforce_readonly_workspace_operands(
             &roots,
             &live_cwd,
             &mut glob_budget,
+            protected.as_ref(),
         )?;
     }
     Ok(live_cwd)
@@ -8526,6 +9166,7 @@ fn enforce_readonly_segment_operands(
     roots: &[PathBuf],
     effective_cwd: &std::path::Path,
     glob_budget: &mut ReadonlyGlobBudget,
+    protected_archive: Option<&ReadonlyProtectedArchive>,
 ) -> Result<std::path::PathBuf, ToolError> {
     let stages = crate::command_safety::readonly_pipeline_stages(segment);
     if stages.len() > 1 {
@@ -8566,7 +9207,15 @@ fn enforce_readonly_segment_operands(
                         // before git saw them — judge both bases (see the
                         // walker's doc).
                         Some(effective_cwd),
+                        protected_archive,
                     )?;
+                    if let Some(protected) = protected_archive {
+                        enforce_readonly_protected_recursive_program(
+                            &argv,
+                            &stage_root,
+                            protected,
+                        )?;
+                    }
                 }
                 // An empty stage (`a | | b`) refuses too: the classifier
                 // rejects it, and this gate's doc promises every stage is
@@ -8577,7 +9226,21 @@ fn enforce_readonly_segment_operands(
                     )));
                 }
                 _ => {
-                    enforce_readonly_argv_operands(&argv, roots, effective_cwd, glob_budget, None)?
+                    enforce_readonly_argv_operands(
+                        &argv,
+                        roots,
+                        effective_cwd,
+                        glob_budget,
+                        None,
+                        protected_archive,
+                    )?;
+                    if let Some(protected) = protected_archive {
+                        enforce_readonly_protected_recursive_program(
+                            &argv,
+                            effective_cwd,
+                            protected,
+                        )?;
+                    }
                 }
             }
         }
@@ -8615,7 +9278,15 @@ fn enforce_readonly_segment_operands(
         // resolution and its refusal tags live in
         // `resolve_readonly_cd_destination`, shared verbatim with the
         // manager lane's per-stage `.npmrc` fold (round-29).
-        return resolve_readonly_cd_destination(&argv, roots, effective_cwd);
+        let destination = resolve_readonly_cd_destination(&argv, roots, effective_cwd)?;
+        if let Some(protected) = protected_archive
+            && protected.is_at_or_below_state_directory(&destination)
+        {
+            return Err(ToolError::permission_denied(format!(
+                "[shell.readonly.cwd.protected_state] Read-only `cd` destination {destination:?} is inside protected sub-agent state."
+            )));
+        }
+        return Ok(destination);
     }
     if argv.first().is_some_and(|program| program == "git") {
         // Same accumulated-root judgment as a piped git stage: a chained
@@ -8635,10 +9306,24 @@ fn enforce_readonly_segment_operands(
             glob_budget,
             // Both expansion bases, exactly like the piped git stage.
             Some(effective_cwd),
+            protected_archive,
         )?;
+        if let Some(protected) = protected_archive {
+            enforce_readonly_protected_recursive_program(&argv, &stage_root, protected)?;
+        }
         return Ok(effective_cwd.to_path_buf());
     }
-    enforce_readonly_argv_operands(&argv, roots, effective_cwd, glob_budget, None)?;
+    enforce_readonly_argv_operands(
+        &argv,
+        roots,
+        effective_cwd,
+        glob_budget,
+        None,
+        protected_archive,
+    )?;
+    if let Some(protected) = protected_archive {
+        enforce_readonly_protected_recursive_program(&argv, effective_cwd, protected)?;
+    }
     Ok(effective_cwd.to_path_buf())
 }
 
@@ -8714,6 +9399,7 @@ fn enforce_readonly_argv_operands(
     effective_cwd: &std::path::Path,
     glob_budget: &mut ReadonlyGlobBudget,
     shell_expansion_cwd: Option<&std::path::Path>,
+    protected_archive: Option<&ReadonlyProtectedArchive>,
 ) -> Result<(), ToolError> {
     // The classifier's option rows deliberately admit everything after a
     // `--` separator as a plain operand (`options_match_allowlist` flips its
@@ -8890,6 +9576,9 @@ fn enforce_readonly_argv_operands(
                     "[shell.readonly.operand.outside_workspace] Read-only shell operand {value:?} resolves outside the workspace. Use the bounded File read/search actions for project evidence."
                 )));
             }
+            if let Some(protected) = protected_archive {
+                protected.enforce_operand(&resolved, roots)?;
+            }
             // A glob-bearing absolute operand cannot stop here: the shell
             // pathname-expands an absolute word exactly like a relative one,
             // so containment of the LITERAL spelling (this canonicalize
@@ -8965,7 +9654,16 @@ fn enforce_readonly_argv_operands(
                         "[shell.readonly.operand.outside_workspace] The glob expansion base {prefix:?} of {value:?} resolves outside the workspace."
                     )));
                 }
-                enforce_readonly_glob_operand(&suffix, roots, &walk_base, glob_budget)?;
+                if let Some(protected) = protected_archive {
+                    protected.enforce_operand(&walk_base, roots)?;
+                }
+                enforce_readonly_glob_operand(
+                    &suffix,
+                    roots,
+                    &walk_base,
+                    glob_budget,
+                    protected_archive,
+                )?;
             }
             continue;
         }
@@ -8989,9 +9687,21 @@ fn enforce_readonly_argv_operands(
         // spelling too whenever an option carries a wildcard anywhere; the
         // union over-approximates every shell's expansion.
         if token.starts_with('-') && token.as_str() != value && token.contains('*') {
-            enforce_readonly_glob_operand(token, roots, effective_cwd, glob_budget)?;
+            enforce_readonly_glob_operand(
+                token,
+                roots,
+                effective_cwd,
+                glob_budget,
+                protected_archive,
+            )?;
             if let Some(shell_cwd) = shell_expansion_cwd.filter(|base| *base != effective_cwd) {
-                enforce_readonly_glob_operand(token, roots, shell_cwd, glob_budget)?;
+                enforce_readonly_glob_operand(
+                    token,
+                    roots,
+                    shell_cwd,
+                    glob_budget,
+                    protected_archive,
+                )?;
             }
         }
         if value.contains('*') {
@@ -9003,14 +9713,29 @@ fn enforce_readonly_argv_operands(
             // option tables' context; it fails safe (an incidental match
             // outside the workspace refuses a command the shell would have
             // run inertly) and shares the one command glob budget.
-            enforce_readonly_glob_operand(value, roots, effective_cwd, glob_budget)?;
+            enforce_readonly_glob_operand(
+                value,
+                roots,
+                effective_cwd,
+                glob_budget,
+                protected_archive,
+            )?;
             if let Some(shell_cwd) = shell_expansion_cwd.filter(|base| *base != effective_cwd) {
-                enforce_readonly_glob_operand(value, roots, shell_cwd, glob_budget)?;
+                enforce_readonly_glob_operand(
+                    value,
+                    roots,
+                    shell_cwd,
+                    glob_budget,
+                    protected_archive,
+                )?;
             }
             continue;
         }
 
         let joined = effective_cwd.join(candidate);
+        if let Some(protected) = protected_archive {
+            protected.enforce_operand(&joined, roots)?;
+        }
         if joined.exists() {
             let resolved = joined.canonicalize().map_err(|error| {
                 ToolError::permission_denied(format!(
@@ -9093,6 +9818,7 @@ fn enforce_readonly_glob_operand(
     roots: &[PathBuf],
     effective_cwd: &std::path::Path,
     glob_budget: &mut ReadonlyGlobBudget,
+    protected_archive: Option<&ReadonlyProtectedArchive>,
 ) -> Result<(), ToolError> {
     let components: Vec<&str> = value
         .split('/')
@@ -9164,6 +9890,7 @@ fn enforce_readonly_glob_operand(
         roots,
         operand: value,
         budget: glob_budget,
+        protected_archive,
         #[cfg(unix)]
         entered: std::collections::HashSet::new(),
         #[cfg(not(unix))]
@@ -9247,6 +9974,7 @@ struct ReadonlyGlobWalk<'a> {
     roots: &'a [PathBuf],
     operand: &'a str,
     budget: &'a mut ReadonlyGlobBudget,
+    protected_archive: Option<&'a ReadonlyProtectedArchive>,
     /// `(device, inode, remaining-pattern-length)` of every directory entered,
     /// so a symlink cycle re-enters each `(directory, suffix)` pair once.
     #[cfg(unix)]
@@ -9315,6 +10043,9 @@ impl ReadonlyGlobWalk<'_> {
                 "[shell.readonly.operand.outside_workspace] Read-only shell glob operand {operand:?} expands to {matched:?}, which resolves outside the workspace. Use the bounded File read/search actions for project evidence.",
                 operand = self.operand
             )));
+        }
+        if let Some(protected) = self.protected_archive {
+            protected.enforce_operand(&resolved, self.roots)?;
         }
         Ok(())
     }
@@ -9712,48 +10443,19 @@ fn enforce_readonly_archive_operands(
 /// Targeted archive check for the engine-default read-only scope on platforms
 /// without an OS mask. Unlike the host-projection allowlist gate, this leaves
 /// ordinary read-only commands alone and refuses only commands/operands/cwds
-/// that name a protected archive/ledger/staging path.
+/// that name a protected archive/ledger/staging path. It runs through the
+/// same parsed operand pipeline the tool-level validation gate uses, so a
+/// glob, quote-concatenated operand, folded `cd`, symlink alias, or recursive
+/// search/listing program cannot bypass it.
 fn enforce_readonly_default_archive_operands(
-    spec: &CommandSpec,
+    command: &str,
+    roots: &[PathBuf],
+    work_dir: &std::path::Path,
     archive: &ReadDenylist,
 ) -> Result<()> {
-    let denied = || {
-        anyhow!(
-            "Read-only shell cannot read the private sub-agent state without a filesystem sandbox. Use read or search tools."
-        )
-    };
-    if archive.check(&spec.cwd).is_err() {
-        return Err(denied());
-    }
-    let mut strings: Vec<String> = spec.args.clone();
-    if let Some(command) = spec.requested_command.as_deref() {
-        strings.push(command.to_string());
-    }
-    for token in strings.iter().flat_map(|text| {
-        text.split(|ch: char| {
-            ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '"' | '\'')
-        })
-    }) {
-        let token = token.trim_matches(['\'', '"']);
-        if token.is_empty() || token.starts_with('-') {
-            continue;
-        }
-        if archive.check(&spec.cwd.join(token)).is_err() {
-            return Err(denied());
-        }
-    }
-    if let Some(command) = spec.requested_command.as_deref() {
-        for leaf in [
-            "subagent-transcripts",
-            "subagents.v1.json",
-            "subagent-state-staging",
-        ] {
-            if command.contains(leaf) {
-                return Err(denied());
-            }
-        }
-    }
-    Ok(())
+    enforce_readonly_workspace_operands_with_archive(command, roots, work_dir, Some(archive))
+        .map(|_| ())
+        .map_err(|error| anyhow!("{error}"))
 }
 
 fn readonly_sanitized_path_from(
@@ -9920,6 +10622,53 @@ fn persistent_services_enabled_for(context: &ToolContext) -> bool {
     }
 }
 
+/// Build the ReadOnly shell's archive gates from the context's EFFECTIVE
+/// protected sub-agent scope (`protected_subagent_transcripts()` semantics):
+/// the engine-installed default scope when present, otherwise the host
+/// projection's scope. The strict host-projection allowlist gate is armed
+/// only when the attached projection scope IS the effective scope, so a stale
+/// projection left behind after a session sync cannot shadow the live
+/// workspace's protection. Every other case falls back to the targeted
+/// parsed-pipeline gate backed by the effective scope's deny-list.
+fn readonly_shell_scope<'a>(
+    context: &'a ToolContext,
+    roots: &'a [PathBuf],
+) -> ReadonlyShellScope<'a> {
+    let projection_scope = context
+        .model_history_projection
+        .as_ref()
+        .and_then(|projection| projection.subagent_transcripts.as_deref());
+    let effective_scope = context
+        .protected_subagent_state
+        .as_deref()
+        .or(projection_scope);
+    let strict_scope = projection_scope
+        .filter(|projection| {
+            effective_scope.is_some_and(|effective| {
+                std::ptr::eq(*projection, effective)
+                    || projection.state_root_matches(effective.state_root())
+            })
+        })
+        .filter(|projection| {
+            let denylist = projection.read_denylist();
+            // Binding the owner's session to a project can move its workspace
+            // away from its archive. The archive still needs launch protection.
+            projection.belongs_to_session(&context.state_namespace)
+                || roots.iter().any(|root| denylist.intersects_subtree(root))
+        });
+    let archive = strict_scope.map(|scope| scope.read_denylist());
+    let default_archive = if archive.is_some() {
+        None
+    } else {
+        effective_scope.map(|scope| scope.read_denylist())
+    };
+    ReadonlyShellScope {
+        roots,
+        archive,
+        default_archive,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_foreground_via_background(
     context: &ToolContext,
@@ -9943,37 +10692,9 @@ async fn execute_foreground_via_background(
     let readonly_roots = direct_argv.then(|| {
         codewhale_core::normalize_workspace_roots(&context.workspace, &context.workspace_roots)
     });
-    let protected_scope = context.protected_subagent_transcripts();
-    let readonly_scope = readonly_roots.as_deref().map(|roots| ReadonlyShellScope {
-        roots,
-        // Host-projected scopes keep the strict operand allowlist gate; an
-        // engine-default scope uses the targeted archive check below so
-        // ordinary `git status`/`ls | head` commands remain usable on default
-        // Linux/Windows while direct protected-state reads are refused.
-        archive: context
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_ref())
-            .and_then(|archive| {
-                let denylist = archive.read_denylist();
-                // Binding the owner's session to a project can move its workspace
-                // away from its archive. The archive still needs launch protection.
-                (archive.belongs_to_session(&context.state_namespace)
-                    || roots.iter().any(|root| denylist.intersects_subtree(root)))
-                .then_some(denylist)
-            }),
-        default_archive: context
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_ref())
-            .is_none()
-            .then(|| {
-                protected_scope
-                    .as_deref()
-                    .map(|scope| scope.read_denylist())
-            })
-            .flatten(),
-    });
+    let readonly_scope = readonly_roots
+        .as_deref()
+        .map(|roots| readonly_shell_scope(context, roots));
     let spawned = {
         let mut manager = context
             .shell_manager
@@ -10984,7 +11705,10 @@ impl ToolSpec for BashTool {
             // not look. Both layers must judge the same spellings.
             let command = command.to_string();
             let roots = roots.to_vec();
-            readonly_git_filter_pins = tokio::task::spawn_blocking(move || {
+            let protected_archive = context
+                .protected_subagent_transcripts()
+                .map(|scope| scope.read_denylist().clone());
+            let validated = tokio::task::spawn_blocking(move || {
                 let roots = canonical_readonly_roots(&roots).map_err(|error| {
                     ToolError::execution_failed(format!(
                         "Could not resolve the read-only workspace before shell dispatch: {error}"
@@ -11002,7 +11726,12 @@ impl ToolSpec for BashTool {
                 // the blocking pool with the canonical roots already
                 // resolved, where the old dispatch-time site paid its
                 // canonicalize and file reads on the async runtime thread.
-                enforce_readonly_workspace_operands(&command, &roots, &effective_cwd)?;
+                enforce_readonly_workspace_operands_with_archive(
+                    &command,
+                    &roots,
+                    &effective_cwd,
+                    protected_archive.as_ref(),
+                )?;
                 discover_readonly_git_filter_pins(&command, &effective_cwd, &roots)
             })
             .await
@@ -11010,7 +11739,18 @@ impl ToolSpec for BashTool {
                 ToolError::execution_failed(format!(
                     "the read-only operand check could not be scheduled: {error}"
                 ))
-            })??;
+            })?;
+            match validated {
+                Ok(pins) => readonly_git_filter_pins = pins,
+                // Protected-state refusals are shell-result failures, matching
+                // the execute-time gate's contract (the model sees a failed
+                // command naming the protected-state rule rather than a tool
+                // protocol error); workspace/operand violations keep Err.
+                Err(error) if error.to_string().contains("protected_state") => {
+                    return Ok(ToolResult::error(error.to_string()));
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         // #456 — collect env from any configured `shell_env` hooks. Runs
