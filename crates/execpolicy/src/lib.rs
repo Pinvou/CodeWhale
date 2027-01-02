@@ -905,8 +905,8 @@ fn denied_prefix_matches(rule: &str, command: &str) -> bool {
     let rule_tokens: Vec<String> = normalize_command(rule)
         .split_whitespace()
         .map(sanitize_shell_wrappers)
+        .map(strip_surrounding_quotes)
         .filter(|token| !token.is_empty())
-        .map(ToOwned::to_owned)
         .collect();
     if rule_tokens.is_empty() {
         return false;
@@ -914,8 +914,8 @@ fn denied_prefix_matches(rule: &str, command: &str) -> bool {
     let command_tokens: Vec<String> = normalize_command(command)
         .split_whitespace()
         .map(sanitize_shell_wrappers)
+        .map(strip_surrounding_quotes)
         .filter(|token| !token.is_empty())
-        .map(ToOwned::to_owned)
         .collect();
 
     // `FOO=bar git push` is still a `git push`. Skip leading environment
@@ -988,6 +988,27 @@ fn denied_prefix_matches(rule: &str, command: &str) -> bool {
         // this path, which is what keeps the match anchored.
     }
     false
+}
+
+/// Strip one matching quote pair from a token's edges: `"git` → `git`,
+/// `'push'` → `push`. Deny-rule text often quotes tokens (`bash -c "git
+/// push --force"`), and the decoded command candidates the engine matches
+/// have already had their quotes removed — comparing a quoted rule token
+/// against the decoded command could never meet, while the TUI TOML channel
+/// (shlex on both sides) DID match the same rule and command. Stripping the
+/// same pair on both sides here makes the two deny channels agree; for deny
+/// rules the direction is widened matching (fail-closed), and a rule that
+/// genuinely targets a literal starting quote can still spell it as `\"`
+/// (sanitize_shell_wrappers keeps it, since the pair check sees escaped
+/// edges only when the token itself starts and ends with the same quote
+/// character).
+fn strip_surrounding_quotes(token: &str) -> String {
+    // Edge characters only: a token's INTERIOR is untouched, so a rule
+    // naming a literal quote still matches commands that carry it mid-token.
+    token
+        .trim_start_matches(['"', '\''])
+        .trim_end_matches(['"', '\''])
+        .to_string()
 }
 
 /// True for a cmd.exe-style single-letter flag such as `/f`, `/s`, `/q`, `/y`.
@@ -3902,6 +3923,43 @@ mod tests {
             sandbox_mode: Some("workspace-write"),
             workspace_roots: Vec::new(),
         }
+    }
+
+    /// Round-13 (the "shared decode representation" family): a QUOTED
+    /// command against an unquoted deny rule must match the same way in
+    /// BOTH in-tree deny channels. The TUI TOML channel shlex-strips both
+    /// sides, so `bash -c "git push --force"` matched a `bash -c git push
+    /// --force` rule there while the engine channel kept the quotes inside
+    /// its tokens (`"git` ≠ `git`) and allowed the same pair — one rule,
+    /// one command, opposite verdicts. Edge quote characters are now
+    /// stripped on both sides here, so the channels agree; direction is
+    /// widened matching for deny rules (fail-closed).
+    #[test]
+    fn quoted_command_tokens_match_unquoted_rules() {
+        let rule = "bash -c git push --force";
+        assert!(
+            denied_prefix_matches(rule, "bash -c \"git push --force\""),
+            "a double-quoted command must match the unquoted rule like the TOML channel does"
+        );
+        assert!(
+            denied_prefix_matches(rule, "bash -c 'git push --force'"),
+            "single-quoted spelling must match too"
+        );
+        assert!(
+            denied_prefix_matches(
+                "bash -c \"git push --force\"",
+                "bash -c \"git push --force\""
+            ),
+            "a quoted rule keeps matching its identical command"
+        );
+        assert!(
+            !denied_prefix_matches(rule, "git push --force"),
+            "a bare command does not satisfy the bash -c anchor (both channels agree)"
+        );
+        assert!(
+            !denied_prefix_matches(rule, "bash -c \"git push --force-with-lease\""),
+            "positional tokens keep exact matching"
+        );
     }
 
     /// Round-12 P1: the exec channel must fold the same class the

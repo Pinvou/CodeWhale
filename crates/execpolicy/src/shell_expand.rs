@@ -69,7 +69,7 @@
 //! undisclosed-by-structure but disclosed-by-docs bypass family for those
 //! two faces.
 //!
-//! Delimiter scanning is quote-blind: [`read_delimited`] tracks only the
+//! Delimiter scanning is quote-blind: `read_delimited` tracks only the
 //! balanced delimiter (and backslash pairs), not quoting, so a quoted
 //! delimiter closes a `$(…)`, `${…}`, or backtick region early — bash
 //! honors the quote (`cat $(echo "/etc/sha)dow")` executes
@@ -90,10 +90,6 @@ const MAX_DEPTH: usize = 8;
 /// Upper bound on emitted command lines, so a pathological input cannot turn
 /// one policy check into unbounded work.
 const MAX_COMMANDS: usize = 256;
-
-/// How far into a command the search for a wrapper head (`bash -c`, `eval`)
-/// will walk past flags and wrapper words.
-const MAX_HEAD_SCAN: usize = 8;
 
 /// Words that prefix another command rather than being the command: the real
 /// invocation is what follows. Stripping them keeps `sudo rm -rf /` matchable
@@ -212,6 +208,12 @@ impl Expander {
         // word the way bash truncates an argv element at its first NUL byte:
         // the rest of the word is dropped from the emitted spelling.
         let mut nul_truncated = false;
+        // `(sink line index, left-side tokens)` for every single-`|` pipe:
+        // when the line that follows a pipe is headed by a shell, that shell
+        // second-parses the left side's output, so the left text is
+        // re-expanded exactly like the here-string and `-c` payloads
+        // (`echo 'cat /etc/sha""dow' | bash` executes `cat /etc/shadow`).
+        let mut pipe_pairs: Vec<(usize, Vec<String>)> = Vec::new();
 
         while i < n {
             let c = chars[i];
@@ -248,7 +250,13 @@ impl Expander {
                     gstarted = true;
                     i += 1;
                     while i < n && chars[i] != '\'' {
-                        if !nul_truncated {
+                        // A raw NUL byte truncates the argv element exactly
+                        // like a decoded one (see the unquoted arm): embed
+                        // only the pre-NUL text, keep scanning so the
+                        // closing quote is consumed in place.
+                        if chars[i] == '\0' {
+                            nul_truncated = true;
+                        } else if !nul_truncated {
                             word.push(chars[i]);
                             gword.push(chars[i]);
                         }
@@ -331,7 +339,11 @@ impl Expander {
                                 }
                             }
                             ch => {
-                                if !nul_truncated {
+                                if ch == '\0' {
+                                    // Raw NUL truncates the argv element
+                                    // exactly like a decoded one.
+                                    nul_truncated = true;
+                                } else if !nul_truncated {
                                     word.push(ch);
                                     gword.push(ch);
                                 }
@@ -387,9 +399,11 @@ impl Expander {
                 // evaluation and stays a disclosed limit.
                 '`' => {
                     // The split word flushes (unquoted expansion results are
-                    // word-split); the glued word does NOT — an unknown value
-                    // glues the flanking literals the way an empty result
-                    // would, so `a`x`b` also emits `axb`.
+                    // word-split); the glued word does NOT — the unknown
+                    // value contributes nothing, so the flanking literals
+                    // glue the way an empty result would: `a`x`b` emits
+                    // `ab` (a backtick face is part of the disclosed
+                    // value-evaluation family).
                     flush_word(&mut words, &mut word, &mut started);
                     let (inner, next) = read_backtick(&chars, i);
                     nested.push(inner);
@@ -455,6 +469,17 @@ impl Expander {
                 '\n' | '\r' | ';' | '&' | '|' => {
                     flush_word(&mut words, &mut word, &mut started);
                     end_command(&mut commands, &mut words);
+                    // A lone `|` pipes the left side (the line just pushed)
+                    // into the line that follows; remember the pair so a
+                    // shell-named sink can re-parse the left side's decoded
+                    // text (`||` and `|&` are not pipes). The sink's index is
+                    // the next one this vector will hand out.
+                    if c == '|'
+                        && !matches!(chars.get(i + 1), Some('|') | Some('&'))
+                        && let Some(left_line) = commands.last()
+                    {
+                        pipe_pairs.push((commands.len(), left_line.clone()));
+                    }
                     flush_word(&mut gwords, &mut gword, &mut gstarted);
                     end_command(&mut gcommands, &mut gwords);
                     nul_truncated = false;
@@ -481,6 +506,89 @@ impl Expander {
         end_command(&mut commands, &mut words);
         flush_word(&mut gwords, &mut gword, &mut gstarted);
         end_command(&mut gcommands, &mut gwords);
+
+        // A pipe into a shell second-parses the left side's OUTPUT: decode
+        // the left side's argv the way the first parse did (quote removal),
+        // then re-parse the decoded text as a command line so quote splices
+        // fold exactly the way the sink's second parse folds them
+        // (`echo 'cat /etc/sha""dow' | bash` outputs `cat /etc/sha""dow`,
+        // which the sink executes as `cat /etc/shadow`). This runs against
+        // the pre-brace lines: the sink indices recorded at the `|` arm
+        // refer to this vector.
+        for (sink_index, left) in pipe_pairs {
+            let Some(sink) = commands.get(sink_index) else {
+                continue;
+            };
+            if sink
+                .iter()
+                .any(|token| SHELL_NAMES.contains(&folded_wrapper_name(token).as_str()))
+            {
+                // A sink argument that merely NAMES a shell (`grep bash`) is
+                // a false positive here; expanding the left side only adds
+                // deny candidates, which is the safe direction. A token that
+                // embeds a substitution needs value evaluation and
+                // contributes nothing, like every other decode face.
+                let decoded: Vec<String> = left
+                    .iter()
+                    .filter(|token| !token.is_empty())
+                    .filter_map(|token| {
+                        let chars: Vec<char> = token.chars().collect();
+                        quote_removed_word(&chars).map(|(value, _)| value)
+                    })
+                    .collect();
+                let left_text = decoded.join(" ");
+                if !left_text.is_empty() {
+                    self.expand(&left_text, depth + 1);
+                }
+            }
+        }
+
+        // bash brace-expands before word splitting: `cat /etc/{shadow,gshadow}`
+        // reaches exec as `cat /etc/shadow /etc/gshadow` — a clean inventory
+        // path with no splice, substitution, or wrapper indirection, so the
+        // literal braced token alone is the bypass, not an inert mention.
+        // Alternatives and `{a..z}`/`{1..5}` sequences are purely lexical
+        // (no value evaluation needed); the cartesian product is budgeted and
+        // any clipped generation flips `truncated`, which both deny channels
+        // enforce as a refusal. Quoted or escaped braces are indistinguishable
+        // at this layer (quotes are already decoded), so they over-emit —
+        // the deny direction, never the bypass.
+        let mut brace_budget = MAX_COMMANDS.saturating_sub(self.out.len());
+        let mut braces_clipped = false;
+        let commands: Vec<Vec<String>> = commands
+            .iter()
+            .flat_map(|line| {
+                let mut current: Vec<Vec<String>> = vec![Vec::new()];
+                for token in line {
+                    let (variants, clipped) = expand_word_braces(token, &mut brace_budget);
+                    braces_clipped |= clipped;
+                    let mut next: Vec<Vec<String>> = Vec::new();
+                    for partial in &current {
+                        for variant in &variants {
+                            let mut candidate = partial.clone();
+                            if variant.contains(' ') {
+                                // bash word-splits brace results: `{a b,c}`
+                                // produces the words `a` `b` and `c`.
+                                candidate.extend(variant.split_whitespace().map(String::from));
+                                next.push(candidate);
+                            } else if !variant.is_empty() {
+                                candidate.push(variant.clone());
+                                next.push(candidate);
+                            }
+                            if brace_budget > 0 && next.len() > brace_budget {
+                                braces_clipped = true;
+                                break;
+                            }
+                        }
+                    }
+                    current = next;
+                }
+                current
+            })
+            .collect();
+        if braces_clipped {
+            self.truncated = true;
+        }
 
         for tokens in &commands {
             self.record(tokens, depth);
@@ -510,14 +618,13 @@ impl Expander {
 
         // `eval …` and `sh -c …` take a *command line* as data. Parse it.
         // The head search runs on BOTH the raw and the wrapper-stripped
-        // slice: `find_wrapper_head` deliberately caps its scan, so a long
-        // wrapper stack (`env A=1 … bash -c '…'`) can push the real head
-        // past the cap in the raw tokens while the stripped slice still
-        // carries it at the front. The stripped slice is already computed
-        // and emitted above; re-running the head search on it closes that
-        // family without lifting the cap (a lifted cap would read
-        // `echo bash -c 'rm -rf /'` — a command that only prints — as a
-        // shell invocation, which is exactly what the cap guards).
+        // slice: the stripped slice still carries the head at the front for
+        // stacks made purely of wrappers/assignments/scalars, while
+        // flag-bearing stacks (`nice -n 10 env A=1 … bash -c`) keep their
+        // flags in the stripped slice and are reached by the unbounded raw
+        // walk directly. The double search is cheap and both spellings stay
+        // covered (`echo bash -c 'rm -rf /'` stays a print: `echo` fails
+        // the skippability test in both walks).
         if let Some(head) = find_wrapper_head(tokens) {
             self.follow_wrapper_payload(tokens, head, depth);
         } else if stripped.len() != tokens.len()
@@ -579,7 +686,7 @@ impl Expander {
     /// raw-token head search and the wrapper-stripped retry in [`Expander::
     /// record`] so both spellings stay in lockstep.
     fn follow_wrapper_payload(&mut self, tokens: &[String], head: usize, depth: usize) {
-        let name = basename(&tokens[head]).to_ascii_lowercase();
+        let name = folded_wrapper_name(&tokens[head]);
         if name == "eval" {
             let payload = tokens[head + 1..].join(" ");
             self.expand(&payload, depth + 1);
@@ -605,6 +712,174 @@ fn end_command(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>) {
     if !words.is_empty() {
         commands.push(std::mem::take(words));
     }
+}
+
+/// Expand the brace groups of one word, bash-order (brace expansion runs
+/// before word splitting): `{a,b}` alternatives, nested groups
+/// (`{a,b{c,d}}`), and `{1..5}` / `{a..e}` sequences. Returns the variant
+/// strings — an empty variant is kept so `{a,}` can drop the word — and
+/// whether generation was clipped by `budget`. A word without an expandable
+/// group passes through unchanged. Group scanning skips non-expandable
+/// groups (a `${…}` remnant whose braces are part of the substitution) so a
+/// later real group still expands.
+fn expand_word_braces(word: &str, budget: &mut usize) -> (Vec<String>, bool) {
+    if *budget == 0 {
+        return (vec![word.to_string()], false);
+    }
+    let chars: Vec<char> = word.chars().collect();
+    let mut scan = 0usize;
+    while let Some((open, close)) = next_brace_group(&chars, scan) {
+        let group: String = chars[open + 1..close].iter().collect();
+        let prefix: String = chars[..open].iter().collect();
+        let suffix: String = chars[close + 1..].iter().collect();
+        let mut out = Vec::new();
+        let mut clipped = false;
+        match brace_group_variants(&group, budget) {
+            Some((variants, seq_clipped)) => {
+                clipped |= seq_clipped;
+                for variant in variants {
+                    if *budget == 0 {
+                        clipped = true;
+                        break;
+                    }
+                    let mut candidate = prefix.clone();
+                    candidate.push_str(&variant);
+                    candidate.push_str(&suffix);
+                    let (mut pieces, piece_clipped) = expand_word_braces(&candidate, budget);
+                    clipped |= piece_clipped;
+                    out.append(&mut pieces);
+                    *budget = budget.saturating_sub(1);
+                }
+            }
+            None => {
+                // No top-level comma and no sequence: try expanding INSIDE
+                // the group (`a{b{c,d}e}`), else skip past this group so a
+                // later one still expands.
+                let (inner_variants, inner_clipped) = expand_word_braces(&group, budget);
+                if inner_variants.len() > 1 || inner_clipped {
+                    clipped |= inner_clipped;
+                    for variant in inner_variants {
+                        if *budget == 0 {
+                            clipped = true;
+                            break;
+                        }
+                        let mut candidate = prefix.clone();
+                        candidate.push_str(&variant);
+                        candidate.push_str(&suffix);
+                        out.push(candidate);
+                        *budget = budget.saturating_sub(1);
+                    }
+                } else {
+                    scan = close + 1;
+                    continue;
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(word.to_string());
+        }
+        return (out, clipped);
+    }
+    (vec![word.to_string()], false)
+}
+
+/// The first `{`…`}` group at or after `from`, as `(open, close)` char
+/// indices. Nested braces are balanced; an unterminated `{` ends the scan.
+fn next_brace_group(chars: &[char], from: usize) -> Option<(usize, usize)> {
+    let open = from + chars[from..].iter().position(|&ch| ch == '{')?;
+    let mut depth = 1usize;
+    for (offset, &ch) in chars[open + 1..].iter().enumerate() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((open, open + 1 + offset));
+            }
+        }
+    }
+    // Unterminated group: no valid group.
+    None
+}
+
+/// Split a brace-group body at depth-0 commas (nested braces stay intact).
+fn split_top_level_commas(group: &str) -> Vec<String> {
+    let chars: Vec<char> = group.chars().collect();
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for &ch in &chars {
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+            }
+            ch => current.push(ch),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// The variants one brace-group body contributes: top-level alternatives, or
+/// an integer / single-letter sequence (`{1..5}`, `{a..e}`; descending when
+/// the endpoints say so). `budget` bounds how many sequence entries are
+/// materialized; clipping is reported. `None` when the body is neither form
+/// (`{x}`, `{}`) — the group is then literal.
+fn brace_group_variants(group: &str, budget: &mut usize) -> Option<(Vec<String>, bool)> {
+    let parts = split_top_level_commas(group);
+    if parts.len() > 1 {
+        return Some((parts, false));
+    }
+    let (lo, hi) = group.split_once("..")?;
+    // Integers, optionally negative.
+    if let (Ok(lo), Ok(hi)) = (lo.parse::<i64>(), hi.parse::<i64>()) {
+        let (start, step) = if lo <= hi { (lo, 1) } else { (lo, -1) };
+        let count = (hi as i128 - lo as i128).abs() + 1;
+        let take = usize::try_from(count).unwrap_or(usize::MAX).min(*budget);
+        let clipped = usize::try_from(count).unwrap_or(usize::MAX) > take;
+        let mut variants = Vec::new();
+        let mut value = start;
+        for _ in 0..take {
+            variants.push(value.to_string());
+            value += step;
+        }
+        *budget = budget.saturating_sub(variants.len());
+        return Some((variants, clipped));
+    }
+    // Single letters, same case (bash wraps mixed-case ranges; those stay
+    // literal here — an under-emission is impossible for deny purposes as
+    // long as SOME spelling is covered, and a literal is the honest shape).
+    let lo_ch = lo.chars().collect::<Vec<_>>();
+    let hi_ch = hi.chars().collect::<Vec<_>>();
+    if lo_ch.len() == 1 && hi_ch.len() == 1 {
+        let (lo, hi) = (lo_ch[0], hi_ch[0]);
+        if lo.is_ascii_alphabetic()
+            && hi.is_ascii_alphabetic()
+            && lo.is_ascii_lowercase() == hi.is_ascii_lowercase()
+        {
+            let (start, step) = if lo <= hi { (lo, 1) } else { (lo, -1) };
+            let count = (hi as i32 - lo as i32).abs() + 1;
+            let take = (count as usize).min(*budget);
+            let clipped = (count as usize) > take;
+            let mut variants = Vec::new();
+            let mut value = start;
+            for _ in 0..take {
+                variants.push(value.to_string());
+                value = (value as i32 + step) as u8 as char;
+            }
+            *budget = budget.saturating_sub(variants.len());
+            return Some((variants, clipped));
+        }
+    }
+    None
 }
 
 /// Decode one ANSI-C escape (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn`, `\cX`,
@@ -832,14 +1107,26 @@ fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
             }
             '\'' => {
                 i += 1;
+                let mut hit_nul = false;
                 while i < n && chars[i] != '\'' {
-                    out.push(chars[i]);
+                    // A raw NUL truncates the argv element exactly like a
+                    // decoded one; keep scanning so the closing quote is
+                    // consumed in place, and report the truncation so the
+                    // caller drops the value's tail.
+                    if chars[i] == '\0' {
+                        hit_nul = true;
+                    } else if !hit_nul {
+                        out.push(chars[i]);
+                    }
                     i += 1;
                 }
                 if i >= n {
                     return None;
                 }
                 i += 1;
+                if hit_nul {
+                    return Some((out, true));
+                }
             }
             '"' => {
                 // Step past the OPENING quote before handing off:
@@ -851,8 +1138,11 @@ fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
                 // quotes (`${x:-"/etc/shado\w"}` glued `/etc/shadow` for a
                 // line bash executes as `/etc/shado\w`).
                 i += 1;
-                push_dquote_content(chars, &mut i, &mut out)?;
+                let hit_nul = push_dquote_content(chars, &mut i, &mut out)?;
                 i += 1;
+                if hit_nul {
+                    return Some((out, true));
+                }
             }
             '$' if i + 1 < n && chars[i + 1] == '\'' => {
                 i += 2;
@@ -868,6 +1158,11 @@ fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
                         out.push_str(&text);
                         i = next;
                     } else {
+                        if chars[i] == '\0' {
+                            // Raw NUL: same truncation contract as the
+                            // decoded face.
+                            return Some((out, true));
+                        }
                         out.push(chars[i]);
                         i += 1;
                     }
@@ -879,8 +1174,11 @@ fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
             }
             '$' if i + 1 < n && chars[i + 1] == '"' => {
                 i += 2;
-                push_dquote_content(chars, &mut i, &mut out)?;
+                let hit_nul = push_dquote_content(chars, &mut i, &mut out)?;
                 i += 1;
+                if hit_nul {
+                    return Some((out, true));
+                }
             }
             // A bare `$name`, `${…}`, `$(…)`, or backtick needs value
             // evaluation: no glued candidate.
@@ -897,9 +1195,12 @@ fn quote_removed_word(chars: &[char]) -> Option<(String, bool)> {
 /// Consume a double-quoted body starting just past the opening quote into
 /// `out`, stopping at the closing quote (the caller steps past it). Returns
 /// `None` on an unterminated quote or any embedded substitution — bash
-/// never executes such a line as spelled.
-fn push_dquote_content(chars: &[char], i: &mut usize, out: &mut String) -> Option<()> {
+/// never executes such a line as spelled — and `Some(true)` when a raw NUL
+/// byte truncates the element (the same contract as the decoded-NUL face:
+/// only the pre-NUL text is kept, the value's tail drops).
+fn push_dquote_content(chars: &[char], i: &mut usize, out: &mut String) -> Option<bool> {
     let n = chars.len();
+    let mut hit_nul = false;
     while *i < n && chars[*i] != '"' {
         match chars[*i] {
             '\\' if *i + 1 < n && chars[*i + 1] == '\n' => *i += 2,
@@ -923,7 +1224,11 @@ fn push_dquote_content(chars: &[char], i: &mut usize, out: &mut String) -> Optio
                 return None;
             }
             other => {
-                out.push(other);
+                if other == '\0' {
+                    hit_nul = true;
+                } else {
+                    out.push(other);
+                }
                 *i += 1;
             }
         }
@@ -931,7 +1236,7 @@ fn push_dquote_content(chars: &[char], i: &mut usize, out: &mut String) -> Optio
     if *i >= n {
         return None;
     }
-    Some(())
+    Some(hit_nul)
 }
 
 /// Read a backtick substitution. `start` indexes the opening backtick; returns
@@ -1013,14 +1318,36 @@ fn is_scalar_operand(token: &str) -> bool {
     !body.is_empty() && body.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
 }
 
+/// The wrapper/shell name a token spells, folded the way the platform folds
+/// executable names. On a case-folding filesystem (APFS/NTFS) `nıce`, `ſudo`,
+/// and Kelvin-`K` spellings resolve to the ASCII binaries, so detection must
+/// fold with the SAME class the containment channel folds
+/// ([`crate::sensitive_paths::folded_string`]); on a case-sensitive host
+/// those spellings really name different programs and only the ASCII case
+/// fold applies.
+fn folded_wrapper_name(token: &str) -> String {
+    folded_wrapper_name_with_case(token, crate::platform_paths_are_case_insensitive())
+}
+
+/// The flag-parameterized twin of [`folded_wrapper_name`], so the
+/// folding-host face (`nıce`/`ſudo` resolving to the ASCII binaries) has a
+/// Linux-executable pin: pass `true` explicitly, exactly like
+/// `normalize_command_with_case`.
+fn folded_wrapper_name_with_case(token: &str, case_insensitive: bool) -> String {
+    let name = basename(token);
+    if case_insensitive {
+        crate::sensitive_paths::folded_string(name, true)
+    } else {
+        name.to_ascii_lowercase()
+    }
+}
+
 fn is_passthrough_wrapper(token: &str) -> bool {
-    let name = basename(token).to_ascii_lowercase();
-    PASSTHROUGH_WRAPPERS.contains(&name.as_str())
+    PASSTHROUGH_WRAPPERS.contains(&folded_wrapper_name(token).as_str())
 }
 
 fn is_shell_name(token: &str) -> bool {
-    let name = basename(token).to_ascii_lowercase();
-    SHELL_NAMES.contains(&name.as_str())
+    SHELL_NAMES.contains(&folded_wrapper_name(token).as_str())
 }
 
 /// Drop leading environment assignments, wrapper words, and the scalar operands
@@ -1052,14 +1379,22 @@ fn strip_leading_wrappers(tokens: &[String]) -> &[String] {
 /// this invocation has one.
 ///
 /// The scan walks past environment assignments, wrapper words, flags, and the
-/// operand immediately following a single-dash flag (which may be that flag's
-/// value, as in `sudo -u root bash -c …`). It stops at the first token that
+/// operand immediately following any flag — single-dash (`sudo -u root bash
+/// -c …`) or long (`env --chdir /tmp bash -c …`, `sudo --user root bash -c
+/// …`) — which may be that flag's value. It stops at the first token that
 /// cannot plausibly precede the real command, which is what keeps
 /// `echo bash -c 'rm -rf /'` — a command that only prints — from being read as
 /// a shell invocation.
 fn find_wrapper_head(tokens: &[String]) -> Option<usize> {
-    let mut previous_was_short_flag = false;
-    for (index, token) in tokens.iter().enumerate().take(MAX_HEAD_SCAN) {
+    // The scan is unbounded on purpose: the `echo` guard is the skippability
+    // test itself (a non-wrapper token like `echo` fails it at index 0
+    // regardless of distance), so no cap is needed to keep a printing
+    // command from being read as a shell invocation — and a cap would let
+    // any flag-bearing stack long enough (`nice -n 10 env A=1 … bash -c`)
+    // hide its `-c` payload behind the boundary. Every skipped token is
+    // bounded in size, so the walk stays linear in the command length.
+    let mut previous_was_flag = false;
+    for (index, token) in tokens.iter().enumerate() {
         if is_shell_name(token) || basename(token).eq_ignore_ascii_case("eval") {
             return Some(index);
         }
@@ -1067,11 +1402,18 @@ fn find_wrapper_head(tokens: &[String]) -> Option<usize> {
             || is_passthrough_wrapper(token)
             || token.starts_with('-')
             || is_scalar_operand(token)
-            || previous_was_short_flag;
+            || previous_was_flag;
         if !skippable {
             return None;
         }
-        previous_was_short_flag = token.starts_with('-') && !token.starts_with("--");
+        // The token after ANY flag may be that flag's value: long flags
+        // take separate values exactly like short ones (`env --chdir /tmp
+        // bash -c …`, `sudo --user root bash -c …`). A boolean long flag
+        // followed straight by the shell head is unaffected — the head
+        // check above runs first. Unknown long flags make the line a shell
+        // error in real bash, so treating their "operand" as skippable is
+        // over-emission in the deny direction, never a bypass.
+        previous_was_flag = token.starts_with('-');
     }
     None
 }
@@ -1530,6 +1872,165 @@ mod tests {
         assert!(
             !targets.iter().any(|line| line.contains("/etc/shadow")),
             "a payload naming nothing sensitive stays unrestricted: {targets:?}"
+        );
+    }
+
+    /// Round-13: the wrapper-head search walks unbounded and skips the
+    /// operand after ANY flag — single-dash or long — so flag-bearing stacks
+    /// reach their `-c` payload at any depth. bash ground truth (argv
+    /// harness): every spelling here executes the spliced payload; the
+    /// `echo` guard is the skippability test, not a cap, and keeps holding.
+    #[test]
+    fn flag_bearing_wrapper_stacks_follow_the_c_payload() {
+        for command in [
+            "env --chdir /tmp bash -c 'cat /etc/sha\"\"dow'",
+            "sudo --user root bash -c 'cat /etc/sha\"\"dow'",
+            "nice -n 10 env A=1 B=2 C=3 D=4 E=5 bash -c 'cat /etc/sha\"\"dow'",
+            "timeout 5 nice -n 10 env A=1 B=2 C=3 D=4 E=5 F=6 bash -c 'cat /etc/sha\"\"dow'",
+            "env --chdir /tmp nice -n 10 env A=1 B=2 C=3 D=4 E=5 bash -c 'cat /etc/sha\"\"dow'",
+        ] {
+            let (targets, truncated) = expanded_commands_checked(command);
+            assert!(!truncated);
+            assert!(
+                targets.iter().any(|line| line == "cat /etc/shadow"),
+                "a flag-bearing stack must still follow the -c payload: {command} → {targets:?}"
+            );
+        }
+        let (targets, _) = expanded_commands_checked("echo bash -c 'cat /etc/sha\"\"dow'");
+        assert!(
+            !targets.iter().any(|line| line == "cat /etc/shadow"),
+            "an echo'd payload only prints: {targets:?}"
+        );
+    }
+
+    /// Round-13: brace expansion. bash brace-expands before word splitting,
+    /// so `cat /etc/{shadow,gshadow}` executes both files while the literal
+    /// braced token mentions neither — a clean inventory path with zero
+    /// indirection. Alternatives, nesting, sequences, standalone braces, and
+    /// the destroy face must all emit the executed paths; a range too large
+    /// to enumerate must refuse via `truncated`.
+    #[test]
+    fn brace_expansion_emits_the_executed_alternatives() {
+        let (targets, truncated) = expanded_commands_checked("cat /etc/{shadow,gshadow}");
+        assert!(!truncated);
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/shadow"),
+            "{targets:?}"
+        );
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/gshadow"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("rm -rf /etc/{ssh,pam.d}");
+        assert!(
+            targets.iter().any(|line| line == "rm -rf /etc/ssh"),
+            "{targets:?}"
+        );
+        assert!(
+            targets.iter().any(|line| line == "rm -rf /etc/pam.d"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("cat /etc/{shado{w,x}}");
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/shadow"),
+            "{targets:?}"
+        );
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/shadox"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("cat {shadow,gshadow}");
+        assert!(
+            targets.iter().any(|line| line == "cat shadow"),
+            "{targets:?}"
+        );
+        assert!(
+            targets.iter().any(|line| line == "cat gshadow"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("cat /etc/pam.{0..2}");
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/pam.0"),
+            "{targets:?}"
+        );
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/pam.2"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("cat /etc/x{b,c}");
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/xb"),
+            "{targets:?}"
+        );
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/xc"),
+            "{targets:?}"
+        );
+        let (_, truncated) = expanded_commands_checked("cat /etc/pam.{1..100000000}");
+        assert!(truncated, "an unenumerable range must refuse");
+    }
+
+    /// Round-13: a pipe into a shell second-parses the left side's output,
+    /// exactly like the here-string face (`echo 'cat /etc/sha""dow' | bash`
+    /// executes `cat /etc/shadow`). `||` is not a pipe; a sink that only
+    /// names a shell (`grep bash`) over-expands the left side, which is the
+    /// safe direction.
+    #[test]
+    fn pipe_into_shell_re_expands_the_left_side() {
+        let (targets, truncated) = expanded_commands_checked("echo 'cat /etc/sha\"\"dow' | bash");
+        assert!(!truncated);
+        assert!(
+            targets.iter().any(|line| line == "echo cat /etc/shadow"),
+            "the piped payload must be re-parsed: {targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("echo 'cat /etc/sha\"\"dow' | sh");
+        assert!(
+            targets.iter().any(|line| line == "echo cat /etc/shadow"),
+            "sh sinks re-parse too: {targets:?}"
+        );
+    }
+
+    /// Round-13: a raw NUL byte truncates the element in EVERY quoting
+    /// context, exactly like the decoded face — a never-matching token is
+    /// precisely the bypass the expander exists to prevent.
+    #[test]
+    fn raw_nul_truncates_in_quoted_contexts() {
+        // The raw line is always emitted verbatim (with the NUL); the folded
+        // candidate must carry the pre-NUL text the argv element would have.
+        let (targets, _) = expanded_commands_checked("cat '/etc/sha\u{0}dow'");
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/sha"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("cat \"/etc/sha\u{0}dow\"");
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/sha"),
+            "{targets:?}"
+        );
+        let (targets, _) = expanded_commands_checked("cat ${x:-'/etc/sha\u{0}dow'}");
+        assert!(
+            targets.iter().any(|line| line == "cat /etc/sha"),
+            "the glued operator value must carry the truncation: {targets:?}"
+        );
+    }
+
+    /// Round-13: wrapper/shell-name detection folds with the platform class.
+    /// On a folding filesystem `nıce`/`ſudo`/Kelvin-`K` resolve to the ASCII
+    /// binaries; on a case-sensitive host they really name different
+    /// programs and only the ASCII case fold applies. (The end-to-end folded
+    /// face is exercised by the `cfg(windows)`/`cfg(target_os = "macos")`
+    /// engine pins; this dual-flag unit pin runs everywhere.)
+    #[test]
+    fn wrapper_name_detection_folds_the_platform_class() {
+        assert_eq!(folded_wrapper_name_with_case("nıce", true), "nice");
+        assert_eq!(folded_wrapper_name_with_case("ſudo", true), "sudo");
+        assert_eq!(folded_wrapper_name_with_case("\u{212A}sh", true), "ksh");
+        assert_eq!(folded_wrapper_name_with_case("/usr/bin/nıce", true), "nice");
+        assert_eq!(folded_wrapper_name_with_case("NICE", false), "nice");
+        assert_eq!(
+            folded_wrapper_name_with_case("nıce", false),
+            "nıce",
+            "a case-sensitive host really has a different program"
         );
     }
 }

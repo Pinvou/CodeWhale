@@ -79,7 +79,14 @@
 //!   remains restricted by design; point the workspace at the project
 //!   directory, whose `.git` is ordinary workspace content. A
 //!   user-configured `sandbox_denied_read_paths` entry is never carved and
-//!   still denies `~/.git/config`.
+//!   still denies `~/.git/config`. **The carve is enforced in-process
+//!   only**: Codewhale's own read tools honor it, but the OS sandboxes
+//!   cannot express a per-file exception yet — Seatbelt denies the whole
+//!   `~/.git` subpath and bubblewrap masks the whole directory, so a shell
+//!   command under those sandboxes still cannot read `~/.git/config` (the
+//!   same in-process-only gap the `.env` filename rule has; full
+//!   propagation is a specified follow-up, and `sandbox_denied_read_paths`
+//!   keeps its OS-layer effect).
 //! - **Symlinks.** Both the literal path and its `canonicalize()`d target are
 //!   tested, so a symlink pointing into `~/.ssh` is denied by its target even
 //!   though its own name is innocuous. The *rules* are resolved the same way
@@ -1166,7 +1173,12 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 /// deliberately plain `to_lowercase()`: the containment parser's richer
 /// fold table (compat folds for U+017F/U+0131/U+03C2/U+00B5) is applied on
 /// the parsed side, so this channel is stricter-than-inventory for ſ-style
-/// names — see the divergence note in the execpolicy module header.
+/// names. The divergence from `execpolicy::sensitive_paths::folded_string`
+/// is safe HERE because this channel's needles (`.env`, `.env.<name>`, and
+/// the placeholder suffixes) are pure ASCII: plain lowercasing and the
+/// compat fold produce identical needles, so the fold classes coincide and
+/// only the candidate side can differ — which can only over-block
+/// (fail-closed), never open a deny path.
 fn fold_case_str(text: &str) -> String {
     if codewhale_execpolicy::platform_paths_are_case_insensitive() {
         text.to_lowercase()

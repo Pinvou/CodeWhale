@@ -1262,7 +1262,10 @@ pub fn has_sensitive_component(path: &Path) -> Result<bool> {
 
 fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Result<bool> {
     let Some(parsed) = parse_real_path(path, case_insensitive) else {
-        bail!("cannot inspect an ambiguous or unsupported path");
+        bail!(
+            "cannot inspect an ambiguous or unsupported path: {}",
+            path.display()
+        );
     };
     let component_face = parsed.components.iter().any(|component| {
         SENSITIVE_COMPONENT_NAMES
@@ -1304,9 +1307,24 @@ const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
 /// deliberately does NOT install) and `~/.git/config`, which the read
 /// deny-list carves back OUT of its installed `~/.git` directory default
 /// (repo-local git configuration, not credentials — the same
-/// configuration-not-credential posture as `~/.gitconfig`; git history,
-/// objects, refs, and hooks under `~/.git` stay denied because committed
-/// history can retain former secrets).
+/// configuration-not-credential posture as `~/.gitconfig`).
+///
+/// **Channel scope of the carve.** The carve lives in `read_guard`'s
+/// in-process check loop, which subtracts the parsed carve path from
+/// matching BUILT-IN rules (explicit user denies always win). It does NOT
+/// reach the OS sandboxes: `subtree_paths()` still exports the whole
+/// `~/.git` directory, so bubblewrap masks it with an empty tmpfs and
+/// Seatbelt denies the whole subpath — a sandboxed shell cannot read
+/// `~/.git/config` even though the in-process read tools can. On the exec
+/// token channel the carve is vacuous: `* ~/.git/*` does not match
+/// `~/.git/config` as an exact token, and the same exact-token limitation
+/// means `~/.git` descendants (history, objects, refs, hooks) were never
+/// token-denied there either (disclosed, as for `/etc/ssh/*`). A
+/// relative-target symlink planted at the carved name
+/// (`ln -s ../.ssh/id_rsa ~/.git/config`) is caught by the in-process
+/// channel's resolved-face check but not by the exec channel. These faces
+/// are disclosed in CONFIGURATION.md; full OS-sandbox propagation is a
+/// specified follow-up.
 ///
 /// Public because the read deny-list is the second consumer of the same
 /// policy: [`crate::sensitive_paths`]'s builder and `read_guard`'s default
@@ -1314,8 +1332,11 @@ const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
 /// check loop subtracts the carved path from matching built-in rules
 /// through it too, so the channels cannot drift apart the way duplicated
 /// literals would. (The ruleset builder and the tails derivation skip
-/// `~/.git/config` vacuously — no such tail face exists in the inventory;
-/// the entry is carried here so the posture lives in one table.)
+/// `~/.git/config` vacuously — no such TAIL face exists in the inventory,
+/// so this table removes nothing there; the exec token channel separately
+/// keeps denying `~/.git/*` by the exact-token rule, which includes
+/// `~/.git/config` itself as a different exact token. The entry is carried
+/// here so the posture lives in one table.)
 pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] =
     &[&[".config", "git", "config"], &[".git", "config"]];
 
@@ -1376,9 +1397,14 @@ pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] =
 /// shell resolves it); command-side glob expansion (`cat /etc/shado[w]` — a
 /// real shell glob-resolves before exec, the matcher does not);
 /// brace expansion (`cat /etc/{shadow,gshadow}` — expanded by the shell
-/// before exec, never by the expander; purely lexical and enumerable, unlike
-/// globs which additionally need filesystem resolution, but deliberately
-/// unmodeled, so the literal braced token is what matches);
+/// before exec; purely lexical and enumerable, unlike globs which
+/// additionally need filesystem resolution. Modeled since round 13: the
+/// expander emits every alternative of a top-level brace group, nested
+/// groups, and `{1..5}`/`{a..e}` sequences, so the executed paths all reach
+/// the deny scan; the cartesian product is budgeted and a range too large
+/// to enumerate flips the truncation flag, which both deny channels enforce
+/// as a refusal. Quoted or escaped braces are indistinguishable at that
+/// layer and over-emit — the deny direction);
 /// substitution-spliced fragments (a substitution whose output is a path
 /// piece between literals, `cat $(echo /etc)/shadow` — the expander emits
 /// the flanking words as separate tokens so whitespace-valued results like
@@ -1395,11 +1421,18 @@ pub const RULESET_KEEP_READABLE_TAILS: &[&[&str]] =
 /// (`cat $(</etc/shadow)` — bash reads the file into the substitution
 /// output); locale translation of `$"…"` strings (a `.mo` catalog can swap
 /// the translated text into argv); second-parse payloads (`bash <<< 'cat
-/// /etc/sha""dow'` and the `find -exec`/`-ok`/`-okdir` payload are
-/// re-parsed because the sink shell or exec folds the splice, but
-/// `echo 'cat /etc/sha""dow' | bash` and alias bodies are NOT followed:
-/// payload and sink live in different command segments, and a definition
-/// is parse-time data — a disclosed bypass family for those two faces);
+/// /etc/sha""dow'`, the `find -exec`/`-ok`/`-okdir` payload, and — since
+/// round 13 — a pipe whose sink line is headed by a shell, where the left
+/// side's decoded output is re-parsed because the sink folds the splice; a
+/// sink that only NAMES a shell over-expands, the safe direction); alias
+/// bodies are NOT followed (a definition is parse-time data; the folded
+/// definition word is emitted as an over-emission step, but linking
+/// definition to use needs alias simulation and stays a disclosed limit),
+/// and `find`'s own `{}` substitution is NOT modeled: the payload tokens
+/// keep the literal `{}` while real find substitutes the matched paths, so
+/// `find ~ -name 'id_*' -exec cat {} +` emits only `cat {}` — the
+/// data-dependent face (find must match a sensitive path for content to
+/// flow) is a disclosed bypass family, like glob expansion;
 /// quoted delimiters inside substitution bodies (`cat $(echo
 /// "/etc/sha)dow")` — the delimiter scan tracks only the balanced
 /// delimiter, not quoting, so the quoted `)` closes the region early and
@@ -2850,6 +2883,30 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn folding_host_exec_channel_denies_compat_folded_spellings() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in ["cat ~/.ssh/\u{131}d_rsa", "cat ~/.pgpa\u{17f}\u{17f}"] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "a platform-folded spelling must be denied like the file it opens: \
+                 {command:?} → {decision:?}"
+            );
+        }
+    }
+
+    /// macOS twin of the Windows engine pin above: macOS IS a folding host
+    /// (APFS default), and — unlike the Windows leg — fork CI's `check` job
+    /// runs the workspace tests on macOS, so this composition pin
+    /// (engine + builtin ruleset + platform-fold normalization) actually
+    /// executes there. Round-13: also closes the caller-wiring gap — if
+    /// `normalize_command` ever stopped passing the platform flag, this pin
+    /// goes red on a machine fork CI compiles for.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn folding_host_exec_channel_denies_compat_folded_spellings_macos() {
         let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
         for command in ["cat ~/.ssh/\u{131}d_rsa", "cat ~/.pgpa\u{17f}\u{17f}"] {
             let decision = engine.check(ctx(command)).unwrap();

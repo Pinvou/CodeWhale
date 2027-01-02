@@ -264,7 +264,7 @@ fn generate_policy(
     // above — including the full-disk `(allow file-read*)` — for the listed
     // subpaths. Metadata reads are denied too so the paths do not enumerate.
     if !denied_read_subpaths.is_empty() {
-        full_policy.push_str("\n\n; Opt-in read deny-list (user-configured)\n");
+        full_policy.push_str("\n\n; Read deny-list (defaults + user-configured entries)\n");
         for path in denied_read_subpaths {
             let escaped = path
                 .to_string_lossy()
